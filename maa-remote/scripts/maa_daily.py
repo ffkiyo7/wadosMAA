@@ -14,7 +14,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import Any, Iterable, TextIO, cast
 
 import maa_depot
 import maa_notify
@@ -827,18 +827,112 @@ def proxy_failures(lines: list[str]) -> tuple[int, int, int]:
         if batch_refund:
             failed += 1
             refunded += batch_refund
-            streak += 1
-        else:
-            streak = 0
+        # 熔断只数「这一批只有返还的理智」：同一批里还有真掉落说明打成了。2026-11-24 早场
+        # 剿灭最后一批「…理智 × 1…」被算成一次失误，OS-7 只失误一批就熔断了。
+        pure = bool(batch_refund) and all(name == SANITY_REFUND_ITEM for name, _q in items)
+        streak = streak + 1 if pure else 0
     return failed, refunded, streak
 
 
 def fight_wiped_out(lines: list[str]) -> tuple[int, int]:
-    """全部批次都是代理失误（一关没打成）时返回 (批次, 返还理智)，否则 (0, 0)。"""
+    """全部批次都是代理失误（一关没打成）时返回 (批次, 返还理智)，否则 (0, 0)。
+
+    `lines` 必须是**一块刷理智自己的输出**（`farming_block_sections()`）：拿整场日志判，
+    剿灭的真掉落会把刷理智的全军覆没盖掉（2026-11-24 早场记成 `task_failed`、没补跑）。
+    """
     failed, refunded, _streak = proxy_failures(lines)
     if failed and not _drop_pairs(lines):
         return failed, refunded
     return 0, 0
+
+
+def farming_block_sections(lines: list[str], plan: Plan) -> tuple[list[list[str]], list[list[str]]]:
+    """两块刷理智各自的输出段 `(刷理智, 刷理智·续)`，每块可能有几段（#68 接着跑）。
+
+    战报、熔断补跑、改刷后备关、场次索引 `fights` / `failure` 都用它切（不变量 #69）。
+    以 maa-cli 收尾汇总的 `[刷理智]` / `[刷理智·续]` 段为准；整份日志一个汇总头都没有时
+    （被掐掉没来得及汇总）退回流式的 `Fight Start … Completed` 段，这场有剿灭就去掉排在
+    最前的那段；连流式段都没有才退回整份日志当第一块。
+    """
+    main = _named_task_sections(lines, FARMING_TASK_NAMES[0])
+    spare = _named_task_sections(lines, FARMING_TASK_NAMES[1])
+    if main or spare or any(_SUMMARY_HEAD_RE.match(line.strip()) for line in lines):
+        return main, spare
+    segments = [body for kind, body in _stream_segments(lines) if kind == "Fight"]
+    if not segments:
+        return [lines], []
+    if plan.get("annihilation") is True:
+        segments = segments[1:]
+    return segments[:1], []
+
+
+def fight_outcomes(lines: list[str], plan: Plan) -> list[dict[str, Any]]:
+    """每块跑过的刷理智：`[{stage, times, wiped, proxy_batches, refunded}]`，顺序同任务链。
+
+    `wiped` = 这块代理失误、一次没打成（`fight_wiped_out()`）；`times` 是真打成的次数，
+    打空时是 0。第二块的关是 `farming_fallback_stage`（「刷理智·续」和后备关补跑都打它）。
+    """
+    main, spare = farming_block_sections(lines, plan)
+    outcomes: list[dict[str, Any]] = []
+    for sections, stage in (
+        (main, str(plan.get("stage") or "")),
+        (spare, str(plan.get("farming_fallback_stage") or "")),
+    ):
+        if not sections:
+            continue
+        body = [line for part in sections for line in part]
+        batches, refunded = fight_wiped_out(body)
+        times = 0 if batches else sum(_fight_times(part) for part in sections)
+        outcomes.append({
+            "stage": stage,
+            "times": times,
+            "wiped": bool(batches),
+            "proxy_batches": batches,
+            "refunded": refunded,
+        })
+    return outcomes
+
+
+def wiped_out_totals(outcomes: list[dict[str, Any]]) -> tuple[int, int]:
+    """打空的块加起来的 (失误批次, 返还理智)；没有打空的块就是 (0, 0)。"""
+    wiped = [item for item in outcomes if item.get("wiped")]
+    return (
+        sum(int(item.get("proxy_batches") or 0) for item in wiped),
+        sum(int(item.get("refunded") or 0) for item in wiped),
+    )
+
+
+def proxy_wipe_note(outcomes: list[dict[str, Any]], paused: Iterable[str]) -> str:
+    """有块打空时给战报备注和推送用的一段话；没有打空返回空串。
+
+    `paused` 是打空的关里会暂停自动选的那些（当前活动关，#70）。
+    """
+    wiped = [item for item in outcomes if item.get("wiped")]
+    if not wiped:
+        return ""
+    stages = [str(item.get("stage") or "") or "上次的本" for item in wiped]
+    batches = sum(int(item.get("proxy_batches") or 0) for item in wiped)
+    refunded = sum(int(item.get("refunded") or 0) for item in wiped)
+    parts = [
+        f"{'、'.join(stages)} 代理指挥失误 {batches} 批，理智已返还 ×{refunded}，一次没打成。"
+    ]
+    rescued = [
+        item for item in outcomes[1:] if not item.get("wiped") and int(item.get("times") or 0) > 0
+    ]
+    if outcomes and outcomes[0].get("wiped"):
+        if rescued:
+            parts.append(f"已改刷 {rescued[0]['stage']}（{rescued[0]['times']} 次）。")
+        elif len(wiped) == 1:
+            parts.append("理智留着没花。")
+    paused_stages = [stage for stage in stages if stage in set(paused)]
+    if paused_stages:
+        names = "、".join(paused_stages)
+        parts.append(
+            f"{names} 之后不再自动选；手动重打一次三星刷新录像后，在 App 里选一次 {names} 即恢复。"
+        )
+    else:
+        parts.append("手动重打一次三星刷新录像，或换个关卡。")
+    return "".join(parts)
 
 
 def game_exit_count(lines: list[str]) -> int:
@@ -1439,15 +1533,16 @@ def extract_summary(
             )
         elif key in ("Fight", "Fight2"):
             # 游戏中途退出后接着跑（#68）时同一块在两趟汇总里各有一段，次数按段加起来。
+            # 两块怎么切只有 `farming_block_sections()` 一处（#69），与判红、补跑、索引同口径。
+            # 第二块**不退回整份日志**：那会把第一块的掉落和次数重复算一遍。
+            main_sections, spare_sections = farming_block_sections(lines, plan or {})
             if key == "Fight":
-                sections = _named_task_sections(lines, FARMING_TASK_NAMES[0])
-                fight_lines = [line for part in sections for line in part] or lines
+                sections = main_sections
                 stage_label = plan_stage_label(plan or {})
             else:
-                # 第二块**不退回整份日志**：那会把第一块的掉落和次数重复算一遍。
-                sections = _named_task_sections(lines, FARMING_TASK_NAMES[1])
-                fight_lines = [line for part in sections for line in part]
+                sections = spare_sections
                 stage_label = str((plan or {}).get("farming_fallback_stage") or "第二个关")
+            fight_lines = [line for part in sections for line in part]
             details.append(f"关卡 {stage_label}")
             proxy_batches, refunded, _streak = proxy_failures(fight_lines)
             wiped_batches, _wiped_refund = fight_wiped_out(fight_lines)
@@ -1461,6 +1556,9 @@ def extract_summary(
                 # 发起的连战批次，不是真打完的次数。这里直接翻红，别让战报骗人。
                 status = "❌ 未完成"
                 details.append("实际完成 0 次")
+                spare = str((plan or {}).get("farming_fallback_stage") or "")
+                if key == "Fight" and spare and spare_sections:
+                    details.append(f"已改刷后备关 {spare}")
             elif count:
                 details.append(f"{count} 次")
             elif key == "Fight" and state == "failed" and _main_fight_was_dry(lines):
@@ -2415,6 +2513,7 @@ def report_payload(
     cancelled: bool = False,
     game_exits: int = 0,
     game_exit_gave_up: bool = False,
+    proxy_note: str = "",
 ) -> dict[str, Any]:
     label = PHASE_LABELS[phase]
     notes: list[str] = []
@@ -2439,7 +2538,10 @@ def report_payload(
             f"游戏连接失败（MaaTools 没连上或截图为空），已重开 {connect_retries} 趟 maa run。"
             "偶发可以不管；每天都撞上就检查游戏窗口是否独占 MAA-Game 虚拟屏。"
         )
-    if proxy_batches:
+    if proxy_note:
+        # 打空的关、改刷了哪关、这关之后还会不会自动选（`proxy_wipe_note()`，#70）。
+        notes.append(proxy_note)
+    elif proxy_batches:
         notes.append(
             f"代理指挥失误 {proxy_batches} 批，理智已返还 ×{proxy_refunded}，实际一关没打成。"
             f"多半是 {plan_stage_label(plan)} 的作战录像跟不上随机性——"
@@ -2771,8 +2873,12 @@ def record_daily_run(
     retries: int | None = None,
     restarts: int | None = None,
     game_exits: int | None = None,
+    fights: list[dict[str, Any]] | None = None,
 ) -> None:
     """一场日常结束，往 `runs/index.jsonl` 追加一行（#66）。永不抛。
+
+    `fights` 是每块跑过的刷理智 `{stage, times, wiped}`（`fight_outcomes()`），没开打的场是
+    空表；它是「代理失误暂停自动选」唯一的证据（#70）。
 
     `retries` / `restarts` / `game_exits` 拿不到就是 None；`window_fixes` / `rescue` 来自进度文件的说明计数。
     """
@@ -2799,6 +2905,7 @@ def record_daily_run(
             "retries": retries,
             "restarts": restarts,
             "game_exits": game_exits,
+            "fights": list(fights or []),
             "window_fixes": counts.get("screen_lost", 0) if counts is not None else None,
             "rescue": rescue,
             "report": report,
@@ -3094,35 +3201,74 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
                 lost_note = GAME_EXIT_SKIP_NOTE
             else:
                 lost_note = ""
-            # 125 也可能是 maa 自己的退出码，所以还要确认日志里真有代理失误，
-            # 免得凭一个数字就多跑一趟。
+            # 代理失误只按刷理智那一块自己的输出判（#69）：整场日志里剿灭的真掉落会把
+            # 「一次没打成」盖掉（2026-11-24 早场）。125 也可能是 maa 自己的退出码，所以
+            # 还要确认那块里真有代理失误，免得凭一个数字就多跑一趟。
+            main_sections, spare_sections = farming_block_sections(stdout_lines + stderr_lines, plan)
+            main_lines = [line for part in main_sections for line in part]
+            spare_lines = [line for part in spare_sections for line in part]
+            main_wiped = bool(main_sections) and fight_wiped_out(main_lines)[0] > 0
+            tripped = (
+                return_code == PROXY_BREAK_CODE and proxy_failures(main_lines + spare_lines)[0] > 0
+            )
             if cancelled:
                 pass  # 停下就是停下：不补跑、不换关（#64）。
             elif lost_note:
                 if return_code == PROXY_BREAK_CODE or fight_failed_dry(stdout_lines + stderr_lines):
                     stderr_lines.append(lost_note)
-            elif return_code == PROXY_BREAK_CODE and fight_wiped_out(stdout_lines + stderr_lines)[0]:
-                # 熔断掐掉的是整条 maa run，基建/公招/商店/奖励也一起没了。补跑一趟
-                # 去掉 Fight 的链条把它们捞回来——StartUp 会顺手把卡在结算页的游戏
-                # 带回主界面。预算从总超时里扣，绝不额外撑长 Hermes 那一小时。
-                salvage_log = RUNS_DIR / f"{run_stem}-salvage.log"
-                salvage_code, salvage_out, salvage_err = _salvage_run(
-                    config=config,
-                    plan=plan,
-                    task_path=task_path,
-                    log_path=salvage_log,
-                    token=token,
-                    thread_id=thread_id,
-                    progress_message_id=progress_message_id,
-                    carry_lines=stdout_lines + stderr_lines,
-                    elapsed=(now_beijing() - started).total_seconds(),
-                    progress=progress,
-                )
-                if salvage_code is not None:
-                    return_code = salvage_code
-                    salvage_log_path = salvage_log
-                stdout_lines += salvage_out
-                stderr_lines += salvage_err
+            elif tripped or (main_wiped and not spare_sections):
+                if tripped:
+                    # 熔断掐掉的是整条 maa run，基建/公招/商店/奖励也一起没了。补跑一趟
+                    # 去掉 Fight 的链条把它们捞回来——StartUp 会顺手把卡在结算页的游戏
+                    # 带回主界面。预算从总超时里扣，绝不额外撑长 Hermes 那一小时。
+                    salvage_log = RUNS_DIR / f"{run_stem}-salvage.log"
+                    salvage_code, salvage_out, salvage_err = _salvage_run(
+                        config=config,
+                        plan=plan,
+                        task_path=task_path,
+                        log_path=salvage_log,
+                        token=token,
+                        thread_id=thread_id,
+                        progress_message_id=progress_message_id,
+                        carry_lines=stdout_lines + stderr_lines,
+                        elapsed=(now_beijing() - started).total_seconds(),
+                        progress=progress,
+                    )
+                    if salvage_code is not None:
+                        return_code = salvage_code
+                        salvage_log_path = salvage_log
+                    stdout_lines += salvage_out
+                    stderr_lines += salvage_err
+                # 主关一次没打成（熔断了或没熔断）且后备关还没打过：补跑完再单独补一趟
+                # 只打后备关（#69）。放在补跑之后，后备关也代理失误、照样熔断时，基建那几样
+                # 已经做完了；后备关之后不再往下试。补跑撞上超时 / 游戏退出 / 停下就不再补。
+                if (
+                    main_wiped
+                    and not spare_sections
+                    and return_code not in (124, GAME_EXITED_CODE, CANCEL_EXIT_CODE)
+                ):
+                    before = return_code
+                    fallback_log = RUNS_DIR / f"{run_stem}-fallback.log"
+                    fallback_code, fallback_out, fallback_err = _fallback_fight_run(
+                        config=config,
+                        plan=plan,
+                        task_path=task_path,
+                        log_path=fallback_log,
+                        token=token,
+                        thread_id=thread_id,
+                        progress_message_id=progress_message_id,
+                        carry_lines=stdout_lines + stderr_lines,
+                        elapsed=(now_beijing() - started).total_seconds(),
+                        progress=progress,
+                    )
+                    if fallback_code is not None:
+                        # 前面已经有错（补跑失败、熔断后没补跑）就留着前面的返回码；
+                        # 后备关被停下 / 超时 / 游戏退出要原样往下传。
+                        fallback_stopped = fallback_code in (124, GAME_EXITED_CODE, CANCEL_EXIT_CODE)
+                        return_code = fallback_code if before == 0 or fallback_stopped else before
+                        salvage_log_path = fallback_log
+                    stdout_lines += fallback_out
+                    stderr_lines += fallback_err
             elif return_code != 0 and fight_failed_dry(stdout_lines + stderr_lines):
                 # 主关一颗理智没花就 Error（2026-09-09 早场 SR-8 代理指挥未解锁），其余
                 # 链条 MaaCore 已经跑完。只补一趟 Fight 打后备关，预算同样从总超时里扣。
@@ -3200,7 +3346,13 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         duration = (now_beijing() - started).total_seconds()
         # 代理指挥失误到一关没打成，就算后面的链条都补回来了也不算成功——得让人
         # 看见红色去修作战录像，否则理智白挂在那儿谁也不知道。
-        proxy_batches, proxy_refunded = fight_wiped_out(stdout_lines + stderr_lines)
+        # 判据和战报逐块那几行、补跑、场次索引是同一份（`fight_outcomes()`，#69）。
+        fights = fight_outcomes(stdout_lines + stderr_lines, plan)
+        proxy_batches, proxy_refunded = wiped_out_totals(fights)
+        activity_stages = {str(stage).strip() for stage in (config.get("activity_stages") or [])}
+        proxy_note = proxy_wipe_note(
+            fights, [item["stage"] for item in fights if item["stage"] in activity_stages]
+        )
         game_exits = game_exit_count(stderr_lines)
         game_exit_gave_up = return_code == GAME_EXITED_CODE or any(
             GAME_EXIT_GAVE_UP in line and line.startswith(GAME_EXITED_NOTE) for line in stderr_lines
@@ -3267,6 +3419,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
             cancelled=cancelled,
             game_exits=game_exits,
             game_exit_gave_up=game_exit_gave_up and not cancelled,
+            proxy_note=proxy_note,
         )
         report_error = write_report_file(report_path, payload)
         if (session_open or cancelled) and token and channel_id:
@@ -3285,7 +3438,9 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         notify_body = (
             startup_error[:300]
             if (not ok and not cancelled and startup_error)
-            else summary[:400] or f"总耗时 {_format_duration(duration)}"
+            # 打空了就先说改刷了哪关、这关之后怎么办，再接逐项结果（#70）。
+            else ("\n".join(part for part in (proxy_note, summary) if part))[:400]
+            or f"总耗时 {_format_duration(duration)}"
         )
         maa_notify.notify(
             notify_title,
@@ -3340,6 +3495,10 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
             retries=connect_retries,
             restarts=offline_retries,
             game_exits=game_exits,
+            fights=[
+                {"stage": item["stage"], "times": item["times"], "wiped": item["wiped"]}
+                for item in fights
+            ],
         )
         merge_last_run(finished)
         marks["finished"] = True

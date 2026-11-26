@@ -1841,6 +1841,281 @@ class FightFallbackTests(unittest.TestCase):
         self.assertNotIn("已改刷后备关", alone)
 
 
+# 2026-11-24 08:00 早场的真实日志（节选自第 9 行起，一字不改）：剿灭最后一批「…理智 × 1…」带着
+# 真掉落，OS-7 第一批就全返还。旧代码拿整份日志判，剿灭的掉落把「一次没打成」盖掉了：
+# 索引记成 `task_failed`、没补跑；熔断也把剿灭那批算进连续失误，OS-7 只失误一批就停了。
+REAL_1124_AM_LOG = [
+    "StartUp Completed",
+    "Fight Start",
+    "Current sanity: 208/208",
+    "Mission started (1 times, use 25 sanity)",
+    "Drops: 初级作战记录 × 10, 合成玉 × 370, 声望 × 250, 龙门币 × 250",
+    "Current sanity: 108/208",
+    "Mission started (1 times, use 25 sanity)",
+    "Drops: 初级作战记录 × 9, 合成玉 × 320, 声望 × 240, 理智 × 1, 龙门币 × 240",
+    "Current sanity: 84/208",
+    "Fight Completed",
+    "Fight Start",
+    "Current sanity: 84/208",
+    "Mission started (4 times, use 84 sanity)",
+    "PRTS error",
+    "Drops: 理智 × 84",
+    "FailedToReportToPenguinStats, NotThreeStars",
+    "Summary",
+    "----------------------------------------",
+    "[启动国服] 08:01:07 - 08:01:39 (31s) Completed",
+    "----------------------------------------",
+    "[每日剿灭] 08:01:39 - 08:03:06 (1m 26s) Completed",
+    "Fight 米诺斯 5 times, drops:",
+    "1. 初级作战记录 × 10, 合成玉 × 370, 声望 × 250, 龙门币 × 250",
+    "5. 初级作战记录 × 9, 合成玉 × 320, 声望 × 240, 理智 × 1, 龙门币 × 240",
+    "total drops: 初级作战记录 × 49, 合成玉 × 1800, 声望 × 1240, 理智 × 1, 龙门币 × 1240",
+    "----------------------------------------",
+    "[刷理智] 08:03:06 - Unfinished",
+    "Fight OS-7 4 times, drops:",
+    "1. 理智 × 84",
+    "total drops: 理智 × 84",
+    "----------------------------------------",
+    "[基建换班] Unstarted",
+    "----------------------------------------",
+    "[公开招募] Unstarted",
+    "----------------------------------------",
+    "[信用商店] Unstarted",
+    "----------------------------------------",
+    "[领取奖励] Unstarted",
+    "----------------------------------------",
+    "[返回主界面] Unstarted",
+    "Error: Interrupted by user!",
+]
+
+# 后备关补跑那一趟：OS-9 打成了。
+SPARE_WON_LOG = [
+    "StartUp Completed",
+    "Fight Start",
+    "Mission started (6 times, use 126 sanity)",
+    "Drops: 晶体元件 × 7, 龙门币 × 1260",
+    "Fight Completed",
+    "[启动国服] 08:20:00 - 08:20:05 (5s) Completed",
+    "[刷理智·续] 08:20:05 - 08:30:00 (9m 55s) Completed",
+    "Fight OS-9 12 times, drops:",
+    "total drops: 晶体元件 × 7, 龙门币 × 1260",
+    "[返回主界面] 08:30:00 - 08:30:01 (1s) Completed",
+]
+
+# 后备关也代理失误、照样熔断。
+SPARE_WIPED_LOG = [
+    "StartUp Completed",
+    "Fight Start",
+    "Mission started (6 times, use 126 sanity)",
+    "Drops: 理智 × 126",
+    "Mission started (6 times, use 126 sanity)",
+    "Drops: 理智 × 126",
+    "[启动国服] 08:20:00 - 08:20:05 (5s) Completed",
+    "[刷理智·续] 08:20:05 - Unfinished",
+    "Fight OS-9 12 times, drops:",
+    "total drops: 理智 × 252",
+    "[返回主界面] Unstarted",
+]
+
+SALVAGED_LOG = [
+    "[启动国服] 08:10:00 - 08:10:05 (5s) Completed",
+    "[基建换班] 08:10:05 - 08:17:00 (6m 55s) Completed",
+    "[公开招募] 08:17:00 - 08:18:00 (1m) Completed",
+    "[信用商店] 08:18:00 - 08:18:30 (30s) Completed",
+    "[领取奖励] 08:18:30 - 08:19:00 (30s) Completed",
+    "[返回主界面] 08:19:00 - 08:19:01 (1s) Completed",
+]
+
+
+class ProxyWipeFallbackTests(unittest.TestCase):
+    """不变量 #69：刷理智代理失误、一次没打成 → 同场改刷后备关；判据只按那一块自己的输出。"""
+
+    def setUp(self) -> None:
+        isolate_stage_index(self)
+
+    def _plan(self, **extra: Any) -> maa_common.Plan:
+        return cast(maa_common.Plan, {
+            **maa_common.normalize_plan({"stage": "OS-7", "stage_source": "auto"}),
+            "farming_fallback_stage": "OS-9", "annihilation": True, **extra,
+        })
+
+    # --- 判据 -----------------------------------------------------------------
+    def test_the_real_1124_morning_reads_as_a_wipe_of_os7(self) -> None:
+        outcomes = maa_daily.fight_outcomes(REAL_1124_AM_LOG, self._plan())
+        self.assertEqual(
+            [(o["stage"], o["times"], o["wiped"]) for o in outcomes], [("OS-7", 0, True)]
+        )
+        batches, refunded = maa_daily.wiped_out_totals(outcomes)
+        self.assertEqual((batches, refunded), (1, 84))
+        # 整份日志的老判据被剿灭掉落骗了——这就是记成 task_failed 的原因。
+        self.assertEqual(maa_daily.fight_wiped_out(REAL_1124_AM_LOG), (0, 0))
+        failure = maa_daily.daily_failure(
+            startup_error="", offline_gave_up=False, connect_gave_up=False, timed_out=False,
+            proxy_batches=batches, return_code=maa_daily.PROXY_BREAK_CODE, home_verified=False,
+            cleanup_errors=[], inventory_error="",
+        )
+        self.assertEqual(failure, "proxy")
+        summary = maa_daily.extract_summary(REAL_1124_AM_LOG, [], plan=self._plan(), ok=False)
+        self.assertIn("⚔️ 刷理智：❌ 未完成（关卡 OS-7；实际完成 0 次", summary)
+        self.assertIn("当期剿灭 5 次", summary)
+
+    def test_a_mixed_batch_never_counts_toward_the_breaker(self) -> None:
+        stream = REAL_1124_AM_LOG[: REAL_1124_AM_LOG.index("Summary")]
+        # 剿灭那批「…理智 × 1…」带着真掉落：OS-7 只失误了一批，不该熔断。
+        self.assertEqual(maa_daily.proxy_failures(stream)[2], 1)
+        self.assertEqual(maa_daily.proxy_failures(stream + ["Drops: 理智 × 84"])[2], 2)
+
+    def test_the_same_split_feeds_the_summary_and_the_index(self) -> None:
+        merged = REAL_1124_AM_LOG + SALVAGED_LOG + SPARE_WON_LOG
+        outcomes = maa_daily.fight_outcomes(merged, self._plan())
+        self.assertEqual(
+            [(o["stage"], o["times"], o["wiped"]) for o in outcomes],
+            [("OS-7", 0, True), ("OS-9", 12, False)],
+        )
+        summary = maa_daily.extract_summary(merged, [], plan=self._plan(), ok=False, home_verified=True)
+        self.assertIn("实际完成 0 次；已改刷后备关 OS-9", summary)
+        self.assertIn("⚔️ 刷理智·续：✅ 完成（关卡 OS-9；12 次", summary)
+        self.assertIn("🏭 基建换班：✅ 完成", summary)
+
+    def test_the_note_names_the_spare_stage_and_how_to_retry(self) -> None:
+        outcomes = [
+            {"stage": "OS-7", "times": 0, "wiped": True, "proxy_batches": 2, "refunded": 378},
+            {"stage": "OS-9", "times": 12, "wiped": False, "proxy_batches": 0, "refunded": 0},
+        ]
+        note = maa_daily.proxy_wipe_note(outcomes, ["OS-7"])
+        self.assertIn("OS-7 代理指挥失误 2 批，理智已返还 ×378，一次没打成", note)
+        self.assertIn("已改刷 OS-9（12 次）", note)
+        self.assertIn("OS-7 之后不再自动选", note)
+        self.assertIn("在 App 里选一次 OS-7 即恢复", note)
+        # 不是活动关（不会暂停）就不许说「之后不再自动选」。
+        self.assertNotIn("不再自动选", maa_daily.proxy_wipe_note(outcomes, []))
+        self.assertEqual(maa_daily.proxy_wipe_note([{**outcomes[1]}], ["OS-9"]), "")
+        both = [outcomes[0], {**outcomes[1], "times": 0, "wiped": True, "proxy_batches": 1, "refunded": 252}]
+        self.assertIn("OS-7、OS-9 之后不再自动选", maa_daily.proxy_wipe_note(both, ["OS-7", "OS-9"]))
+        self.assertIn("理智留着没花", maa_daily.proxy_wipe_note(outcomes[:1], ["OS-7"]))
+
+    # --- 一整场 ---------------------------------------------------------------
+    def _execute(
+        self,
+        run_result: Any,
+        *,
+        salvage: Any = (0, SALVAGED_LOG, ["代理指挥失误熔断，已补跑剩余任务（不含刷理智）。"]),
+        fallback: Any = (0, SPARE_WON_LOG, ["刷理智 OS-7 失败且未消耗理智，已改刷后备关 OS-9（其余任务链不重跑）。"]),
+        plan: maa_common.Plan | None = None,
+    ) -> SimpleNamespace:
+        at = datetime(2026, 11, 27, 8, 0, tzinfo=BEIJING)
+        # `_execute()` 往返回的列表上 `+=`：给它副本，别把模块级的日志常量改掉。
+        run_result = (run_result[0], list(run_result[1]), list(run_result[2]), *run_result[3:])
+        salvage = (salvage[0], list(salvage[1]), list(salvage[2]))
+        fallback = (fallback[0], list(fallback[1]), list(fallback[2]))
+        lock = unittest.mock.MagicMock()
+        lock.__enter__.return_value = True
+        lock.__exit__.return_value = False
+        order = unittest.mock.MagicMock()
+        with tempfile.TemporaryDirectory() as raw, contextlib.ExitStack() as stack:
+            def stub(target: Any, name: str, **kwargs: Any) -> unittest.mock.MagicMock:
+                return stack.enter_context(patch.object(target, name, **kwargs))
+
+            stub(maa_daily, "RUNS_DIR", new=Path(raw))
+            stub(maa_daily, "now_beijing", return_value=at)
+            stub(maa_daily, "load_config", return_value={
+                "maa_config_dir": raw, "activity_stages": ["OS-9", "OS-8", "OS-7"],
+            })
+            stub(maa_daily, "load_json", return_value={})
+            stub(maa_daily, "effective_plan", return_value=plan or self._plan())
+            stub(maa_daily, "attach_annihilation", side_effect=lambda p, *_a, **_k: p)
+            stub(maa_daily, "attach_sanity_yield", side_effect=lambda p, *_a, **_k: p)
+            stub(maa_daily, "run_lock", return_value=lock)
+            stub(maa_daily, "cleanup_run_files")
+            stub(maa_daily, "atomic_write_text")
+            stub(maa_daily, "should_skip", return_value=False)
+            stub(maa_daily, "upstream_hard_block", return_value="")
+            stub(maa_playcover, "game_is_online", return_value=(False, ""))
+            merge = stub(maa_daily, "merge_last_run")
+            stub(maa_daily, "require_executable")
+            stub(maa_playcover, "verify_game_installed")
+            stub(maa_playcover, "launch_game")
+            stub(maa_playcover, "wait_for_game")
+            stub(maa_playcover, "settle_game_window", return_value="")
+            stub(maa_daily, "run_maa_resilient", return_value=run_result)
+            order.attach_mock(stub(maa_daily, "_salvage_run", return_value=salvage), "salvage")
+            order.attach_mock(stub(maa_daily, "_fallback_fight_run", return_value=fallback), "fallback")
+            stub(maa_daily, "capture_home_screenshot", return_value=(True, "", True, ""))
+            stub(maa_playcover, "close_game", return_value=[])
+            stub(maa_daily.maa_depot, "record_drops")
+            bark = stub(maa_daily.maa_notify, "notify")
+            code = maa_daily.execute("am")
+            report = json.loads((Path(raw) / "2026-11-27-am-080000-report.json").read_text("utf-8"))
+            index = maa_common.read_run_index(Path(raw))
+        notes = next(
+            (f["value"] for f in report["embeds"][0]["fields"] if f["name"] == "备注"), ""
+        )
+        return SimpleNamespace(
+            code=code, finished=merge.call_args_list[-1].args[0], notes=notes, index=index,
+            calls=[call[0] for call in order.mock_calls], bark=bark.call_args_list[-1],
+        )
+
+    def test_a_tripped_wipe_salvages_first_then_farms_the_spare_stage(self) -> None:
+        result = self._execute(
+            (maa_daily.PROXY_BREAK_CODE, REAL_1124_AM_LOG, ["连续 2 批代理指挥失误"], 0, 0)
+        )
+        self.assertEqual(result.calls, ["salvage", "fallback"])
+        self.assertEqual(result.code, 1)  # 打空了照样判红：得让人去重录三星。
+        self.assertEqual(result.finished["proxy_failure_batches"], 1)
+        row = result.index[-1]
+        self.assertEqual((row["status"], row["failure"]), ("failed", "proxy"))
+        self.assertEqual(row["fights"], [
+            {"stage": "OS-7", "times": 0, "wiped": True},
+            {"stage": "OS-9", "times": 12, "wiped": False},
+        ])
+        self.assertIn("已改刷 OS-9（12 次）", result.notes)
+        self.assertIn("OS-7 之后不再自动选", result.notes)
+        title, body = result.bark.args[:2]
+        self.assertIn("异常", title)
+        self.assertTrue(body.startswith("OS-7 代理指挥失误"))
+        self.assertIn("在 App 里选一次 OS-7 即恢复", body)
+        # 这一行就是明天自动定关跳过 OS-7 的证据。
+        self.assertEqual(
+            set(maa_common.proxy_paused_stages(result.index, ["OS-9", "OS-7"])), {"OS-7"}
+        )
+
+    def test_a_wipe_without_the_breaker_only_farms_the_spare_stage(self) -> None:
+        log = [line.replace("Unfinished", "(3m) Completed") for line in REAL_1124_AM_LOG]
+        result = self._execute((0, log, [], 0, 0))
+        self.assertEqual(result.calls, ["fallback"])
+        self.assertEqual(result.index[-1]["fights"][1], {"stage": "OS-9", "times": 12, "wiped": False})
+
+    def test_the_spare_stage_wiping_too_stops_there(self) -> None:
+        result = self._execute(
+            (maa_daily.PROXY_BREAK_CODE, REAL_1124_AM_LOG, ["连续 2 批代理指挥失误"], 0, 0),
+            fallback=(maa_daily.PROXY_BREAK_CODE, SPARE_WIPED_LOG, ["连续 2 批代理指挥失误"]),
+        )
+        self.assertEqual(result.calls, ["salvage", "fallback"])
+        self.assertEqual(
+            [(f["stage"], f["wiped"]) for f in result.index[-1]["fights"]],
+            [("OS-7", True), ("OS-9", True)],
+        )
+        self.assertIn("OS-7、OS-9 之后不再自动选", result.notes)
+
+    def test_no_spare_stage_means_salvage_only(self) -> None:
+        result = self._execute(
+            (maa_daily.PROXY_BREAK_CODE, REAL_1124_AM_LOG, ["连续 2 批代理指挥失误"], 0, 0),
+            plan=self._plan(farming_fallback_stage=""),
+            fallback=(None, [], []),
+        )
+        # 没有后备关时 `_fallback_fight_run()` 自己返回 None（`fallback_fight_plan()`）。
+        self.assertEqual(result.calls[0], "salvage")
+        self.assertIn("理智留着没花", result.notes)
+
+    def test_a_cancelled_salvage_never_farms_the_spare_stage(self) -> None:
+        result = self._execute(
+            (maa_daily.PROXY_BREAK_CODE, REAL_1124_AM_LOG, ["连续 2 批代理指挥失误"], 0, 0),
+            salvage=(maa_daily.CANCEL_EXIT_CODE, [], ["maa run 已按人工指令终止。"]),
+        )
+        self.assertEqual(result.calls, ["salvage"])
+        self.assertEqual(result.code, maa_daily.CANCEL_EXIT_CODE)
+
+
 # Text columns copied verbatim from ocrbox output on real 1920x1080 captures.
 HOME_OCR = "\n".join(
     [
