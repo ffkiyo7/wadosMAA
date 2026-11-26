@@ -234,6 +234,9 @@ def _save_override(phase: PlanPhase, key: str, value: Any, **extra: Any) -> Plan
         session = cast("dict[str, Any]", plan["sessions"].setdefault(phase, {}))  # pyright: ignore[reportTypedDictNotRequiredAccess]  # _today_override() 一定带 sessions
         session[key] = value
         session.update(extra)
+        if key == "stage" and session.get("farming_fallback_stage") == value:
+            # 后备关和主关一样就没有意义（`fallback_fight_plan()` 也不会用它）。
+            session["farming_fallback_stage"] = ""
         session["source"] = action_source()
         session["updated_at"] = now.isoformat()
         plan["updated_at"] = now.isoformat()
@@ -309,15 +312,16 @@ def set_stage(stage: str, phase: str) -> tuple[bool, str]:
         )
     was_running = is_run_locked()
     # 标成 discord：当天这一场的自动定关不再覆盖它（`maa_plan_card.apply_auto_stage()`）。
-    # 同时**清掉 drops 上限和后备关**：那两个是给缺口第一名算的，换了关就不成立了；
-    # 手动选的关一律打到理智不足为止（四期步骤 3b）。
+    # 同时**清掉 drops 上限**：那是给缺口第一名算的，换了关就不成立了；手动选的关一律
+    # 打到理智不足为止（四期步骤 3b）。没有上限就不渲染第二个刷理智块（#44），所以
+    # **当天自动算出的后备关留着**（#71）：手动选的关一次没打成（代理失误 / 空跑）时
+    # 照样改刷后备关，理智不白挂。和新关相同的后备关由 `_save_override()` 清掉。
     plan = _save_override(
         phase,
         "stage",
         stage,
         stage_source="discord",
         farming_drops={},
-        farming_fallback_stage="",
     )
     return done("stage_set", _confirmation(plan, was_running, phase))
 
@@ -2176,7 +2180,13 @@ def plan_today() -> tuple[bool, str, dict[str, Any]]:
                 {"item_id": item_id, "name": (names or {}).get(item_id, item_id), "count": count}
                 for item_id, count in drops.items()
             ],
-            "fallback_stage": str(plan.get("farming_fallback_stage") or ""),
+            # 手动选的关也留着当天的后备关（#71），但两个 App 只在自动定关时展示它，
+            # 这里照旧只给自动定关的那一场，界面上的意思不变。
+            "fallback_stage": (
+                str(plan.get("farming_fallback_stage") or "")
+                if plan.get("stage_source") == "auto"
+                else ""
+            ),
             "source": str(override.get("source") or ""),
             "updated_at": str(override.get("updated_at") or ""),
             "choices": [

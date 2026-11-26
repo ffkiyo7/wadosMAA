@@ -535,6 +535,8 @@ def _stage_choices(
     choices.extend(current_supply_choices(config))
     activities = config.get("activity_stages", [])
     drops = stage_drops(config)
+    # 代理失误暂停自动选的关照样列出来、照样能选（#70）：手动选一次就是重试入口。
+    paused = maa_farming.proxy_paused(config) if isinstance(activities, list) and activities else {}
     if isinstance(activities, list):
         for item in activities:
             stage = str(item).strip()
@@ -542,13 +544,12 @@ def _stage_choices(
                 # 活动关的主掉落从上游 `stages.json` 现取，新活动自动跟随，不靠手工表。
                 materials = "、".join((drops.get(stage) or {}).get("materials") or [])
                 label = f"{stage} · {materials}" if materials else stage
-                choices.append(
-                    (
-                        label,
-                        stage,
-                        f"当前开放活动关卡{'（主掉落 ' + materials + '）' if materials else ''}",
-                    )
+                description = (
+                    f"{paused[stage]}；重打三星后手动选它一次即恢复"
+                    if stage in paused
+                    else f"当前开放活动关卡{'（主掉落 ' + materials + '）' if materials else ''}"
                 )
+                choices.append((label, stage, description))
     selected = str(plan.get("stage", ""))
     if selected and selected not in {value for _label, value, _desc in choices}:
         choices.insert(1, (selected, selected, "当前计划关卡"))

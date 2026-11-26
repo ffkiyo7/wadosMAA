@@ -19,7 +19,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -1262,6 +1262,69 @@ def read_run_index(runs_dir: Path, limit: int | None = None) -> list[dict[str, A
             continue
         rows.append(row)
     return rows[-limit:] if limit else rows
+
+
+# 代理指挥失误「一次没打成」的关暂停自动选（不变量 #70）。这句会出现在计划卡和 App 的选关说明里。
+PROXY_PAUSE_REASON = "{stage} 代理指挥失误，已暂停自动选"
+
+
+def proxy_paused_stages(
+    rows: list[dict[str, Any]],
+    stages: Iterable[str],
+    *,
+    since: datetime | None = None,
+) -> dict[str, str]:
+    """场次索引推出来的「暂停自动选」的关：`{关: 一句原因}`（不变量 #70）。纯函数，不抛。
+
+    证据只有场次索引一份（谁也不另存冷却状态）：日常行按追加顺序逐行看，每关只认最后一件事——
+    这关代理失误、一次没打成 → 暂停；这关打成过（完成次数 > 0）→ 解除。没有时间到期。
+    - 新行看 `fights`（每块刷理智的 `{stage, times, wiped}`，`maa_daily.fight_outcomes()`）；
+    - 没有 `fights` 键的旧行：`failure == "proxy"` 视为 `stage` 被打空，`status == "success"`
+      视为 `stage` 打成。
+    只留 `stages`（当前活动关）里的关：活动换了就自然解除；`since`（当期活动开始时刻）之前
+    的行不算，免得复刻同名关被上一期的记录挡住。抄作业行不算。
+    """
+    wanted = {str(stage).strip() for stage in stages if str(stage).strip()}
+    paused: dict[str, bool] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") != "daily":
+            continue
+        if since is not None:
+            try:
+                started = datetime.fromisoformat(str(row.get("started_at") or ""))
+                if started.tzinfo is None or started < since:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        if "fights" in row:
+            fights = row.get("fights")
+            for fight in fights if isinstance(fights, list) else []:
+                if not isinstance(fight, dict):
+                    continue
+                stage = str(fight.get("stage") or "").strip()
+                try:
+                    times = int(fight.get("times") or 0)
+                except (TypeError, ValueError):
+                    times = 0
+                if not stage:
+                    continue
+                if fight.get("wiped") is True:
+                    paused[stage] = True
+                elif times > 0:
+                    paused[stage] = False
+            continue
+        stage = str(row.get("stage") or "").strip()
+        if not stage:
+            continue
+        if row.get("failure") == "proxy":
+            paused[stage] = True
+        elif row.get("status") == "success":
+            paused[stage] = False
+    return {
+        stage: PROXY_PAUSE_REASON.format(stage=stage)
+        for stage, is_paused in paused.items()
+        if is_paused and stage in wanted
+    }
 
 
 def cleanup_run_files(retention_days: int = 14, at: datetime | None = None) -> list[str]:

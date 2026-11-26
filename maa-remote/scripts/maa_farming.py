@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, cast
 
 from maa_common import (
     BEIJING,
@@ -758,6 +758,40 @@ def locked_activity_stage(
     return f"{stage} 没有通关记录（森空岛无本期进度、账本也没记）"
 
 
+def proxy_paused(
+    config: Config, at: datetime | None = None, *, activity_cache: Path | None = None
+) -> dict[str, str]:
+    """当前活动关里因代理指挥失误暂停自动选的关：`{关: 一句原因}`（不变量 #70）。永不抛。
+
+    只读场次索引（`maa_common.proxy_paused_stages()`），当期活动开始之前的行不算。
+    读不出来就当没有暂停——宁可再试一次，也不让推荐整条消失。
+    """
+    import maa_common
+    import maa_plan_card
+
+    try:
+        stages = [str(stage).strip() for stage in (config.get("activity_stages") or [])]
+        if not any(stages):
+            return {}
+        since: datetime | None = None
+        try:
+            source: Config = (
+                cast(Config, {**config, "maa_activity_cache": str(activity_cache)})
+                if activity_cache
+                else config
+            )
+            activity = maa_plan_card.current_activity(source, at)
+            if activity:
+                since = datetime.fromisoformat(str(activity["start_at"]))
+        except Exception:  # noqa: BLE001 — (c) 活动起点只是收窄证据的旁路信息
+            since = None
+        rows = maa_common.read_run_index(maa_common.RUNS_DIR)
+        return maa_common.proxy_paused_stages(rows, stages, since=since)
+    except Exception as exc:  # noqa: BLE001 — (c) 暂停名单是旁路信息，读不出来按没有处理
+        print(f"代理失误暂停名单读不出来：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return {}
+
+
 def candidate_stages(
     config: Config,
     at: datetime | None = None,
@@ -816,9 +850,16 @@ def candidate_stages(
             verdicts = {}
         locked = [why for why in verdicts.values() if why]
         navigable = [stage for stage in navigable if not verdicts.get(stage)]
+        # 代理指挥失误、一次没打成的关暂停自动选（#70）；手动选关不经过这里，永远放行。
+        paused = proxy_paused(config, moment, activity_cache=path)
+        skipped = [paused[stage] for stage in navigable if stage in paused]
+        navigable = [stage for stage in navigable if stage not in paused]
         if navigable:
             note = f"；跳过未解锁：{'、'.join(locked)}" if locked else ""
+            if skipped:
+                note += f"；{'；'.join(skipped)}"
             return set(navigable), True, f"活动期：候选集只有活动关（D5）{note}"
+        locked += skipped
     supplies = {
         stage
         for _label, stage, _desc in maa_plan_card.current_supply_choices(config, moment)

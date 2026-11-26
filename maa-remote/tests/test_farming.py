@@ -590,6 +590,152 @@ class FarmingCandidateSetTests(FarmingFixture):
         self.assertNotIn(stage, {"SR-7", "SR-8"})
 
 
+def _daily_row(stage: str, started: str, **extra: object) -> dict:
+    return {"kind": "daily", "phase": "am", "stage": stage, "started_at": started, **extra}
+
+
+class ProxyPauseTests(FarmingFixture):
+    """不变量 #70：代理失误、一次没打成的关暂停自动选，证据只有场次索引。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._runs = tempfile.TemporaryDirectory()
+        self.addCleanup(self._runs.cleanup)
+        self.runs_dir = Path(self._runs.name)
+        runs = patch.object(maa_common, "RUNS_DIR", self.runs_dir)
+        runs.start()
+        self.addCleanup(runs.stop)
+
+    def _index(self, *rows: dict) -> None:
+        for row in rows:
+            self.assertTrue(maa_common.append_run_index(self.runs_dir, row))
+
+    def _candidates(self):
+        cache = self.cache_dir / "StageActivityV2.json"
+        cache.write_text(json.dumps({"Official": {"sideStoryStage": {"SR": {"Activity": {
+            "Tip": "SideStory「月行水上」", "UtcStartTime": "2026/09/04 12:00:00",
+            "UtcExpireTime": "2026/09/18 03:59:59", "TimeZone": 8,
+        }, "Stages": [{"Value": "SR-8"}, {"Value": "SR-7"}]}}}}, ensure_ascii=False), encoding="utf-8")
+        return maa_farming.candidate_stages(
+            {**self.config, "activity_stages": ["SR-7", "SR-8"]}, self.at, activity_cache=cache,
+        )
+
+    # --- 纯函数：从索引行推出来 ------------------------------------------------
+    def test_old_rows_count_a_proxy_failure_as_a_wipe_of_their_stage(self) -> None:
+        """线上切到新代码那天的旧行没有 `fights`：`failure == "proxy"` 就算那关被打空。"""
+        rows = [
+            _daily_row("OS-7", "2026-11-23T08:00:01+08:00", status="failed", failure="proxy"),
+            _daily_row("OS-7", "2026-11-24T08:00:55+08:00", status="failed", failure="task_failed"),
+            _daily_row("OS-9", "2026-11-25T08:00:07+08:00", status="success", failure=None),
+            _daily_row("OS-7", "2026-11-25T22:00:09+08:00", status="failed", failure="proxy"),
+            _daily_row("OS-7", "2026-11-26T22:00:07+08:00", status="skipped", failure=None),
+        ]
+        paused = maa_common.proxy_paused_stages(rows, ["OS-9", "OS-8", "OS-7", "OS-4"])
+        self.assertEqual(paused, {"OS-7": "OS-7 代理指挥失误，已暂停自动选"})
+
+    def test_new_rows_read_each_fight_block(self) -> None:
+        rows = [_daily_row("OS-7", "2026-11-27T08:00:00+08:00", status="failed", failure="proxy", fights=[
+            {"stage": "OS-7", "times": 0, "wiped": True},
+            {"stage": "OS-9", "times": 12, "wiped": False},
+        ])]
+        self.assertEqual(set(maa_common.proxy_paused_stages(rows, ["OS-7", "OS-9"])), {"OS-7"})
+        # 后备关也打空：两关都暂停。
+        both = [_daily_row("OS-7", "2026-11-27T08:00:00+08:00", status="failed", fights=[
+            {"stage": "OS-7", "times": 0, "wiped": True},
+            {"stage": "OS-9", "times": 0, "wiped": True},
+        ])]
+        self.assertEqual(set(maa_common.proxy_paused_stages(both, ["OS-7", "OS-9"])), {"OS-7", "OS-9"})
+
+    def test_a_later_real_clear_lifts_the_pause_and_a_later_wipe_brings_it_back(self) -> None:
+        wipe = {"stage": "OS-7", "times": 0, "wiped": True}
+        clear = {"stage": "OS-7", "times": 9, "wiped": False}
+        rows = [
+            _daily_row("OS-7", "2026-11-25T22:00:00+08:00", status="failed", failure="proxy"),
+            # 用户手动选 OS-7 再跑一场，打成了 → 解除。
+            _daily_row("OS-7", "2026-11-27T12:00:00+08:00", status="success", fights=[clear]),
+        ]
+        self.assertEqual(maa_common.proxy_paused_stages(rows, ["OS-7"]), {})
+        rows.append(_daily_row("OS-7", "2026-11-28T08:00:00+08:00", status="failed", fights=[wipe]))
+        self.assertIn("OS-7", maa_common.proxy_paused_stages(rows, ["OS-7"]))
+
+    def test_a_row_where_the_block_never_ran_is_no_evidence(self) -> None:
+        rows = [
+            _daily_row("OS-7", "2026-11-25T22:00:00+08:00", status="failed", failure="proxy"),
+            # 新行带 `fights` 键但没开打（跳过 / 理智让路）：既不暂停也不解除。
+            _daily_row("OS-7", "2026-11-26T22:00:00+08:00", status="success", fights=[]),
+            _daily_row("OS-7", "2026-11-27T08:00:00+08:00", status="skipped", fights=[]),
+        ]
+        self.assertIn("OS-7", maa_common.proxy_paused_stages(rows, ["OS-7"]))
+
+    def test_the_pause_ends_with_the_activity(self) -> None:
+        """活动换了（这关不在当前活动关里）就解除；当期开始之前的行也不算（复刻同名关）。"""
+        rows = [_daily_row("OS-7", "2026-11-25T22:00:00+08:00", status="failed", failure="proxy")]
+        self.assertEqual(maa_common.proxy_paused_stages(rows, ["XX-7", "XX-8"]), {})
+        later = datetime(2027, 5, 1, 4, 0, tzinfo=BEIJING)
+        self.assertEqual(maa_common.proxy_paused_stages(rows, ["OS-7"], since=later), {})
+        earlier = datetime(2026, 11, 20, 16, 0, tzinfo=BEIJING)
+        self.assertIn("OS-7", maa_common.proxy_paused_stages(rows, ["OS-7"], since=earlier))
+
+    def test_copilot_rows_and_junk_never_count(self) -> None:
+        rows: list = [
+            {"kind": "copilot", "stage": "OS-7", "status": "failed", "failure": "proxy",
+             "started_at": "2026-11-25T18:10:09+08:00"},
+            "not a row",
+            _daily_row("OS-7", "2026-11-25T22:00:00+08:00", status="failed", fights=["junk", {"wiped": True}]),
+        ]
+        self.assertEqual(maa_common.proxy_paused_stages(rows, ["OS-7"]), {})
+
+    # --- 自动定关跳过、说明里写原因、手动选关照样放行 -----------------------
+    def test_auto_stage_skips_a_paused_stage_and_says_why(self) -> None:
+        self._index(
+            _daily_row("SR-8", "2026-09-09T22:00:00+08:00", status="failed", failure="proxy"),
+        )
+        stages, in_activity, reason = self._candidates()
+        self.assertTrue(in_activity)
+        self.assertEqual(stages, {"SR-7"})
+        self.assertIn("SR-8 代理指挥失误，已暂停自动选", reason)
+
+    def test_every_activity_stage_paused_falls_back_to_supplies(self) -> None:
+        self._index(
+            _daily_row("SR-7", "2026-09-09T08:00:00+08:00", status="failed", fights=[
+                {"stage": "SR-7", "times": 0, "wiped": True},
+                {"stage": "SR-8", "times": 0, "wiped": True},
+            ]),
+        )
+        stages, in_activity, reason = self._candidates()
+        self.assertFalse(in_activity)
+        self.assertIn("1-7", stages)
+        self.assertNotIn("SR-8", stages)
+        self.assertIn("SR-7 代理指挥失误，已暂停自动选", reason)
+
+    def test_rows_from_before_this_activity_started_do_not_pause(self) -> None:
+        # 活动缓存里这期 09-04 12:00 才开始。
+        self._index(_daily_row("SR-8", "2026-09-01T22:00:00+08:00", status="failed", failure="proxy"))
+        stages, _in_activity, _reason = self._candidates()
+        self.assertEqual(stages, {"SR-7", "SR-8"})
+
+    def test_an_unreadable_index_pauses_nothing(self) -> None:
+        (self.runs_dir / maa_common.RUN_INDEX_NAME).write_bytes(b"\xff\xfe not json\n")
+        stages, _in_activity, _reason = self._candidates()
+        self.assertEqual(stages, {"SR-7", "SR-8"})
+
+    def test_the_stage_list_still_offers_a_paused_stage_and_says_how_to_retry(self) -> None:
+        """App 的选关列表照样列出暂停的关（手动选永远放行），说明里写原因和重试办法。"""
+        self._index(_daily_row("SR-8", "2026-09-09T22:00:00+08:00", status="failed", failure="proxy"))
+        config: maa_common.Config = {**self.config, "activity_stages": ["SR-7", "SR-8"]}
+        with patch.object(maa_plan_card, "stage_drops", return_value={}):
+            choices = {stage: desc for _label, stage, desc in maa_plan_card._stage_choices({}, config)}
+        self.assertIn("SR-8 代理指挥失误，已暂停自动选", choices["SR-8"])
+        self.assertIn("手动选它一次即恢复", choices["SR-8"])
+        self.assertEqual(choices["SR-7"], "当前开放活动关卡")
+        with patch.object(maa_action, "load_config", return_value=config), patch.object(
+            maa_action, "_save_override", return_value=maa_common.normalize_plan({"stage": "SR-8"})
+        ) as save, patch.object(maa_action, "is_run_locked", return_value=False):
+            ok, _message = maa_action.set_stage("SR-8", "am")
+        self.assertTrue(ok)
+        save.assert_called_once()
+
+
 class FarmingFetchTests(unittest.TestCase):
     """抓取层：ETag 条件请求、缓存兜底、**失败一律不抛**（D-2 的教训）。"""
 
@@ -894,6 +1040,70 @@ class FarmingDropsTests(unittest.TestCase):
         self.assertNotIn("farming_drops", manual)
         self.assertNotIn("farming_fallback_stage", manual)
 
+    def _pick_by_hand(self, stage: str) -> maa_common.Plan:
+        """早场原本是自动定的 SR-8（上限 + 后备关 1-7），手动改成 `stage` 后的计划。"""
+        at = maa_common.now_beijing()
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            defaults = Path(tmp) / "defaults.json"
+            maa_common.atomic_write_json(defaults, {"stage": "1-7"})
+            maa_common.atomic_write_json(plan_path, {
+                "date": at.date().isoformat(),
+                "sessions": {"am": {
+                    "stage": "SR-8", "stage_source": "auto",
+                    "farming_drops": {"30043": 55}, "farming_fallback_stage": "1-7",
+                }},
+            })
+            with patch.object(maa_action, "PLAN_PATH", plan_path), patch.object(
+                maa_common, "PLAN_PATH", plan_path
+            ), patch.object(maa_common, "DEFAULTS_PATH", defaults), patch.object(
+                maa_action, "load_config", return_value={}
+            ), patch.object(maa_action, "is_run_locked", return_value=False), patch.object(
+                maa_action, "state_lock", return_value=contextlib.nullcontext()
+            ):
+                ok, _message = maa_action.set_stage(stage, "am")
+                self.assertTrue(ok)
+                return maa_common.effective_plan(at, "am")
+
+    def test_picking_a_stage_by_hand_keeps_the_spare_stage_but_never_a_second_block(self) -> None:
+        """不变量 #71：手动选关清掉上限、留着当天的后备关；没有上限就不渲染第二块。"""
+        plan = self._pick_by_hand("CE-6")
+        self.assertEqual((plan["stage"], plan["stage_source"]), ("CE-6", "discord"))
+        self.assertNotIn("farming_drops", plan)
+        self.assertEqual(plan["farming_fallback_stage"], "1-7")
+        toml = maa_daily.render_daily_toml(plan, {})
+        self.assertNotIn(maa_daily.FARMING_TASK_NAMES[1], toml)
+        self.assertNotIn("drops", toml)
+        # 战报也不会多一行「刷理智·续 ⏸️ 未执行」。
+        summary = maa_daily.extract_summary(["[刷理智] Fight Completed"], [], plan=plan, ok=True)
+        self.assertNotIn(maa_daily.FARMING_TASK_NAMES[1], summary)
+        # 手动选的关一次没打成时，后备关补跑照样能用。
+        retry = maa_daily.fallback_fight_plan(plan)
+        assert retry is not None
+        self.assertEqual(retry["stage"], "1-7")
+
+    def test_picking_the_spare_stage_by_hand_drops_the_spare_stage(self) -> None:
+        plan = self._pick_by_hand("1-7")
+        self.assertEqual(plan["stage"], "1-7")
+        self.assertNotIn("farming_fallback_stage", plan)
+        self.assertIsNone(maa_daily.fallback_fight_plan(plan))
+
+    def test_plan_today_only_shows_the_spare_stage_for_auto_sessions(self) -> None:
+        """App 只在自动定关时展示后备关：手动选关留着的后备关不出现在 `plan today` 里。"""
+        sessions = {
+            "am": {"stage": "CE-6", "stage_source": "discord", "farming_fallback_stage": "1-7"},
+            "pm": {"stage": "SR-8", "stage_source": "auto", "farming_fallback_stage": "1-7"},
+        }
+        with patch.object(
+            maa_action, "effective_plan",
+            side_effect=lambda phase, **_k: maa_common.normalize_plan(dict(sessions[phase])),
+        ), patch.object(maa_action, "load_config", return_value={}), patch.object(
+            maa_common, "session_override", return_value={}
+        ), patch("maa_plan_card._stage_choices", return_value=[]):
+            _ok, _message, data = maa_action.plan_today()
+        spare = {row["phase"]: row["fallback_stage"] for row in data["sessions"]}
+        self.assertEqual(spare, {"am": "", "pm": "1-7"})
+
     def test_picking_a_stage_by_hand_clears_the_cap(self) -> None:
         """手动选的关不带 drops 上限：那个上限是给缺口第一名算的。"""
         at = maa_common.now_beijing()
@@ -929,7 +1139,6 @@ class FarmingDropsTests(unittest.TestCase):
                 plan = maa_common.effective_plan(at, "am")
         self.assertEqual(plan["stage"], "CE-6")
         self.assertNotIn("farming_drops", plan)
-        self.assertNotIn("farming_fallback_stage", plan)
 
     def test_the_auto_stage_writer_records_the_cap_and_the_spare_stage(self) -> None:
         result = {

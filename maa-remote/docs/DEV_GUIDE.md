@@ -168,7 +168,7 @@ adapter 补丁只做精确查表，未知值、多值一律拒（#8，`test_adap
 
 **降级路径**（`degraded_reasons`，全部不抛、全部在卡上可见，#32）：抓取失败用缓存，缓存也没有当空数据；冷启动（`consumption_history`不足 2 次对表）或 ≥4 周零消耗 → 缺口项退 `farming_manual_weights`，**仍然自动定关但不写 drops 上限**；掉落表与手工表都查不到 → 不推荐，**永不猜关**。同分先比「理智/件」再比材料名，保证确定性。
 
-`stage_source` 是「这关是谁定的」的唯一依据，必须留在 `maa_common.PLAN_SESSION_FIELDS` 白名单；写它的只有 `apply_auto_stage()`（`auto`）与`maa_action.set_stage()`（`discord`）。手动选关时 `farming_drops` / `farming_fallback_stage` 被清空。
+`stage_source` 是「这关是谁定的」的唯一依据，必须留在 `maa_common.PLAN_SESSION_FIELDS` 白名单；写它的只有 `apply_auto_stage()`（`auto`）与`maa_action.set_stage()`（`discord`）。手动选关时 `farming_drops` 被清空、当天的 `farming_fallback_stage` 留着（#71）。
 
 ## 3.5 链路一半：活动上线自动抄作业（`maa_activity_watch.py`）
 **静默执行 + 事后汇报**（D6 / D11）。每 15 分钟一 tick，`activity_watch.lock` 防重叠。
@@ -563,6 +563,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 39 | 计划覆盖按场次：`plan.json` 是 `{date, sessions: {am, pm}, updated_at}`，`effective_plan(at, phase)` 只叠 `sessions[phase]`；`now` 永远叠不到；旧的按天格式读成空、不迁移、不抛 | `plan_sessions()` / `effective_plan()` / `_today_override()` + `PlanTests` / `SessionDailyTests` | — |
 | 40 | **保留核心**：晚场准备任务不跟随上游更新；无 Discord 时早/晚准备步骤（上游更新/活动探测/自动定关/清理/#56 体检）照常完成。**切线后退役**：计划卡两行 Discord 控件与登记表键 | `maa_plan_card.main()` / `build_components()` + `PlanCardPhaseTests` / `PlanCardNoDiscordTests` | — |
 | 54 | **保留核心**：手动关不进 `plan.json`、不带 drops 和后备关；距开着的场次不足 `manual_run_blackout_minutes` 不发卡不派发（除非显式 `--force`）；`maa_daily.py now <token>` 核验 `manual_run.json`。**切线后退役**：`hermes:btn:maa-now:` 选关卡按钮链路 | `run_now()` / `run_local()` / `run_start()` / `manual_run_blackout_reason()` + `manual_run_stage()` + `ManualRunCardTests` | — |
+| 71 | `plan set-stage` 手动选关清掉 `farming_drops`、留着当天自动算出的 `farming_fallback_stage`（和新关相同就清掉），手动选的关一次没打成时照样改刷后备关；没有上限就不渲染第二个刷理智块（#44）。`plan today` 只对 `stage_source == "auto"` 的那一场给出 `fallback_stage`，两个 App 的展示不变 | `set_stage()` / `_save_override()` / `plan_today()` + `test_picking_a_stage_by_hand_keeps_the_spare_stage_but_never_a_second_block` / `test_plan_today_only_shows_the_spare_stage_for_auto_sessions` | — |
 
 ### 8.3 Discord 与按钮（及解耦后通知出口）
 | # | 不变量 | 落点 | 来由 |
@@ -605,6 +606,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 42 | 活动未结束时候选集只有 `activity_stages ∩ 导航键`，结束当天退回 `1-7` + 资源本；判「还在」优先看日历。只管自动定关 | `candidate_stages()` + `FarmingCandidateSetTests` | — |
 | 43 | 外部数据抓取任何失败都不抛（缓存或空 + 原因）；缓存 0600、`matrix.json` 用 ETag；统一 UA，卡上带数据来源行；数据不 vendor 进仓库；单测一条都不许碰网 | `load_market_data()` / `_fetch_cached()` / `SOURCE_LINE` + `FarmingFetchTests` | [2026-09-02](./incidents/2026-09-02-unit-test-hit-prts.md) |
 | 45 | 理智查表两级 fail-closed：上游 `stages.json` → 一图流 `stage/info` **本地缓存**（只读不发请求）；都没有返回 `None`、条目不入轮。第二级是为 EX 关加的 | `cost_lookup()` + `FarmingExCostFallbackTests` | — |
+| 70 | 代理失误、一次没打成的活动关暂停自动选，**证据只有场次索引**（不另存状态）：`proxy_paused_stages()` 逐行看日常行，每关只认最后一件事——新行看 `fights` 的 `wiped` / `times > 0`，没有 `fights` 键的旧行 `failure == "proxy"` 算打空、`status == "success"` 算打成。没有时间到期，解除只有两条：之后打成过一次；这关不在当前 `activity_stages` 里（当期活动开始之前的行也不算）。`candidate_stages()` 跳过它并在候选说明里写原因，全被暂停就退回 1-7 + 资源本；手动选关永远放行（选关列表照样列出，说明里写重试办法）。读不出来一律当没有暂停、不抛 | `proxy_paused_stages()` / `proxy_paused()` / `candidate_stages()` / `_stage_choices()` + `ProxyPauseTests` | 2026-11-23～25 OS-7 连续 5 场代理失误 |
 
 ### 8.7 理智让路与 Depot
 | # | 不变量 | 落点 | 来由 |
@@ -867,6 +869,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `retries` / `restarts` / `window_fixes` | 日常：拿不到画面重开 maa run 的次数 / 没登录上重启游戏的次数 / 画面丢了把窗口摆回来的次数；停在主流程外的那种停下是 `null`。抄作业没有这些计数，都是 `null` |
 | `game_exits` | 日常：游戏中途退出、被停掉 maa run 的次数（#68）；跳过的场和抄作业是 `null`，旧行没有这个字段 |
 | `rescue` | 日常：`salvage`（代理失误后补跑基建等）/ `fallback`（改刷后备关）/ `null` |
+| `fights` | 日常：每块跑过的刷理智 `[{stage, times, wiped}]`，顺序同任务链（`刷理智`、`刷理智·续` / 后备关补跑）；`times` 是真打成的次数，`wiped` = 代理指挥失误、一次没打成。没开打的场是 `[]`，抄作业和旧行没有这个字段。「代理失误暂停自动选」只认它（#70） |
 | `won` / `total` | 只有抄作业：通过几项 / 一共几项 |
 | `report` / `progress` / `log` | 战报文件、进度文件、maa-cli 日志的路径（没有就是 `null`；抄作业另有 `snapshot`） |
 
