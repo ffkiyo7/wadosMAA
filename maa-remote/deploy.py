@@ -1266,23 +1266,51 @@ def check_deployment() -> dict[str, Any]:
     }
 
 
+HERMES_MODE_REFUSAL = (
+    "deploy.py 必须带 --standalone：不带时走旧 Hermes 模式，会往 ~/.hermes 写，"
+    "2026-11-24 切线后已停用。用法：python3 deploy.py --standalone [--check]"
+)
+
+
+def refuse_legacy_target(target_home: Path) -> None:
+    """独立模式的目标目录也不许是 `~/.hermes`：复用 `maa_common.refuse_legacy_hermes_home()`（G12）。"""
+    scripts = str(ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import maa_common
+
+    maa_common.refuse_legacy_hermes_home(target_home)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="only report whether deployment is current (read-only)")
     parser.add_argument("--standalone", action="store_true", help="deploy standalone Wado's MAA home without touching Hermes")
     parser.add_argument("--target-home", default="", help="target home directory for standalone mode")
     args = parser.parse_args(argv)
-    if is_standalone_mode(args.standalone):
-        target_home = resolve_standalone_home(args.target_home)
-        if args.check:
-            report = check_standalone(target_home)
-            print(json.dumps(report, ensure_ascii=False))
-            return 0 if report["ok"] else 1
-        result = deploy_standalone(target_home)
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-
+    if not is_standalone_mode(args.standalone):
+        # 旧 Hermes 模式（G12）：切线后停用，入口直接拒绝；代码留到「减法收尾」再删。
+        print(HERMES_MODE_REFUSAL, file=sys.stderr)
+        return 2
+    target_home = resolve_standalone_home(args.target_home)
+    try:
+        refuse_legacy_target(target_home)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if args.check:
+        report = check_standalone(target_home)
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report["ok"] else 1
+    result = deploy_standalone(target_home)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def legacy_hermes_main(check: bool = False) -> int:
+    """旧 Hermes 模式的部署 / `--check`。`main()` 已经走不到这里（G12），只留给单测守住旧逻辑，
+    等「减法收尾」连同 Hermes 补丁代码一起删。"""
+    if check:
         report = check_deployment()
         print(json.dumps(report, ensure_ascii=False))
         return 0 if report["ok"] else 1

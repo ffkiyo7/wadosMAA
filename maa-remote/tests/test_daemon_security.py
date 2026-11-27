@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -1116,6 +1119,25 @@ global.fetch = async (path, opts) => {{
                 self.assertTrue(ok_res["reloaded"])
                 self.assertEqual(ok_res["verified_via"], "cert_sha256")
                 self.assertEqual(ok_res["cert_sha256"], expected_sha2)
+
+
+class LegacyHomeArgumentTests(unittest.TestCase):
+    """G12：运维脚本的 --home 指到 ~/.hermes 直接报错退出，什么都不写。"""
+
+    def test_init_daemon_and_rotate_tls_refuse_a_legacy_home(self) -> None:
+        cases = (
+            (init_daemon, "init_daemon_home", ["--json-only"]),
+            (rotate_tls, "rotate_now", []),
+        )
+        for module, worker, extra in cases:
+            for raw in ("~/.hermes", "~/.hermes/", str(Path.home() / ".hermes")):
+                with self.subTest(module=module.__name__, raw=raw):
+                    err = io.StringIO()
+                    with patch.object(module, worker, side_effect=AssertionError("不该开工")), \
+                            contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                        module.main(["--home", raw, *extra])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("~/.wados-maa", err.getvalue())
 
 
 if __name__ == "__main__":

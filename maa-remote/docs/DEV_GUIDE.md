@@ -5,7 +5,7 @@
 > §3、§5 里关于 Discord 计划卡、按钮、子区、聊天的描述，对应的代码还在，但线上没有 Discord token，这些出口全部跳过（#63），只作理解代码用。正文里剩下的 `~/.hermes/state/maa/…` 路径，现在一律读作 `~/.wados-maa/state/maa/…`（代码里叫 `HERMES_HOME` 的常量就是这个目录）。
 
 ## 0. 心智模型：仓库 ≠ 运行时
-运行根目录（下称 `$WADOS_MAA_HOME`）按 `WADOS_MAA_HOME` → `HERMES_HOME` → `~/.wados-maa` 解析（`maa_common.resolve_home()`）。线上是 `~/.wados-maa`，开发副本是 `~/Developer/forks/maa-remote-devhome`。
+运行根目录（下称 `$WADOS_MAA_HOME`）按 `WADOS_MAA_HOME` → `HERMES_HOME` → `~/.wados-maa` 解析（`maa_common.resolve_home()`）。线上是 `~/.wados-maa`，开发副本是 `~/Developer/forks/maa-remote-devhome`。解析结果（展开 `~`、解析符号链接后）是 `~/.hermes` 就抛 `LegacyHermesHomeError`，模块导入时即报错退出，和 Mac App 的 `disallowLegacyHermesHome` 对齐；`init_daemon.py` / `rotate_tls.py` 的 `--home`、`deploy.py --target-home` 走同一个 `refuse_legacy_hermes_home()`。
 
 | 仓库里的 | 部署后运行于 | 谁负责搬运 |
 |---|---|---|
@@ -136,7 +136,7 @@
 | `scripts/ocrbox.swift` / `winmove.swift` / `barkcrypt.swift` | Vision OCR（watchdog、主页校验）/ AX 挪窗口 / Bark 加密，`deploy.py` 编译到 `$WADOS_MAA_HOME/scripts/` | 被调用 | <1s |
 | `daemon/wados-maa-launcher.swift` | 守护进程的固定签名入口，辅助功能权限授给它（S0-4 方案 B） | LaunchAgent 的 `ProgramArguments[0]` | — |
 | `daemon/init_daemon.py` / `rotate_tls.py` / `cutover.py` | 一次性运维：生成证书、Token、配对二维码 / 证书轮换（`--stage` 预生成、`--activate` 切换并重载）/ 生产切线与 `--rollback` | 人工，从仓库直接跑 | 秒级 |
-| `deploy.py` | 幂等部署 + 备份 + 编译；`--standalone` 部署到 `~/.wados-maa`（现行），不带时是旧 Hermes 模式（§7） | 人工 | 秒级 |
+| `deploy.py` | 幂等部署 + 备份 + 编译；`--standalone` 部署到 `~/.wados-maa`（现行），不带时直接报错退出（旧 Hermes 模式已停用，§7） | 人工 | 秒级 |
 | `skills/games/maa-operator/SKILL.md` | 旧 Hermes 时期约束 LLM 只能走 `maa_action.py` 的护栏；切线后不部署 | — | — |
 | `tests/test_*.py` | stdlib 单测，按领域分文件；共用桩 `tests/_helpers.py`，隔离层 `tests/_isolation.py`（§9） | 人工 / CI | 约 6s |
 | `.github/workflows/tests.yml` | CI：macOS 上 3.11 / 3.12 × 两种 HOME 跑单测 + ruff + pyright（§9） | push / PR | 几分钟 |
@@ -496,7 +496,7 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
 `defaults.json` 写入口是 `maa_action defaults set stage <关>` / `defaults set task <环节> <on|off>`（只给 GUI，写时带 `source` / `updated_at`）；`plan.json` 是带日期戳的今日覆盖；`medicine` / `stone` 不在可变状态里，由 runner 硬编码。
 
 ## 7. 部署链路（`deploy.py`）
-现行是**独立模式**（`--standalone`，或只设了 `WADOS_MAA_HOME`、没设 `HERMES_HOME`），目标默认 `~/.wados-maa`，可用 `--target-home` 改。**不带 `--standalone` 且没设 `WADOS_MAA_HOME` 时走旧 Hermes 模式、写 `~/.hermes`，切线后不要这样跑。**
+现行是**独立模式**（`--standalone`，或只设了 `WADOS_MAA_HOME`、没设 `HERMES_HOME`），目标默认 `~/.wados-maa`，可用 `--target-home` 改（不许是 `~/.hermes`）。**其余情况原本走旧 Hermes 模式、写 `~/.hermes`；现在 `main()` 直接报错退出（退出码 2，提示必须带 `--standalone`），`--check` 也一样。** Hermes 模式的代码收在 `legacy_hermes_main()`，入口走不到，只留给单测，等「减法收尾」再删。
 
 ```bash
 python3 -m unittest discover -s tests -v       # 必须在 maa-remote/ 里跑
@@ -628,6 +628,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 58 | 状态文件读时校验、写时带 `schema_version`（§6.1）；`config` / `plan` / `manual_run` 遇未知更高版本拒跑，`last_run` 告警宽读；所有读取都过 `check_schema()`；`schema_version` 不进 `PRESERVED_RUNTIME_CACHE_KEYS` | `check_schema()` / `*_SCHEMA_VERSION` + `migrate_live_config()` + `tests/test_state_schema.py` | — |
 | 65 | **扩展保留（覆盖日常 + 抄作业与 `run_id` 命名）**：本场进度文件 `runs/<run_id>.progress.json`（日常 `kind="daily"`、抄作业 `kind="copilot"`，均含 `run_id`）：字段只增不改语义（改语义就升 `schema_version`）；写失败（含解析异常）只打一行 stderr，绝不影响跑场；`RunProgressFile` / `CopilotProgressFile` 的方法永不抛；GUI 只读不写。日常 `notes` 文本只来自 `PROGRESS_NOTES`、步骤名只来自 `PROGRESS_STEPS`，两者都在 `test_ui_copy` 的禁用词扫描里；只在恢复点加 note，不改控制流 | `RunProgressFile` / `CopilotProgressFile` / `run_maa()` / `_execute()` / `_batch_run_locked()` + `ProgressFileTests` / `CopilotBatchExecutionTests` | REVIEW_2026-11-09 §1.3 |
 | 66 | **扩展保留（覆盖抄作业 `report`/`progress` 与 `run_id` 五类文件）**：场次索引 `runs/index.jsonl` 只追加：日常（含手动场）和抄作业每场结束写一行（`id == run_id`，带 `report`/`progress`/`log` 路径；五类产物均以 `run_id` 命名、互不覆盖，读取层兼容旧 `<日期>-<场次>` 命名）。一行一次 `O_APPEND` 写入、持 `runs/index.lock`；超过 `RUN_INDEX_TRIM_AT` 行才在同一把锁里裁到最近 `RUN_INDEX_KEEP` 行；`cleanup_run_files()` 不碰这两个文件。`append_run_index()` 永不抛，写不进去只打一行 stderr；日常一场只写一行。字段只增不改语义，读的一方跳过坏行和更高版本的行；GUI 只读不写。全库只有 `maa_daily.py` / `maa_copilot_worker.py` 调它 | `append_run_index()` / `read_run_index()` / `record_daily_run()` / `record_copilot_run()` / `resolve_run_artifact()` + `tests/test_run_index.py` / `DiscordOptionalTests` / `CopilotBatchExecutionTests` | REVIEW_2026-11-09 §1.2 |
+| 72 | 运行根目录永不是 `~/.hermes`：`resolve_home()` 解析结果（展开 `~`、解析符号链接和尾斜杠后）等于当前用户的 `~/.hermes` 就抛 `LegacyHermesHomeError`，判断只有 `refuse_legacy_hermes_home()` 一份，`init_daemon.py` / `rotate_tls.py` 的 `--home` 和 `deploy.py --target-home` 都走它；`deploy.py` 不是独立模式时直接报错退出，走不到 Hermes 模式 | `refuse_legacy_hermes_home()` / `resolve_home()` / `deploy.main()` + `test_resolve_home_refuses_the_legacy_hermes_home` / `LegacyHomeArgumentTests` / `DeployRefusesHermesModeTests` | REVIEW_2026-11-25 G12 |
 
 ### 8.6 材料推荐与自动定关
 | # | 不变量 | 落点 | 来由 |
@@ -771,7 +772,7 @@ python3 scripts/maa_daemon.py --once                  # 调度器只走一个 ti
 | 截图挂着「是否花费 1 纯源石兑换 180 合成玉」 | 点击落进顶栏触控区；看 `asst.log` 那次 `Click with scaled coordinates`（[2026-11-05](./incidents/2026-11-05-originite-exchange-popup.md)） |
 | 基建停在「撤下宿舍锁定位置的干员」 | profile 的 `user_resource = true`、`~/.config/maa-cli/resource/tasks/tasks.json` 是否部署；诊断任务应出现 `InfrastDormDoubleConfirmed` 后到 `Infrast Completed` |
 | 计划卡红「上游更新失败」，detail 是 `SecureTransport error … class=Net (12)` | 失败的是 `maa hot-update`（detail 里没有「MaaCore 更新失败，未更新热更新资源」）；查 `cli.toml` 的 `backend` 是否 `git`（§11 第 18 条）。复现：`MAA_CONFIG_DIR=~/.config/maa-cli maa hot-update --batch -vv` |
-| `deploy.py` 报 “no longer matches baseline” | 忘了带 `--standalone`，跑成了旧 Hermes 模式（§7） |
+| `deploy.py` 报「必须带 --standalone」 | 忘了带 `--standalone`；旧 Hermes 模式入口已停用（§7） |
 | iPhone 连不上 | 局域网：`curl -k https://127.0.0.1:18170/healthz`；在外：`logs/cloudflared.log`、`launchctl print gui/$(id -u)/io.github.ffkiyo7.wados-maa.cloudflared`；指纹不对看 `daemon/active_tls.json`（§13） |
 | 收不到 Bark | `daemon.json` 的 `notify_backend` 是不是 `bark`；`secrets.json` 有没有两把密钥；`scripts/barkcrypt` 在不在；脚本 stderr 里的 notify 行（#63 只记日志不报错）。可调 `POST /api/v1/notify/test` |
 

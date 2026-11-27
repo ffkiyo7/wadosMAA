@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -31,11 +32,58 @@ if TYPE_CHECKING:
 BEIJING = ZoneInfo("Asia/Shanghai")
 
 
+class LegacyHermesHomeError(RuntimeError):
+    """运行根目录指到了已停用的 `~/.hermes`（G12，与 Mac App 的 `disallowLegacyHermesHome` 对齐）。"""
+
+
+def _real_path(path: Path) -> str:
+    try:
+        return os.path.realpath(path)
+    except (OSError, RuntimeError, ValueError):
+        return os.path.abspath(path)
+
+
+def is_legacy_hermes_home(path: Path | str) -> bool:
+    """`path`（展开 `~`、解析符号链接和尾斜杠后）是不是当前用户的 `~/.hermes`。"""
+    homes = {Path.home()}
+    try:
+        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir))
+    except (KeyError, OSError):
+        pass
+    target = _real_path(Path(str(path).strip()).expanduser())
+    return any(target == _real_path(home / ".hermes") for home in homes)
+
+
+def refuse_legacy_hermes_home(path: Path | str) -> Path:
+    """运行根目录的唯一闸门：是 `~/.hermes` 就抛 `LegacyHermesHomeError`，否则返回展开 `~` 后的路径。
+
+    2026-11-24 切线后 `~/.hermes` 只剩拒绝桩；指到那里会把状态、证书、Token 哈希和另一把
+    `run.lock` 落到旧目录，和线上场次的互斥失效。`resolve_home()`、`init_daemon.py` /
+    `rotate_tls.py` 的 `--home` 都走这里。
+    """
+    candidate = Path(str(path).strip()).expanduser()
+    if is_legacy_hermes_home(candidate):
+        raise LegacyHermesHomeError(
+            f"运行根目录 {candidate} 是已停用的 ~/.hermes（2026-11-24 已切线），拒绝读写。"
+            "请改用 ~/.wados-maa：设 WADOS_MAA_HOME=~/.wados-maa，"
+            "或去掉指向 ~/.hermes 的 HERMES_HOME / --home。"
+        )
+    return candidate
+
+
 def resolve_home(env: Mapping[str, str] | None = None) -> Path:
-    """解析运行根目录：`WADOS_MAA_HOME` → `HERMES_HOME` → `~/.wados-maa`。"""
+    """解析运行根目录：`WADOS_MAA_HOME` → `HERMES_HOME` → `~/.wados-maa`。
+
+    解析到 `~/.hermes` 直接抛 `LegacyHermesHomeError`（模块导入时就会执行，报错即退出）。
+    """
     source = os.environ if env is None else env
     raw = (source.get("WADOS_MAA_HOME") or source.get("HERMES_HOME") or "").strip()
-    return Path(raw).expanduser() if raw else Path.home() / ".wados-maa"
+    return refuse_legacy_hermes_home(raw) if raw else Path.home() / ".wados-maa"
+
+
+def home_from_arg(raw: str) -> Path:
+    """运维脚本 `--home` 参数：填了就过 `refuse_legacy_hermes_home()`，没填按 `resolve_home()`。"""
+    return refuse_legacy_hermes_home(raw) if raw.strip() else resolve_home()
 
 
 WADOS_MAA_HOME = resolve_home()

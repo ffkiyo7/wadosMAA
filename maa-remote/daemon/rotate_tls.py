@@ -406,7 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--activate", action="store_true", help="激活已预生成的 next 证书并重载 daemon / cloudflared")
     args = parser.parse_args(argv)
 
-    home = Path(args.home).expanduser() if args.home else maa_common.resolve_home()
+    try:
+        home = maa_common.home_from_arg(args.home)
+    except maa_common.LegacyHermesHomeError as exc:
+        parser.error(str(exc))
     try:
         if args.stage:
             out = stage_next_cert(home, lan_ip=args.lan_ip, days=args.days)

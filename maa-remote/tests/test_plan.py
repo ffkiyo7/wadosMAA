@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import os
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,58 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(maa_common.is_app_source("gui"))
         self.assertTrue(maa_common.is_app_source("ios"))
         self.assertFalse(maa_common.is_app_source("discord"))
+
+    def test_resolve_home_refuses_the_legacy_hermes_home(self) -> None:
+        """G12：解析到 ~/.hermes（含 `~` 写法、尾斜杠、绝对路径、符号链接）一律报错，提示改用 ~/.wados-maa。"""
+        legacy = str(Path.home() / ".hermes")
+        for env in (
+            {"HERMES_HOME": "~/.hermes"},
+            {"HERMES_HOME": "~/.hermes/"},
+            {"HERMES_HOME": legacy},
+            {"HERMES_HOME": legacy + "/"},
+            {"WADOS_MAA_HOME": "~/.hermes"},
+            {"WADOS_MAA_HOME": " ~/.hermes/ ", "HERMES_HOME": "/tmp/b"},
+            {"WADOS_MAA_HOME": "", "HERMES_HOME": "~/.hermes"},
+        ):
+            with self.subTest(env=env):
+                with self.assertRaises(maa_common.LegacyHermesHomeError) as caught:
+                    maa_common.resolve_home(env)
+                self.assertIn("~/.wados-maa", str(caught.exception))
+                self.assertIn(".hermes", str(caught.exception))
+        with tempfile.TemporaryDirectory() as raw:
+            link = Path(raw) / "looks-fine"
+            link.symlink_to(Path.home() / ".hermes")
+            with self.assertRaises(maa_common.LegacyHermesHomeError):
+                maa_common.resolve_home({"WADOS_MAA_HOME": str(link)})
+            # 普通临时目录照常；WADOS_MAA_HOME 优先时旧的 HERMES_HOME 不参与解析
+            self.assertEqual(maa_common.resolve_home({"WADOS_MAA_HOME": raw}), Path(raw))
+            self.assertEqual(
+                maa_common.resolve_home({"WADOS_MAA_HOME": raw, "HERMES_HOME": "~/.hermes"}), Path(raw)
+            )
+        # 只有正好是 ~/.hermes 才拒绝，名字像的不算
+        self.assertEqual(
+            maa_common.resolve_home({"HERMES_HOME": "/tmp/.hermes"}), Path("/tmp/.hermes")
+        )
+        self.assertEqual(maa_common.home_from_arg(""), maa_common.resolve_home())
+        with self.assertRaises(maa_common.LegacyHermesHomeError):
+            maa_common.home_from_arg("~/.hermes")
+
+    def test_importing_with_the_legacy_hermes_home_fails_with_a_clear_message(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in ("WADOS_MAA_HOME", "HERMES_HOME")}
+        env["HERMES_HOME"] = "~/.hermes"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-c", "import maa_common"],
+            cwd=str(Path(__file__).resolve().parents[1] / "scripts"),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LegacyHermesHomeError", result.stderr)
+        self.assertIn("请改用 ~/.wados-maa", result.stderr)
 
     def test_run_lock_persists_run_id(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

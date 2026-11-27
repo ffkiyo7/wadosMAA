@@ -179,7 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--invert-qr", action="store_true", help="反色二维码（深色终端更易扫描）")
     args = parser.parse_args(argv)
 
-    home = Path(args.home).expanduser() if args.home else maa_common.resolve_home()
+    try:
+        home = maa_common.home_from_arg(args.home)
+    except maa_common.LegacyHermesHomeError as exc:
+        parser.error(str(exc))
     result = init_daemon_home(
         home,
         lan_ip=args.lan_ip,

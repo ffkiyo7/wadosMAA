@@ -166,7 +166,9 @@ class DeployCheckTests(unittest.TestCase):
     def run_check(self) -> tuple[int, str]:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = deploy.main(["--check"])
+            # 入口 `main()` 不带 --standalone 已直接拒绝（G12）；旧 Hermes 模式的 --check 逻辑经
+            # `legacy_hermes_main()` 继续守着，等「减法收尾」一起删。
+            code = deploy.legacy_hermes_main(check=True)
         return code, out.getvalue()
 
     def test_script_names_match_the_repository_scripts(self) -> None:
@@ -634,6 +636,38 @@ class StandaloneDeployTests(unittest.TestCase):
         with patch.dict(os.environ, {"WADOS_MAA_HOME": "/tmp/x", "HERMES_HOME": "/tmp/y"}, clear=False):
             self.assertFalse(deploy.is_standalone_mode(False))
             self.assertTrue(deploy.is_standalone_mode(True))
+
+
+class DeployRefusesHermesModeTests(unittest.TestCase):
+    """G12：不带 --standalone 的旧 Hermes 模式入口直接报错，什么都不写。"""
+
+    def run_main(self, argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        legacy = patch.object(deploy, "legacy_hermes_main", side_effect=AssertionError("走到了 Hermes 模式"))
+        standalone = patch.object(deploy, "deploy_standalone", side_effect=AssertionError("不该部署"))
+        with patch.dict(os.environ, env, clear=False), legacy, standalone, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = deploy.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_deploy_without_standalone_refuses(self) -> None:
+        for env in ({"HERMES_HOME": "/tmp/h", "WADOS_MAA_HOME": ""}, {"HERMES_HOME": "", "WADOS_MAA_HOME": ""},
+                    {"HERMES_HOME": "/tmp/h", "WADOS_MAA_HOME": "/tmp/w"}):
+            for argv in ([], ["--check"]):
+                with self.subTest(env=env, argv=argv):
+                    code, out, err = self.run_main(argv, env)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("--standalone", err)
+                    self.assertIn("~/.hermes", err)
+
+    def test_standalone_target_home_cannot_be_the_legacy_hermes_home(self) -> None:
+        for raw in ("~/.hermes", "~/.hermes/", str(Path.home() / ".hermes")):
+            with self.subTest(raw=raw):
+                code, out, err = self.run_main(["--standalone", "--target-home", raw], {})
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("~/.wados-maa", err)
 
 
 class DeployDefaultsStageTests(unittest.TestCase):

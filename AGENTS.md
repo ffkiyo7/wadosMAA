@@ -80,7 +80,7 @@
 1. 在 `maa-remote/` 跑单测和静态检查（同上）。
 2. `git -C ~/Developer/wados-maa-deploy merge --ff-only dev`
 3. 确认没有正在跑或 30 分钟内要开跑的场次：看 `~/.wados-maa/state/maa/run.lock` 和 `schedule show`。
-4. 部署并体检。**必须带 `--standalone`**：不带时 `deploy.py` 走旧的 Hermes 模式，会往 `~/.hermes` 写。
+4. 部署并体检。**必须带 `--standalone`**：不带时 `deploy.py` 直接报错退出（旧的 Hermes 模式会往 `~/.hermes` 写，入口已停用）。
 
    ```bash
    cd ~/Developer/wados-maa-deploy/maa-remote && python3 deploy.py --standalone && python3 deploy.py --standalone --check
