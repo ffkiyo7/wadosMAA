@@ -1,51 +1,86 @@
-# 交接说明（2026-11-24，北京时间）
+# 交接说明（2026-11-27 09:50，北京时间）
 
 ## 现在的状态
 
-- 解耦与 iOS 规划的 Phase 0～3 已全部完成；Phase 4 代码已部署，等真机验收（见下）。11-24 09:52 生产切线，线上运行根目录是 `~/.wados-maa`，细节见 `docs/specs/P3_IOS_APP_AND_CUTOVER.md`「当前进度」。
-- 常驻进程：LaunchAgent `io.github.ffkiyo7.wados-maa.daemon`（调度器 + HTTPS API，端口 18170）和 `io.github.ffkiyo7.wados-maa.cloudflared`（隧道 `maa.luxraykit.com`）。
-- 切线后线上首场 `2026-11-24-am-095250` 跑通，Bark 战报送达。iPhone 和 Mac App 都连着线上。
-- `~/.hermes`：MAA 的 cron 已停，按钮已删，`scripts/maa_*.py` 是拒绝桩；17 条非 MAA cron、`ai.hermes.gateway` 照常跑。
-- 代码：`dev` = `main`，两个 worktree 都干净；**还没 push**。
-- 11-24 核对：maa-remote 935 个单测通过，ruff、pyright 0 报错；`shared` 21 个测试通过；iOS、Mac App 编译通过。
+- 线上运行根目录 `~/.wados-maa`（11-24 切线）。常驻：`io.github.ffkiyo7.wados-maa.daemon`（调度 + HTTPS API，18170）、`io.github.ffkiyo7.wados-maa.cloudflared`（隧道 `maa.luxraykit.com`）。`~/.hermes` 只跑非 MAA 业务，别往那里部署。
+- 代码：
+  - `dev`、`main` 和部署 worktree 都在 `cb3bed8`，就是线上版本；比 `origin/dev` 多 10 个提交，**没 push**。
+- 11-27 09:44 部署修复批次后：1008 个单测通过，ruff / pyright 0 问题，`deploy.py --standalone --check` ok，守护进程已重启，调度状态正常（今天早场没有被重跑）。
+- 仓库对表（Depot）11-27 00:28 已打开，11-27 04:30 第一次对表成功；11-27 08:00 早场刷 OS-9 成功（16 次，没有打空）。
 
-## 接下来做什么
+## 11-26～27 这一轮做了什么
 
-1. **Phase 4 验收**（`docs/specs/P4_AUTO_RESIGN_AND_P2.md`「当前进度」）：代码 11-24 13:52 已部署。
-   - 真机续签：11-24 23:47 手动跑通，有效期到 12-01 23:47，新版 App 已装。自动续签 11-29 23:47 窗口打开后看 `maa_ios_resign.py status`。
-   - 快捷指令：11-24 已建好，手动运行回 `not_due`。11-29 窗口打开后回家时看 `last_trigger` 是否为 `shortcut`。
-   - 证书轮换演练：11-25 00:00 通过，App 无需重新配对。
-   - 还要在真机上走一遍设置页 P2（高级配置、仓库对表开关）。
-   - 全部通过后勾 S4-5 清单。
-2. **抄作业导航通用化**（用户 11-24 确认要做，等放行）：
-   - 「进度未知」不要当成「没通」去补前置关。手动轮直达目标区域，自动轮停下并说明原因。
-   - 区域入口识别别再靠 `ZONE_OCR_TILES` 固定裁剪，改成通用方案。
-3. **11-09 评审还剩的**（`docs/REVIEW_2026-11-09.md`）：
-   - 台前调度暂停（#62）真机长期有效的话，删掉旧救援补丁：`front_finder`、`window_shelved`、`winmove` 挪屏、`SCREENCAP_SETTLE_*`，以及对应配置和不变量。
-   - P2 第 12 项：逐环节执行 + 统一恢复梯子 + 认画面。
-   - 第 13 项（调度搬出 Hermes）已由内置调度器完成，不用再做。
-   - 小尾巴：
-     - 每场的基建/公招/商店/领奖开关（现在单场只能开关刷理智）。
-     - 三个「定时场前 N 分钟」合并成一个。
-     - `runs/index.jsonl` 不收锁冲突场、Depot、资源更新。
-     - 抄作业已写 `progress.json`，可评估删掉 `RunStageParser`。
-     - 清理 `gui/ExportOptions.plist`。
-4. 要不要 push `dev` / `main`，由用户决定。
+1. **评估文档**：`docs/EVAL_RUST_2026-11-26.md`。结论是不换语言，这个项目的问题从来不在性能上。理由和重新评估 Rust 的触发信号见对话结论，要点：
+   - 守护进程的 HTTP/TLS 层反复出协议问题 → 只换那一层；
+   - 解释器漂移再出事 → 考虑单个二进制；
+   - 证据批做完后，正则解析仍是主要故障来源，而且 maa-cli 上游不收补丁 → 考虑自写执行器。
+2. **OS-7 代理失误**（`df58cc9`、`bee28ee`，已部署）：
+   - 根因：活动期自动定关对三个活动关打成同分 0.70（稀缺、效率都顶到 1，库存够 30 天，缺口记 0），按「理智/件」决胜，所以永远选 OS-7。OS-7 11-23 起 5 场全部代理失误、一次没打成，系统没有记住。
+   - 改法：一块刷理智被打空时，同场改刷后备关；打空的关**暂停自动选**（不变量 #70）。证据只认 `runs/index.jsonl`（新字段 `fights`），没有时间到期；之后经 MAA 打成一次，或活动换了，就解除。手动选关永远放行，并保留后备关（#71）。
+   - 顺带修了：失败分类、熔断、补跑原来拿整份日志判，被剿灭的真掉落干扰（11-24 早场因此被记成 `task_failed`），现在统一按每块刷理智判（#69）。
+   - **真机没跑过**，第一次真发生代理失误时看战报和 `fights`。
+   - 你自己在游戏里打（不经过 MAA），系统看不见。重录三星后要在 App 里手动选一次 OS-7，那一场跑成功才解除暂停。
+3. **DEV_GUIDE §0.6 设计原则**（`bea83f4`）：一是证据留全，二是自动修复的门槛，附现有自动修复的盘点表。
+
+## 已拍板的决定（11-26～27）
+
+- 不换语言（Rust、Swift、Go 都不换）。
+- 失败关卡冷却不按时间解除。
+- 活动自动抄作业**降级为只支持手动派发**（D，未做）。其他功能不动。
+- 自动定关继续好好维护。库存都够时**按「库存能撑天数」选关**（C，未做）。Depot 已重新打开。
+- iOS 不买付费开发者账号，继续自动续签。
+- MaaCore 继续走 Beta，跟不上了再说。
+- 维护预算没法按人工小时算（代码主要由 agent 写），所以要求是「证据留全、少要人确认」。
+
+## 接下来（建议顺序）
+
+1. ~~先看今天两场~~：11-27 已确认，04:30 Depot 对表和 08:00 早场（OS-9）都成功。
+2. ~~修复批次~~：11-27 09:44 已部署，一条一个提交：S1 `000a18e`、G8 `1287a5c`、X1 `acd8e62`、G9 `1649a98`、G3 `aad9d85`、G12 `a32fe60`、G13 `cb3bed8`。新增不变量 #72（拒绝 `~/.hermes`）。真机还没遇到过这些场景，以后改场次时间、超时强杀时留意战报。
+   - G9 只是不再覆盖默认关；线上 `defaults.json` 现在的默认关是 1-7（之前被部署重置过），要用别的关得在 App 里重新设一次。
+   - G12：`deploy.py` 不带 `--standalone`，但只设了 `WADOS_MAA_HOME`、没设 `HERMES_HOME` 时，仍然按独立模式部署（原有的隐式独立模式）。
+3. **结构护栏**（11-27 讨论过，三个问题已定）：
+   - 做法是「棘轮」：现有违规登记进白名单，新增违规直接让测试失败，白名单只减不增。
+   - 四道护栏：依赖方向分 5 层；一个状态文件只有一个写入方；§8 每条不变量都要对应一个真实存在的测试；复杂度只降不升。
+   - 另加一个只读的健康报告：各白名单剩多少、30 天成功率和失败分布、fix 提交占比。
+   - 已定（11-27）：新增违规直接让测试失败；用标准库自己写，不引入 import-linter；修复批次做完马上装。
+   - 现状基线：1 个顶层导入环；3 个下层模块 import `maa_action`；9 个状态文件有多个写入模块；`maa_daily._execute` 560 行；ruff 复杂度类告警 97 条；67 条不变量里只有 22 条写明了对应测试。
+4. **证据批**：
+   - 每个定时场都在索引里留一行（包括错过、锁冲突、计划卡失败）；
+   - 其他失败类型也统一判据；
+   - 按场次 id 一键打包证据；
+   - 离线对照 `asst.log` 里的回调 JSON，判断给 maa-cli 打补丁输出 JSONL（L1）值不值，可以的话优先提给上游。
+5. **C 自动定关打分**：库存都够时缺口不再一律记 0，改按「库存能撑天数」排序。实测基线：糖组约 148 天、化合切削液约 231 天、RMA70-12 约 110 天。
+6. **D 抄作业降级**：删掉活动上线自动抄作业、自动暂停和让路，保留手动派发。Mac 和 iOS 的开关要在同一个提交里一起删；先出规划，等放行再改代码。DEV_GUIDE §3.5、§5.5、§5.6 届时同步。
+7. **减法收尾**：Discord 代码、`deploy.py` 的 Hermes 模式、`roguelike.json` 残留；#62 确认有效后删旧的摆窗救法。
+8. **游戏知识的方向**（待验证）：能提交给上游的游戏改版修复，优先提给 MAA；只有我们用得上的导航逻辑，评估写成 maa-cli 加载的自定义资源（`tasks.json`）。maa-cli 加载自定义资源的方式还没查实。
+
+另外 11-24 留下的事照旧：
+
+- **Phase 4 验收**（`docs/specs/P4_AUTO_RESIGN_AND_P2.md`）：11-29 23:47 自动续签窗口打开后，看 `maa_ios_resign.py status`，以及快捷指令的 `last_trigger` 是否为 `shortcut`；真机走一遍设置页 P2；全部通过后勾 S4-5。
+- **抄作业导航通用化**（等放行）：降级为只手动派发后仍然要做。「进度未知」不当成「没通」去补前置；区域入口识别不靠 `ZONE_OCR_TILES` 固定裁剪。
+- 11-09 评审剩下的小尾巴见 `docs/REVIEW_2026-11-09.md`。
 
 ## 已知问题
 
-- `deploy.py` 不带 `--standalone`（也没设 `WADOS_MAA_HOME`）时仍走 Hermes 模式、往 `~/.hermes` 写。部署一律按 `AGENTS.md` 带 `--standalone`。
-- 开发副本 `maa-remote-devhome` 的守护进程也配的 18170 端口，线上在跑时不能同时起。
-- 两套 Python：守护进程用 `~/.local/bin/python3`；Mac App 自动挑解释器时会挑到 `~/.hermes/hermes-agent/venv/bin/python`（`RemoteConfig.autoPython`）。现在能跑，以后删 Hermes venv 时这里要改。
-- Discord 代码还在各脚本里（没 token 就跳过）。要不要整块删，等 Phase 4 之后再定。
+- 11-25 Review 除修复批次外的一般和小问题还没修（见 `docs/REVIEW_2026-11-25.md` §6）。
+- `deploy.py` 不带 `--standalone` 时直接报错退出（G12），部署一律带 `--standalone`。Hermes 模式代码还在，留到「减法收尾」删。
+- 开发副本的守护进程也用 18170 端口，线上在跑时不能同时起。
+- Mac App 的 `autoPython` 会挑到 Hermes venv（ROADMAP M1a）。
+- 回执的 7,900 字节上限是 Discord 时代留下的；现在带 `data` 的回执本来就可能超过，而且已经没有消费方受这个限制，可以连同 #67 一起删。
+- 场次索引不记错过、锁冲突等场次：11-21～23 的晚场在 `index.jsonl` 里没有行，原因没细查。
 
 ## 回滚
 
-- 切线备份：`~/.wados-maa/backups/cutover-20261124T095249/`。
-- 一键回滚（会停新 LaunchAgent、还原 `~/.hermes` 的脚本、按钮、5 条 MAA cron 和 Mac App 偏好，`~/.wados-maa` 原样保留）：
+- 11-27 09:44 修复批次部署：备份在 `~/.wados-maa/backups/maa-setup/20261127T094436/`。也可以在部署 worktree 里 revert 对应提交（见上面「修复批次」），按 AGENTS.md 重新部署并重启守护进程。
+- 11-27 00:25 代理失误那次部署：备份在 `~/.wados-maa/backups/maa-setup/20261127T002545/`，或 `git revert bee28ee df58cc9`。
+- 关掉 Depot：`python3 ~/.wados-maa/scripts/maa_action.py schedule depot off`。
+- 切线一键回滚：会对 `io.github.ffkiyo7.wados-maa.daemon` 和 `.cloudflared` 先 `launchctl disable` 再 `bootout`，重启或重新登录也不会复活（G13 已修）。注意三点：
+  - 重新切线前，两个标签都要先 `launchctl enable gui/$(id -u)/<label>`，再 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`；
+  - 旧侧 `~/.hermes` 用的是切线时（11-24 09:52）的状态快照，回滚不会把 `~/.wados-maa` 里之后的状态拷回去；
+  - 回滚会把 `RemoteHermesHome` 写回 `~/.hermes`，但现在的 Mac App 拒绝读写那里，回滚期间要改用切线前的旧版 App。
+
+  命令：
 
   ```bash
   python3 ~/Developer/wados-maa-deploy/maa-remote/daemon/cutover.py --rollback ~/.wados-maa/backups/cutover-20261124T095249
   ```
-
-- 单次部署的备份：`~/.wados-maa/backups/maa-setup/<时间戳>/`。
