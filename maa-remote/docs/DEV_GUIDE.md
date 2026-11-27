@@ -571,7 +571,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
 | 1 | `stone = 0`，永不提供任何入口 | `render_daily_toml` 字面量 + `normalize_plan` 强制 + 技能第 3 条 | — |
-| 2 | `medicine = 0`，只用 `medicine_expire_days` 吃临期药 | 同上；`set_medicine()` 返回 `ok:false` | — |
+| 2 | `medicine = 0`，只用 `medicine_expire_days` 吃临期药；设置填 0 原样写 0（MaaCore 里 0 = 不吃临期药），不抬成 1 | 同上；`set_medicine()` 返回 `ok:false`；`test_zero_expire_days_eats_no_expiring_medicine_at_all` | — |
 | 3 | `series = 0`（MaaCore 选当前理智支持的最大连战） | `render_daily_toml` 字面量 | — |
 | 4 | 基建 `mode = 0` 实时排班、七类设施，不用无人机 / 不补碎片订单 / 宿舍不刷信赖；宿舍确认条由用户资源 `InfrastDormDoubleConfirmButton` 接管，所在的 `resource/tasks/tasks.json` 必须被 `--check` 逐字节守住、不得进豁免名单 | `render_daily_toml` + `infrast-smoke.toml` + `test_deploy_check_skips_daily_toml_but_still_guards_tasks_json` | [2026-09-01](./incidents/2026-09-01-infrast-dorm-confirm-unverified.md) |
 | 5 | 截图在 `maa run` 之后、关游戏之前；CloseDown 不进任务链 | `execute()` 步骤 9/10 | — |

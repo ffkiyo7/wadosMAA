@@ -505,7 +505,10 @@ def render_daily_toml(plan: Plan, config: Config) -> str:
     if tasks.get("fight", True):
         # Fixed safety policy: never use ordinary medicine or Originite Prime;
         # only consume medicine MaaCore identifies as expiring soon.
-        medicine_days = max(1, int(config.get("medicine_expire_days", 2)))
+        # 0 = 一瓶临期药都不吃（G3）：MaaCore FightTask 里 `medicine_expire_days == 0` 时
+        # `ExpiringMedicineConfirm` 次数上限为 0，配合 medicine=0 一瓶都不吃；写了它就不再读
+        # 已弃用的 `expiring_medicine`。负数 MaaCore 会拒收，所以下限是 0。
+        medicine_days = max(0, int(config.get("medicine_expire_days", 2)))
         # Default True so the deploy seed and isolated renderer tests still
         # include annihilation. execute() sets the flag from last_run.
         if plan.get("annihilation", True):

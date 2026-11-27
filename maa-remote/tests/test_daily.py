@@ -131,6 +131,39 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("medicine_expire_days = 2", rendered)
         self.assertIn("stone = 0", rendered)
 
+    def _fight_blocks(self, rendered: str) -> list[str]:
+        return [block for block in rendered.split("[[tasks]]") if 'type = "Fight"' in block]
+
+    def test_zero_expire_days_eats_no_expiring_medicine_at_all(self) -> None:
+        """G3：设置填 0（「一瓶都不吃」）时每个 Fight 块都写 0，不再被抬成 1。"""
+        self.config["medicine_expire_days"] = 0
+        self.plan["farming_drops"] = {"30012": 10}
+        self.plan["farming_fallback_stage"] = "1-7"
+        rendered = maa_daily.render_daily_toml(self.plan, self.config)
+        blocks = self._fight_blocks(rendered)
+        self.assertEqual(len(blocks), 3)  # 剿灭 + 刷理智 + 刷理智·续
+        for block in blocks:
+            self.assertIn("medicine = 0\n", block)
+            self.assertIn("medicine_expire_days = 0\n", block)
+            self.assertIn("stone = 0\n", block)
+        self.assertNotIn("expiring_medicine", rendered)
+
+    def test_two_expire_days_render_as_two_and_missing_defaults_to_two(self) -> None:
+        configs: list[maa_common.Config] = [{"medicine_expire_days": 2}, {}]
+        for config in configs:
+            with self.subTest(config=config):
+                blocks = self._fight_blocks(maa_daily.render_daily_toml(self.plan, config))
+                self.assertTrue(blocks)
+                for block in blocks:
+                    self.assertIn("medicine = 0\n", block)
+                    self.assertIn("medicine_expire_days = 2\n", block)
+                    self.assertIn("stone = 0\n", block)
+
+    def test_negative_expire_days_clamp_to_zero(self) -> None:
+        self.config["medicine_expire_days"] = -3
+        for block in self._fight_blocks(maa_daily.render_daily_toml(self.plan, self.config)):
+            self.assertIn("medicine_expire_days = 0\n", block)
+
     def test_zero_fight_times_is_preserved_for_non_combat_commissioning(self) -> None:
         self.config["fight_times"] = 0
         rendered = maa_daily.render_daily_toml(self.plan, self.config)
