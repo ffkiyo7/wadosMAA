@@ -170,6 +170,61 @@ Opening mini games:
         self.assertNotIn("activity_events", persisted)
         self.assertEqual(persisted["activity_stages"], ["NEW-8"])
 
+    def test_persisting_the_snapshot_keeps_settings_saved_after_config_was_loaded(self) -> None:
+        """G8：计划卡 / 活动监控手里那份 config 是旧的，写活动关时不能冲掉用户刚存的键。"""
+        with tempfile.TemporaryDirectory() as raw:
+            config_path = Path(raw) / "config.json"
+            config_path.write_text(json.dumps({"schema_version": 1, "activity_stages": ["OLD-8"]}), encoding="utf-8")
+            config: maa_common.Config = {"schema_version": 1, "activity_stages": ["OLD-8"]}
+            # 进程读完 config 之后，用户在 App 里存了设置（update_config 持锁写盘）
+            on_disk = json.loads(config_path.read_text(encoding="utf-8"))
+            on_disk["session_schedule"] = {"am": {"time": "09:00", "enabled": True}}
+            on_disk["config_meta"] = {"session_schedule": {"source": "ios", "updated_at": "x"}}
+            on_disk["activity_events"] = [{"title": "旧"}]
+            config_path.write_text(json.dumps(on_disk), encoding="utf-8")
+
+            held: list[bool] = []
+            real_write = maa_plan_card.atomic_write_json
+            locked = {"now": False}
+
+            @contextlib.contextmanager
+            def recording_lock():
+                locked["now"] = True
+                try:
+                    yield
+                finally:
+                    locked["now"] = False
+
+            def checked_write(path, value):
+                held.append(locked["now"])
+                real_write(path, value)
+
+            with (
+                patch.object(maa_plan_card, "CONFIG_PATH", config_path),
+                patch.object(maa_plan_card, "state_lock", recording_lock),
+                patch.object(maa_plan_card, "atomic_write_json", checked_write),
+            ):
+                maa_plan_card.persist_activity_snapshot(
+                    config, {"stages": ["NEW-8"], "all_supply_stages_open": True}
+                )
+            persisted = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(held, [True])
+        self.assertEqual(persisted["session_schedule"], {"am": {"time": "09:00", "enabled": True}})
+        self.assertIn("session_schedule", persisted["config_meta"])
+        self.assertEqual(persisted["activity_stages"], ["NEW-8"])
+        self.assertTrue(persisted["all_supply_stages_open"])
+        self.assertNotIn("activity_events", persisted)
+        self.assertEqual(config["activity_stages"], ["NEW-8"])
+
+    def test_persisting_the_snapshot_refuses_a_newer_config(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            config_path = Path(raw) / "config.json"
+            config_path.write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
+            with patch.object(maa_plan_card, "CONFIG_PATH", config_path):
+                with self.assertRaises(maa_common.SchemaVersionError):
+                    maa_plan_card.persist_activity_snapshot({}, {"stages": ["NEW-8"]})
+            self.assertEqual(json.loads(config_path.read_text(encoding="utf-8")), {"schema_version": 99})
+
     def test_buttons_fit_limits_and_registry_is_deterministic(self) -> None:
         plan = maa_common.normalize_plan({"stage": "CE-6", "medicine": "none"})
         components, registry = maa_plan_card.build_components(

@@ -20,6 +20,7 @@ from maa_common import (
     BEIJING,
     BUTTONS_PATH,
     CONFIG_PATH,
+    CONFIG_SCHEMA_VERSION,
     PLAN_PATH,
     PLAN_PHASES,
     PLAN_SCHEMA_VERSION,
@@ -411,17 +412,25 @@ def query_activity_snapshot(
 def persist_activity_snapshot(
     config: Config, snapshot: dict[str, Any]
 ) -> None:
-    updated = dict(config)
-    updated["activity_stages"] = list(snapshot.get("stages", []))
-    updated.pop("activity_events", None)
-    updated["all_supply_stages_open"] = bool(
-        snapshot.get("all_supply_stages_open", False)
-    )
-    atomic_write_json(CONFIG_PATH, updated)
+    """把活动快照写进 `config.json`，只动 `activity_stages` / `all_supply_stages_open`，删 `activity_events`。
+
+    在 `state_lock()` 里重读磁盘上的 config 再改（照 `update_config()`），不拿内存里那份旧
+    config 整份写回，免得冲掉用户刚存的设置（G8）。锁不可重入，调用方不得持 `state_lock()`。
+    """
+    stages = list(snapshot.get("stages", []))
+    supply_open = bool(snapshot.get("all_supply_stages_open", False))
+    with state_lock():
+        current = check_schema("config.json", load_json(CONFIG_PATH, {}), CONFIG_SCHEMA_VERSION)
+        if not isinstance(current, dict):
+            raise RuntimeError("config.json 必须是 JSON object")
+        current["activity_stages"] = stages
+        current["all_supply_stages_open"] = supply_open
+        current.pop("activity_events", None)
+        atomic_write_json(CONFIG_PATH, current)
     config.update(
         {
-            "activity_stages": updated["activity_stages"],
-            "all_supply_stages_open": updated["all_supply_stages_open"],
+            "activity_stages": stages,
+            "all_supply_stages_open": supply_open,
         }
     )
     config.pop("activity_events", None)

@@ -211,6 +211,44 @@ class ConfigSchemaTests(TempDirTestCase):
         self.assertEqual(read(self.path), {"schema_version": FUTURE})
 
 
+    def test_the_version_probe_keeps_keys_saved_after_config_was_loaded(self) -> None:
+        """G8：上游更新跑几分钟，期间用户存的设置不能被版本回写冲掉；写盘在 state_lock 里。"""
+        stale: maa_common.Config = {"schema_version": 1, "maa_cli_version": "v0"}
+        # 进程读完 config 之后用户存了一个设置
+        write(self.path, {"schema_version": 1, "maa_cli_version": "v0", "medicine_expire_days": 0})
+        locked = {"now": False}
+        held: list[bool] = []
+        real_write = maa_upstream.atomic_write_json
+
+        @contextlib.contextmanager
+        def recording_lock():
+            locked["now"] = True
+            try:
+                yield
+            finally:
+                locked["now"] = False
+
+        def checked_write(path, value):
+            held.append(locked["now"])
+            real_write(path, value)
+
+        with (
+            patch.object(maa_upstream, "state_lock", recording_lock),
+            patch.object(maa_upstream, "atomic_write_json", checked_write),
+        ):
+            maa_upstream.persist_installed_versions(stale, "v0.7.5", "v6.21.3")
+        self.assertEqual(held, [True])
+        self.assertEqual(
+            read(self.path),
+            {
+                "schema_version": 1,
+                "maa_cli_version": "v0.7.5",
+                "maa_core_version": "v6.21.3",
+                "medicine_expire_days": 0,
+            },
+        )
+
+
 class PlanSchemaTests(TempDirTestCase):
     def setUp(self) -> None:
         super().setUp()

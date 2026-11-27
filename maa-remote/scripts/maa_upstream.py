@@ -50,6 +50,7 @@ from maa_common import (
     run_lock_holder,
     session_label,
     session_within,
+    state_lock,
 )
 
 UPSTREAM_PATH = STATE_DIR / "upstream.json"
@@ -207,18 +208,20 @@ def read_maa_versions(config: Config) -> tuple[str, str]:
 
 
 def persist_installed_versions(config: Config, cli_version: str, core_version: str) -> None:
+    """在 `state_lock()` 里重读 `config.json`，只改两个版本键（G8）。调用方不得持这把锁。"""
     if not cli_version and not core_version:
         return
-    current = check_schema("config.json", load_json(CONFIG_PATH, {}), CONFIG_SCHEMA_VERSION)
-    if not isinstance(current, dict):
-        current = {}
-    if cli_version:
-        current["maa_cli_version"] = cli_version
-        config["maa_cli_version"] = cli_version
-    if core_version:
-        current["maa_core_version"] = core_version
-        config["maa_core_version"] = core_version
-    atomic_write_json(CONFIG_PATH, current)
+    with state_lock():
+        current = check_schema("config.json", load_json(CONFIG_PATH, {}), CONFIG_SCHEMA_VERSION)
+        if not isinstance(current, dict):
+            current = {}
+        if cli_version:
+            current["maa_cli_version"] = cli_version
+            config["maa_cli_version"] = cli_version
+        if core_version:
+            current["maa_core_version"] = core_version
+            config["maa_core_version"] = core_version
+        atomic_write_json(CONFIG_PATH, current)
 
 
 def resource_head(repo: Path | None = None) -> str:

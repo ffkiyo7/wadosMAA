@@ -151,7 +151,7 @@
    - **必须保留本机代理**（`maa_subprocess_env(..., keep_proxy=True)`）；环境里没代理时用 `config.upstream_proxy` 补，PATH 补 `/opt/homebrew/bin`。hot-update 认不认代理取决于 `cli.toml` 的 `backend`（必须是 `git`，§11 第 18 条）。
    - 分步结果写 `state/maa/upstream.json`（§12.3），版本写回 `config.json`，摘要进早场卡「上游更新」字段。失败发红色 Embed，`main()` 末尾 `raise`，调度器把这次记成失败。
    - **晚场卡整步跳过**（`update is None`），所以末尾的 `raise` 要判 `update is not None`（#40）。
-2. **`refresh_activity_stages()`**：跑 `maa activity Official`，解析 `TO-9` 形的活动关写回 `config.json`；公告里有「资源收集」则置 `all_supply_stages_open=true`。
+2. **`refresh_activity_stages()`**：跑 `maa activity Official`，解析 `TO-9` 形的活动关写回 `config.json`；公告里有「资源收集」则置 `all_supply_stages_open=true`。写回走 `persist_activity_snapshot()`：在 `state_lock()` 里重读 config，只改 `activity_stages` / `all_supply_stages_open`、删 `activity_events`，不拿手里的旧 config 整份写回（活动监控同用这一个函数；上游版本回写 `persist_installed_versions()` 同理）。
 3. **重新 `load_config()`**：卡片从落盘后的真值渲染。
 4. **算本场默认关**：`current_farming_result(effective_plan(phase=phase), config)` → `apply_auto_stage(farming, phase)`，写 `plan.json` 的 `sessions.<phase>`。
 5. **`build_components(plan, config, phase)`**：**恰好两行**——关卡下拉 + 「跳过本场 / 恢复本场」按钮，同时产出登记表条目。
