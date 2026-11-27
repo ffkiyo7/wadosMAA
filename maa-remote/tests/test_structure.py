@@ -50,6 +50,9 @@ class StructureGuardTests(unittest.TestCase):
     def test_every_invariant_names_a_real_test(self) -> None:
         _fail_on(self, structure.check_invariants(PROJECT, self.baseline))
 
+    def test_function_complexity_and_length_only_go_down(self) -> None:
+        _fail_on(self, structure.check_complexity(PROJECT, self.baseline))
+
     def test_the_baseline_file_is_in_canonical_form(self) -> None:
         text = (ROOT / structure.BASELINE_REL).read_text(encoding="utf-8")
         self.assertEqual(
@@ -538,6 +541,122 @@ class InvariantAnalyzerTests(_TreeCase):
             "invariants.missing_tests",
             '删掉这一行：\n    "2"',
         )
+
+
+def _branchy(name: str, branches: int, indent: str = "") -> str:
+    """圈复杂度正好是 1 + branches 的函数。"""
+    body = "".join(f"{indent}    if x == {i}:\n{indent}        return {i}\n" for i in range(branches))
+    return f"{indent}def {name}(x):\n{body}{indent}    return -1\n"
+
+
+def _complexity_baseline(functions: dict | None = None, moved: dict | None = None) -> dict:
+    return {"complexity": {"initial": 0, "functions": functions or {}, "moved": moved or {}}}
+
+
+class ComplexityAnalyzerTests(_TreeCase):
+    def metrics(self, source: str) -> Dict[str, structure.FunctionMetric]:
+        project = self.make_tree({"scripts/low.py": source}, layers={"low": 0})
+        return structure.function_metrics(project)
+
+    def test_every_counted_construct_adds_one(self) -> None:
+        source = """\
+        def f(items, flag):
+            if flag and items or not items:      # if +1，布尔运算 3 个操作数 +2
+                pass
+            elif flag:                           # +1
+                pass
+            for item in items:                   # +1
+                while item:                      # +1
+                    item -= 1
+            try:
+                pass
+            except ValueError:                   # +1
+                pass
+            except OSError:                      # +1
+                pass
+            assert flag                          # +1
+            value = 1 if flag else 2             # +1
+            return [x for x in items if x if value for _ in x]  # for +1，两个 if +2，再一个 for +1
+        """
+        metric = self.metrics(source)["low.f"]
+        self.assertEqual(metric.complexity, 1 + 3 + 1 + 1 + 1 + 2 + 1 + 1 + 4)
+        self.assertEqual(metric.lines, 17)
+
+    def test_nested_functions_and_methods_are_counted_on_their_own(self) -> None:
+        source = """\
+        class Box:
+            def method(self, x):
+                if x:
+                    return 1
+
+                def inner(y):
+                    if y:
+                        return 2
+                    if not y:
+                        return 3
+                return inner
+        """
+        metrics = self.metrics(source)
+        self.assertEqual(metrics["low.Box.method"].complexity, 2)
+        self.assertEqual(metrics["low.Box.method.inner"].complexity, 3)
+
+    def test_a_new_complex_function_is_red(self) -> None:
+        project = self.make_tree({"scripts/low.py": _branchy("big", 15) + "\n\n" + _branchy("ok", 14)}, layers={"low": 0})
+        self.assertOneError(
+            structure.check_complexity(project, _complexity_baseline()),
+            "函数太复杂：scripts/low.py:1 low.big 圈复杂度 16",
+            "上限：圈复杂度 15、行数 100",
+            "改法",
+            "别往白名单里加",
+        )
+
+    def test_a_long_function_is_red(self) -> None:
+        body = "def long():\n" + "    x = 1\n" * 100
+        project = self.make_tree({"scripts/low.py": body}, layers={"low": 0})
+        self.assertOneError(structure.check_complexity(project, _complexity_baseline()), "low.long 圈复杂度 1、行数 101")
+
+    def test_a_whitelisted_function_may_not_grow(self) -> None:
+        project = self.make_tree({"scripts/low.py": _branchy("big", 20)}, layers={"low": 0})
+        lines = structure.function_metrics(project)["low.big"].lines
+        baseline = _complexity_baseline({"low.big": {"complexity": 20, "lines": lines}})
+        self.assertOneError(
+            structure.check_complexity(project, baseline),
+            "复杂度只降不升：scripts/low.py:1 low.big 登记的是圈复杂度 20",
+            "现在是 21",
+            "别把登记值改大",
+        )
+        baseline = _complexity_baseline({"low.big": {"complexity": 21, "lines": lines}})
+        self.assertEqual(structure.check_complexity(project, baseline), [])
+
+    def test_a_shrunk_function_must_lower_or_drop_its_entry(self) -> None:
+        project = self.make_tree({"scripts/low.py": _branchy("big", 18) + "\n\n" + _branchy("small", 3)}, layers={"low": 0})
+        big = structure.function_metrics(project)["low.big"]
+        baseline = _complexity_baseline({
+            "low.big": {"complexity": 25, "lines": big.lines + 5},
+            "low.small": {"complexity": 20, "lines": 40},
+        })
+        errors = structure.check_complexity(project, baseline)
+        self.assertEqual(len(errors), 2, "\n\n".join(errors))
+        self.assertIn(
+            f'改成\n    "low.big": {{"complexity": 19, "lines": {big.lines}}}',
+            errors[0],
+        )
+        self.assertIn('删掉这一行：\n    "low.small": {"complexity": 20, "lines": 40}', errors[1])
+        self.assertIn("已经降到阈值以内", errors[1])
+
+    def test_a_renamed_function_points_at_the_moved_table(self) -> None:
+        project = self.make_tree({"scripts/low.py": _branchy("renamed", 20)}, layers={"low": 0})
+        lines = structure.function_metrics(project)["low.renamed"].lines
+        baseline = _complexity_baseline({"low.original": {"complexity": 21, "lines": lines}})
+        errors = structure.check_complexity(project, baseline)
+        self.assertEqual(len(errors), 2, "\n\n".join(errors))
+        self.assertIn("如果它是白名单里 low.original 改名或搬过来的", errors[0])
+        self.assertIn('complexity.moved 里写 "旧名": "low.renamed"', errors[0])
+        self.assertIn("low.original 已经没有了", errors[1])
+        baseline = _complexity_baseline({"low.renamed": {"complexity": 21, "lines": lines}}, {"low.original": "low.renamed"})
+        self.assertEqual(structure.check_complexity(project, baseline), [])
+        baseline = _complexity_baseline({}, {"low.original": "low.renamed"})
+        self.assertIn("complexity.moved", "\n".join(structure.check_complexity(project, baseline)))
 
 
 if __name__ == "__main__":

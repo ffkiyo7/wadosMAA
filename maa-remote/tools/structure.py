@@ -1059,6 +1059,152 @@ def baseline_invariants(project: Project, previous: Optional[Dict[str, Any]] = N
 
 
 # ---------------------------------------------------------------------------
+# 护栏四：函数复杂度和行数只降不升（PLAN_GUARDRAILS §2.4）
+# ---------------------------------------------------------------------------
+#
+# 按函数算（方法记成 `类.方法`），嵌套函数单独算、不计入外层。范围 scripts/、daemon/、deploy.py。
+# - 圈复杂度：1 + if / for / while / except / 三元 / assert / 推导式的 for 和 if / match 分支
+#   / 布尔运算多出来的操作数。
+# - 行数：`def` 那一行到函数最后一行。
+
+COMPLEXITY_LIMIT = 15
+LINES_LIMIT = 100
+_MATCH_CASE = getattr(ast, "match_case", None)
+
+
+def cyclomatic(func: ast.AST) -> int:
+    total = 1
+
+    def walk(node: ast.AST) -> None:
+        nonlocal total
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue  # 嵌套函数 / 类里的方法单独算
+            if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.Assert, ast.ExceptHandler)):
+                total += 1
+            elif isinstance(child, ast.comprehension):
+                total += 1 + len(child.ifs)
+            elif isinstance(child, ast.BoolOp):
+                total += len(child.values) - 1
+            elif _MATCH_CASE is not None and isinstance(child, _MATCH_CASE):
+                total += 1
+            walk(child)
+
+    walk(func)
+    return total
+
+
+def function_lines(func: ast.AST) -> int:
+    return int(getattr(func, "end_lineno", 0) or 0) - int(getattr(func, "lineno", 0)) + 1
+
+
+class FunctionMetric:
+    def __init__(self, module: Module, name: str, node: ast.AST) -> None:
+        self.module = module
+        self.name = f"{module.key}.{name}"
+        self.line = int(getattr(node, "lineno", 0))
+        self.complexity = cyclomatic(node)
+        self.lines = function_lines(node)
+
+    @property
+    def over(self) -> bool:
+        return self.complexity > COMPLEXITY_LIMIT or self.lines > LINES_LIMIT
+
+    def entry(self) -> Dict[str, int]:
+        return {"complexity": self.complexity, "lines": self.lines}
+
+    def where(self) -> str:
+        return f"{self.module.rel}:{self.line} {self.name}"
+
+
+def function_metrics(project: Project) -> Dict[str, FunctionMetric]:
+    def compute() -> Dict[str, FunctionMetric]:
+        metrics: Dict[str, FunctionMetric] = {}
+        for module in project.modules():
+            for name, node in iter_functions(module.tree):
+                metric = FunctionMetric(module, name, node)
+                metrics[metric.name] = metric
+        return metrics
+
+    return project.cached("function_metrics", compute)
+
+
+def check_complexity(project: Project, baseline: Dict[str, Any]) -> List[str]:
+    section = baseline.get("complexity", {})
+    allowed: Dict[str, Dict[str, int]] = section.get("functions", {})
+    moved: Dict[str, str] = section.get("moved", {})
+    metrics = function_metrics(project)
+    errors: List[str] = []
+    gone = sorted(name for name in allowed if name not in metrics)
+    limits = f"上限：圈复杂度 {COMPLEXITY_LIMIT}、行数 {LINES_LIMIT}"
+
+    for name, metric in sorted(metrics.items()):
+        entry = allowed.get(name)
+        if entry is None:
+            if not metric.over:
+                continue
+            hint = ""
+            if gone:
+                hint = (
+                    f"\n  如果它是白名单里 {', '.join(gone)} 改名或搬过来的：把白名单 complexity.functions 里旧名那一行改成"
+                    f"\n    {entry_line(name, metric.entry(), mapping=True)}"
+                    f"\n  并在 complexity.moved 里写 {entry_line('旧名', name, mapping=True)}（新值不许超过旧条目）。"
+                )
+            errors.append(
+                f"函数太复杂：{metric.where()} 圈复杂度 {metric.complexity}、行数 {metric.lines}（{limits}）。\n"
+                "  改法：把独立的几步拆成小函数（嵌套函数单独算，不计入外层），或者用查表代替一串 if。"
+                f"别往白名单里加。{hint}"
+            )
+            continue
+        old_c, old_l = int(entry.get("complexity", 0)), int(entry.get("lines", 0))
+        old_line = entry_line(name, entry, mapping=True)
+        if metric.complexity > old_c or metric.lines > old_l:
+            errors.append(
+                f"复杂度只降不升：{metric.where()} 登记的是圈复杂度 {old_c}、行数 {old_l}，"
+                f"现在是 {metric.complexity}、{metric.lines}。\n"
+                "  改法：这次改动别让它变大——新逻辑放进新的小函数里调用；顺手拆一块更好。别把登记值改大。"
+            )
+        elif not metric.over:
+            errors.append(_stale("complexity.functions", old_line, None, f"{name} 已经降到阈值以内（{limits}）"))
+        elif metric.complexity < old_c or metric.lines < old_l:
+            errors.append(
+                _stale(
+                    "complexity.functions",
+                    old_line,
+                    entry_line(name, metric.entry(), mapping=True),
+                    f"{name} 变小了（圈复杂度 {old_c} → {metric.complexity}、行数 {old_l} → {metric.lines}）",
+                )
+            )
+    for name in gone:
+        errors.append(
+            _stale(
+                "complexity.functions",
+                entry_line(name, allowed[name], mapping=True),
+                None,
+                f"{name} 已经没有了（删了、改了名或搬了模块；改名的话按新函数的报错把这一行换成新名字）",
+            )
+        )
+    for old, new in sorted(moved.items()):
+        if new not in allowed:
+            errors.append(
+                _stale(
+                    "complexity.moved",
+                    entry_line(old, new, mapping=True),
+                    None,
+                    f"新名字 {new} 不在 complexity.functions 里（已经降到阈值以内或又改了名）",
+                )
+            )
+    return errors
+
+
+def baseline_complexity(project: Project, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    over = {name: metric.entry() for name, metric in sorted(function_metrics(project).items()) if metric.over}
+    moved = dict((previous or {}).get("complexity", {}).get("moved", {}))
+    moved = {old: new for old, new in moved.items() if new in over}
+    return {"initial": len(over), "functions": over, "moved": moved}
+
+
+# ---------------------------------------------------------------------------
 # 命令行（只读）
 # ---------------------------------------------------------------------------
 
@@ -1066,11 +1212,13 @@ CHECKS = {
     "imports": check_imports,
     "writers": check_writers,
     "invariants": check_invariants,
+    "complexity": check_complexity,
 }
 BUILDERS = {
     "imports": lambda project, previous: baseline_imports(project),
     "writers": baseline_writers,
     "invariants": baseline_invariants,
+    "complexity": baseline_complexity,
 }
 
 
