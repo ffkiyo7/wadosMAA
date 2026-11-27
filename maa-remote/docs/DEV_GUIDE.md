@@ -135,7 +135,7 @@
 | `scripts/maa_playcover.py` | **设备层**（§0.5） | 被日常 / Depot / 抄作业 import | — |
 | `scripts/ocrbox.swift` / `winmove.swift` / `barkcrypt.swift` | Vision OCR（watchdog、主页校验）/ AX 挪窗口 / Bark 加密，`deploy.py` 编译到 `$WADOS_MAA_HOME/scripts/` | 被调用 | <1s |
 | `daemon/wados-maa-launcher.swift` | 守护进程的固定签名入口，辅助功能权限授给它（S0-4 方案 B） | LaunchAgent 的 `ProgramArguments[0]` | — |
-| `daemon/init_daemon.py` / `rotate_tls.py` / `cutover.py` | 一次性运维：生成证书、Token、配对二维码 / 证书轮换（`--stage` 预生成、`--activate` 切换并重载）/ 生产切线与 `--rollback` | 人工，从仓库直接跑 | 秒级 |
+| `daemon/init_daemon.py` / `rotate_tls.py` / `cutover.py` | 一次性运维：生成证书、Token、配对二维码 / 证书轮换（`--stage` 预生成、`--activate` 切换并重载）/ 生产切线与 `--rollback`（回滚时两个 LaunchAgent 先 `launchctl disable` 再 `bootout`，重启也不复活；重新切线先 `launchctl enable` 再 bootstrap；旧侧用切线时的状态快照；回滚后要用旧版 Mac App） | 人工，从仓库直接跑 | 秒级 |
 | `deploy.py` | 幂等部署 + 备份 + 编译；`--standalone` 部署到 `~/.wados-maa`（现行），不带时直接报错退出（旧 Hermes 模式已停用，§7） | 人工 | 秒级 |
 | `skills/games/maa-operator/SKILL.md` | 旧 Hermes 时期约束 LLM 只能走 `maa_action.py` 的护栏；切线后不部署 | — | — |
 | `tests/test_*.py` | stdlib 单测，按领域分文件；共用桩 `tests/_helpers.py`，隔离层 `tests/_isolation.py`（§9） | 人工 / CI | 约 6s |
@@ -518,7 +518,7 @@ launchctl kickstart -k gui/$(id -u)/io.github.ffkiyo7.wados-maa.daemon   # 让�
 
 **独立模式做的事**（`deploy_standalone()`）：拷脚本 → 合并状态（下文）→ maa-cli 配置 → 有 `SKLAND_HG_TOKEN` 就写森空岛 token → 编译 `ocrbox` / `winmove` / `barkcrypt` → 编译并用 Apple Development 身份签名 `wados-maa-launcher` → 渲染 `daemon/`：`daemon.json` 只在不存在时写默认值（`notify_backend: none`、`depot_enabled: false`），守护进程 plist、隧道 yml 和 plist 每次按当前配置重渲染，`rescue.html` 照拷。**不碰 `~/Library/LaunchAgents/`、不碰 `~/.hermes`**。
 
-**新机器第一次装**：部署 → `python3 daemon/init_daemon.py`（生成证书、`full` / `resign_only` 两个 Token、配对二维码，改 `daemon.json` 的网络配置）→ 手动在 `daemon/secrets.json` 填 `bark_device_key` / `bark_aes_key`（没有命令写它们）、`daemon.json` 改 `notify_backend: bark` → 把 `~/.wados-maa/daemon/` 下两个 plist 拷进 `~/Library/LaunchAgents/` 并 `launchctl bootstrap gui/$(id -u) <plist>` → 系统设置里给 `wados-maa-launcher` 开辅助功能 → iPhone 扫码配对。证书轮换用 `daemon/rotate_tls.py`（§13）。
+**新机器第一次装**：部署 → `python3 daemon/init_daemon.py`（生成证书、`full` / `resign_only` 两个 Token、配对二维码，改 `daemon.json` 的网络配置）→ 手动在 `daemon/secrets.json` 填 `bark_device_key` / `bark_aes_key`（没有命令写它们）、`daemon.json` 改 `notify_backend: bark` → 把 `~/.wados-maa/daemon/` 下两个 plist 拷进 `~/Library/LaunchAgents/` 并 `launchctl bootstrap gui/$(id -u) <plist>`（跑过 `cutover.py --rollback` 的机器，标签被 disable 过，先 `launchctl enable gui/$(id -u)/<label>`） → 系统设置里给 `wados-maa-launcher` 开辅助功能 → iPhone 扫码配对。证书轮换用 `daemon/rotate_tls.py`（§13）。
 
 ### 7.1 版本记录（`config/verified_versions.json`）
 > 版本比对目前只在旧 Hermes 模式的 `--check` 里做（`versions` / `warnings`）；独立模式的 `--check` 还没接上，要看漂移暂时手动 `maa version` 对照。

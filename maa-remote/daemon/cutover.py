@@ -20,8 +20,11 @@
    - 确认 `daemon/daemon.json` 中 `depot_enabled: false`。
 5. 切换 Mac GUI 偏好：`defaults write io.github.ffkiyo7.MaaRemoteGui RemoteHermesHome '~/.wados-maa'`。
 6. 一键回滚（`--rollback <backup_dir>`）：
-   - 核对无持锁 → `launchctl bootout` 停新 LaunchAgent → 还原旧脚本、持 `agent-book/state.lock` 还原 `buttons.json`、
-     持 `cron/.jobs.lock` 恢复 5 条 MAA cron、还原 skill 与 `RemoteHermesHome='~/.hermes'` → 保留 `~/.wados-maa` 原样绝不删除。
+   - 核对无持锁 → 每个新 LaunchAgent 先 `launchctl disable` 再 `launchctl bootout`（只 bootout 的话，
+     plist 带 `RunAtLoad` + `KeepAlive`，重启或重新登录后新守护进程会复活，G13）→ 还原旧脚本、
+     持 `agent-book/state.lock` 还原 `buttons.json`、持 `cron/.jobs.lock` 恢复 5 条 MAA cron、
+     还原 skill 与 `RemoteHermesHome='~/.hermes'` → 保留 `~/.wados-maa` 原样绝不删除。
+   - 回滚后的注意事项见 `rollback_notes()`（随回执和终端输出一起给出）。
 """
 
 from __future__ import annotations
@@ -88,6 +91,7 @@ class DefaultsBackend(Protocol):
 
 
 class LaunchctlBackend(Protocol):
+    def disable(self, label: str) -> tuple[bool, str]: ...
     def bootout(self, label: str) -> tuple[bool, str]: ...
 
 
@@ -120,7 +124,22 @@ class SystemDefaultsBackend:
 
 
 class SystemLaunchctlBackend:
-    """调用 macOS `/bin/launchctl bootout` 停用用户级 LaunchAgent。"""
+    """调用 macOS `/bin/launchctl disable` / `bootout` 停用用户级 LaunchAgent。"""
+
+    def disable(self, label: str) -> tuple[bool, str]:
+        """`launchctl disable gui/<uid>/<label>`：重启或重新登录后也不再自动拉起。"""
+        target = f"gui/{os.getuid()}/{label}"
+        proc = subprocess.run(
+            ["/bin/launchctl", "disable", target],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        output = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode == 0:
+            return True, output or "disabled"
+        return False, f"rc={proc.returncode} {output}".strip()
 
     def bootout(self, label: str) -> tuple[bool, str]:
         target = f"gui/{os.getuid()}/{label}"
@@ -799,6 +818,29 @@ def run_cutover(
     return report
 
 
+def rollback_notes(snapshot_at: str = "", uid: int | None = None) -> list[str]:
+    """回滚后必须知道的三件事（G13），随回执 `notes` 和终端输出一起给出。"""
+    user = os.getuid() if uid is None else uid
+    notes = [
+        "新 LaunchAgent 已 disable，重启或重新登录也不会复活。重新切线前先逐个 enable 再 bootstrap：",
+    ]
+    for label in LAUNCH_AGENT_LABELS:
+        notes.append(
+            f"  launchctl enable gui/{user}/{label} && "
+            f"launchctl bootstrap gui/{user} ~/Library/LaunchAgents/{label}.plist"
+        )
+    when = f"（{snapshot_at}）" if snapshot_at else ""
+    notes.append(
+        f"旧侧 ~/.hermes 用的是切线时的状态快照{when}；回滚不回拷 ~/.wados-maa 里切线之后的状态"
+        "（场次记录、计划、抄作业账本等），需要的话手动对照。"
+    )
+    notes.append(
+        "现在的 Mac App 拒绝读写 ~/.hermes：回滚把 RemoteHermesHome 写回了 ~/.hermes，它会什么都不做，"
+        "回滚期间请改用切线前的旧版 App。"
+    )
+    return notes
+
+
 def run_rollback(
     paths: CutoverPaths,
     backup_dir: Path,
@@ -807,7 +849,7 @@ def run_rollback(
     defaults: DefaultsBackend | None = None,
     launchctl: LaunchctlBackend | None = None,
 ) -> dict[str, Any]:
-    """一键回滚（S3-6 步骤 6）：停新 LaunchAgent → 还原旧入口 → 保留 ~/.wados-maa 原样。"""
+    """一键回滚（S3-6 步骤 6）：disable + bootout 新 LaunchAgent → 还原旧入口 → 保留 ~/.wados-maa 原样。"""
     moment = (now or maa_common.now_beijing()).astimezone(maa_common.BEIJING)
     defaults_be = defaults or SystemDefaultsBackend()
     launchctl_be = launchctl or SystemLaunchctlBackend()
@@ -847,9 +889,17 @@ def run_rollback(
     if errors:
         return {"ok": False, "errors": errors, "backup_dir": str(resolved_backup)}
 
-    # 2. 停止新 LaunchAgent（daemon + cloudflared）
+    # 2. 停止新 LaunchAgent（daemon + cloudflared）：每个先 disable 再 bootout。
+    #    只 bootout 的话 plist 的 RunAtLoad + KeepAlive 会在重启 / 重新登录后把它拉回来（G13）。
+    #    disable 失败就不 bootout 这一个，和 bootout 失败一样记错误、不往下还原。
+    disable_results: dict[str, dict[str, Any]] = {}
     bootout_results: dict[str, dict[str, Any]] = {}
     for label in LAUNCH_AGENT_LABELS:
+        ok, detail = launchctl_be.disable(label)
+        disable_results[label] = {"ok": ok, "detail": detail}
+        if not ok:
+            errors.append(f"禁用 LaunchAgent 失败（{label}）：{detail}")
+            continue
         ok, detail = launchctl_be.bootout(label)
         bootout_results[label] = {"ok": ok, "detail": detail}
         if not ok:
@@ -858,6 +908,7 @@ def run_rollback(
         return {
             "ok": False,
             "errors": errors,
+            "disable": disable_results,
             "bootout": bootout_results,
             "backup_dir": str(resolved_backup),
         }
@@ -868,6 +919,7 @@ def run_rollback(
         return {
             "ok": False,
             "errors": [f"停用守护进程后新目录 run.lock 仍被占用（{wados_holder_after or '未知持有者'}），拒绝回滚。"],
+            "disable": disable_results,
             "bootout": bootout_results,
             "backup_dir": str(resolved_backup),
         }
@@ -947,6 +999,7 @@ def run_rollback(
         "ok": True,
         "rolled_back_at": moment.isoformat(),
         "backup_dir": str(resolved_backup),
+        "disable": disable_results,
         "bootout": bootout_results,
         "restored_scripts": restored_scripts,
         "restored_buttons": restored_buttons,
@@ -954,6 +1007,7 @@ def run_rollback(
         "skill_restored": skill_restored,
         "gui_remote_hermes_home": target_gui,
         "wados_home_preserved": paths.wados_home.exists(),
+        "notes": rollback_notes(str(manifest.get("created_at") or "")),
     }
 
 
@@ -1065,6 +1119,9 @@ def main(
                     f"RemoteHermesHome={result['gui_remote_hermes_home']}，"
                     f"保留 {paths.wados_home}。"
                 )
+                print("\n注意：")
+                for note in result.get("notes") or []:
+                    print(note if note.startswith("  ") else f"- {note}")
             else:
                 for err in result.get("errors") or []:
                     print(f"[!] {err}", file=sys.stderr)

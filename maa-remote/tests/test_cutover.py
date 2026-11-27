@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -57,11 +58,22 @@ class FakeDefaults:
 
 
 class FakeLaunchctl:
-    def __init__(self, fail_labels: set[str] | None = None) -> None:
+    def __init__(
+        self, fail_labels: set[str] | None = None, fail_disable: set[str] | None = None
+    ) -> None:
         self.fail_labels = set(fail_labels or set())
+        self.fail_disable = set(fail_disable or set())
         self.booted_out: list[str] = []
+        self.calls: list[tuple[str, str]] = []
+
+    def disable(self, label: str) -> tuple[bool, str]:
+        self.calls.append(("disable", label))
+        if label in self.fail_disable:
+            return False, "mock disable failure"
+        return True, "disabled"
 
     def bootout(self, label: str) -> tuple[bool, str]:
+        self.calls.append(("bootout", label))
         self.booted_out.append(label)
         if label in self.fail_labels:
             return False, "mock bootout failure"
@@ -369,6 +381,23 @@ class CutoverTests(unittest.TestCase):
         )
         self.assertTrue(rb["ok"], rb.get("errors"))
         self.assertEqual(launchctl.booted_out, list(cutover.LAUNCH_AGENT_LABELS))
+        # G13：每个标签先 disable 再 bootout，重启 / 重新登录后不复活
+        daemon_label, tunnel_label = cutover.LAUNCH_AGENT_LABELS
+        self.assertEqual(
+            launchctl.calls,
+            [
+                ("disable", daemon_label),
+                ("bootout", daemon_label),
+                ("disable", tunnel_label),
+                ("bootout", tunnel_label),
+            ],
+        )
+        notes = "\n".join(rb["notes"])
+        for label in cutover.LAUNCH_AGENT_LABELS:
+            self.assertIn(f"launchctl enable gui/{os.getuid()}/{label}", notes)
+        self.assertLess(notes.index("launchctl enable"), notes.index("launchctl bootstrap"))
+        self.assertIn("切线时的状态快照", notes)
+        self.assertIn("旧版 App", notes)
 
         # 校验旧脚本恢复原样且可执行
         self.assertEqual((paths.hermes_scripts / "maa_action.py").read_text(encoding="utf-8"), orig_action_text)
@@ -473,6 +502,31 @@ class CutoverTests(unittest.TestCase):
         self.assertFalse(rb["ok"])
         self.assertTrue(any("run.lock" in e for e in rb["errors"]))
         self.assertEqual(launchctl3.booted_out, [])
+        self.assertEqual(launchctl3.calls, [])
+
+    def test_rollback_aborts_when_disable_fails(self) -> None:
+        """G13：disable 失败和 bootout 失败一样：记错误、不 bootout 这一个、什么都不还原。"""
+        paths = _build_fixture_home(self.home / "disable_fails")
+        defaults = FakeDefaults({(cutover.GUI_DEFAULTS_DOMAIN, cutover.GUI_DEFAULTS_KEY): "~/.hermes"})
+        cut = cutover.run_cutover(paths, dry_run=False, now=self.safe_now, defaults=defaults)
+        self.assertTrue(cut["ok"])
+        stub_text = (paths.hermes_scripts / "maa_action.py").read_text(encoding="utf-8")
+        writes_before = list(defaults.writes)
+        daemon_label, tunnel_label = cutover.LAUNCH_AGENT_LABELS
+        launchctl = FakeLaunchctl(fail_disable={daemon_label})
+        rb = cutover.run_rollback(
+            paths, Path(cut["backup_dir"]), now=self.safe_now, defaults=defaults, launchctl=launchctl
+        )
+        self.assertFalse(rb["ok"])
+        self.assertTrue(any("禁用 LaunchAgent 失败" in e and daemon_label in e for e in rb["errors"]))
+        self.assertNotIn(("bootout", daemon_label), launchctl.calls)
+        self.assertLess(launchctl.calls.index(("disable", tunnel_label)), launchctl.calls.index(("bootout", tunnel_label)))
+        self.assertFalse(rb["disable"][daemon_label]["ok"])
+        # 中止：旧脚本仍是拒绝桩、Mac App 偏好不动
+        self.assertEqual((paths.hermes_scripts / "maa_action.py").read_text(encoding="utf-8"), stub_text)
+        self.assertIn(cutover.STUB_MARKER, stub_text)
+        self.assertEqual(defaults.writes, writes_before)
+        self.assertNotIn("notes", rb)
 
     def test_cli_main_dry_run_cutover_and_rollback(self) -> None:
         import contextlib
@@ -520,12 +574,39 @@ class CutoverTests(unittest.TestCase):
         rb_doc = json.loads(buf.getvalue())
         self.assertTrue(rb_doc["ok"])
         self.assertTrue(rb_doc["wados_home_preserved"])
+        self.assertTrue(rb_doc["notes"])
 
         # 同时传 --dry-run 与 --rollback 应返回退出码 2
         err_buf = io.StringIO()
         with contextlib.redirect_stderr(err_buf):
             rc_bad = cutover.main(["--home", str(cli_home), "--dry-run", "--rollback", backup_dir])
         self.assertEqual(rc_bad, 2)
+
+
+    def test_cli_rollback_prints_the_enable_before_bootstrap_notes(self) -> None:
+        import contextlib
+        import io
+
+        cli_home = self.home / "cli_notes"
+        cli_home.mkdir()
+        paths = _build_fixture_home(cli_home)
+        defaults = FakeDefaults({(cutover.GUI_DEFAULTS_DOMAIN, cutover.GUI_DEFAULTS_KEY): "~/.hermes"})
+        cut = cutover.run_cutover(paths, dry_run=False, now=self.safe_now, defaults=defaults)
+        self.assertTrue(cut["ok"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cutover.main(
+                ["--home", str(cli_home), "--rollback", cut["backup_dir"]],
+                defaults=defaults,
+                launchctl=FakeLaunchctl(),
+                clock=lambda: self.safe_now,
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("回滚完成", out)
+        for label in cutover.LAUNCH_AGENT_LABELS:
+            self.assertIn(f"launchctl enable gui/{os.getuid()}/{label} && launchctl bootstrap", out)
+        self.assertIn("旧版 App", out)
 
 
 if __name__ == "__main__":
