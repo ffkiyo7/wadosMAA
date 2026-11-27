@@ -947,7 +947,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 - 6 条任务、北京时间：`plan_card_am` / `daily_am` / `plan_card_pm` / `daily_pm`（场前 10 分钟和开跑时刻，跟 `session_schedule`）、`depot`（04:30，`depot_enabled`）、`activity_watch`（每 15 分钟整刻）。
 - 错过的一次性槽位，同一北京自然日、2 小时内、且不在另一场的 `manual_run_blackout_minutes` 保护窗里才补跑；同场先计划卡后日常。`activity_watch` 只跑当前槽位。
 - 一次性槽位一天只派发一次：`last_slot` 落在当天、且 `last_status` 不是 `missed`，就不再派发，也不改写成 `missed`，所以当天跑过之后改场次时间不会重跑；当天错过的那场改到更晚照常跑。`next_run_for()` 用同一条规则（`dispatched_today()`），今天已跑过就显示明天。不要在 `maa_action` 里迁移 `last_slot`：守护进程下一拍会用内存状态盖回去。
-- 日常（含手动 `now`）1 小时硬超时：先 `SIGINT` 走 #64 的收尾，90 秒后才 `SIGKILL`；抄作业不设超时。防重入看 `run.lock` / `activity_watch.lock`。
+- 日常（含手动 `now`）1 小时硬超时：先只给 `maa_daily` 发 `SIGINT` 走 #64 的收尾（它自己收掉 maa-cli），90 秒后才对整个进程组 `SIGKILL`（`os.killpg`；子进程 `start_new_session=True`，`maa_daily` 是组长，maa-cli 在同组，免得它在 `run.lock` 释放后继续动游戏）；抄作业不设超时。防重入看 `run.lock` / `activity_watch.lock`。
 - `SIGHUP` 或 `daemon/reload.flag` 热重载；`maa_schedule.py` 改完时间会自动发。状态写 `daemon/scheduler.json`，`schedule show` 读它。
 - 调试：`--once` 只走一个 tick，`--no-api` 只跑调度器不起 API。
 

@@ -19,7 +19,8 @@
    - 子进程一律 `start_new_session=True`，重启守护进程绝不杀运行中业务进程；
    - 防重入以 `run.lock` / `activity_watch.lock` 为准；
    - 3600s（1 小时）硬超时仅适用于日常场（`daily_am` / `daily_pm` / `now`），绝不用于抄作业；
-   - 日常超时先发 `SIGINT` 触发 #64 `interrupt_once()` 优雅收尾，宽限 90s 后才 `SIGKILL`。
+   - 日常超时先只给 `maa_daily` 发 `SIGINT` 触发 #64 `interrupt_once()` 优雅收尾（它自己收掉 maa-cli），
+     宽限 90s 后才对整个进程组 `SIGKILL`（`maa_daily` 是组长，maa-cli 在同组，不能留下它继续动游戏）。
 4. 响应 `SIGHUP` 与 `daemon/reload.flag` 热重载配置与调度表。
 """
 
@@ -362,6 +363,7 @@ class DaemonScheduler:
         watch_lock_probe: Callable[[], bool] = is_watch_locked,
         spawner: Callable[[list[str]], Any] | None = None,
         signaler: Callable[[int, int], None] = os.kill,
+        group_signaler: Callable[[int, int], None] = os.killpg,
     ) -> None:
         self.state_path = state_path or SCHEDULER_STATE_PATH
         self.daemon_config_path = daemon_config_path or DAEMON_CONFIG_PATH
@@ -373,6 +375,8 @@ class DaemonScheduler:
         self.watch_lock_probe = watch_lock_probe
         self.spawner = spawner or self._default_spawn
         self.signaler = signaler
+        # 硬超时的 SIGKILL 发给整个进程组：子进程 start_new_session=True，组号就是它的 pid。
+        self.group_signaler = group_signaler
         self.state = SchedulerState.load(self.state_path)
         self.active: dict[str, TrackedProcess] = {}
 
@@ -425,12 +429,13 @@ class DaemonScheduler:
             ):
                 tracked.killed = True
                 try:
-                    self.signaler(tracked.proc.pid, signal.SIGKILL)
+                    # 杀整组：只杀 maa_daily 会留下同组的 maa-cli，在 run.lock 释放后继续动游戏（X1）。
+                    self.group_signaler(tracked.proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 entry = self.state.entry(job_key)
                 entry["last_status"] = "timeout_killed"
-                entry["last_detail"] = f"宽限 {DAILY_TIMEOUT_GRACE_SECONDS}s 后未退出，已 SIGKILL"
+                entry["last_detail"] = f"宽限 {DAILY_TIMEOUT_GRACE_SECONDS}s 后未退出，已对整个进程组 SIGKILL"
 
     def _is_busy_for(self, job_key: str) -> bool:
         if job_key in self.active:

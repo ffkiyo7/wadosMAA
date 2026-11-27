@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import signal
 import subprocess
@@ -66,6 +67,7 @@ class DaemonSchedulerTests(unittest.TestCase):
         self.watch_locked = False
         self.spawned: list[tuple[list[str], FakeProc]] = []
         self.signals: list[tuple[int, int]] = []
+        self.group_signals: list[tuple[int, int]] = []
         self._next_pid = 10000
 
     def _make_scheduler(self) -> maa_daemon.DaemonScheduler:
@@ -86,6 +88,7 @@ class DaemonSchedulerTests(unittest.TestCase):
             watch_lock_probe=lambda: self.watch_locked,
             spawner=spawner,
             signaler=lambda pid, sig: self.signals.append((pid, sig)),
+            group_signaler=lambda pgid, sig: self.group_signals.append((pgid, sig)),
         )
 
     def test_catchup_rules_same_day_2h_limit_midnight_and_blackout(self) -> None:
@@ -297,18 +300,53 @@ class DaemonSchedulerTests(unittest.TestCase):
         # 过 60 分钟：仅对 daily_am 发 SIGINT，绝不对非日常任务发信号
         self.now = datetime(2026, 11, 21, 9, 0, tzinfo=BEIJING)
         sched.tick()
+        # SIGINT 只给 maa_daily 本身（它自己优雅收掉 maa-cli），不发给整组
         self.assertEqual(self.signals, [(daily_pid, signal.SIGINT)])
+        self.assertEqual(self.group_signals, [])
         self.assertNotIn(watch_pid, [pid for pid, _ in self.signals])
 
         # 宽限 89 秒内不 SIGKILL
         self.now = datetime(2026, 11, 21, 9, 1, 29, tzinfo=BEIJING)
         sched.tick()
         self.assertEqual(len(self.signals), 1)
+        self.assertEqual(self.group_signals, [])
 
-        # 宽限满 90 秒仍未退出 → SIGKILL
+        # 宽限满 90 秒仍未退出 → 对整个进程组 SIGKILL（X1：连同同组的 maa-cli）
         self.now = datetime(2026, 11, 21, 9, 1, 30, tzinfo=BEIJING)
         sched.tick()
-        self.assertEqual(self.signals[-1], (daily_pid, signal.SIGKILL))
+        self.assertEqual(self.signals, [(daily_pid, signal.SIGINT)])
+        self.assertEqual(self.group_signals, [(daily_pid, signal.SIGKILL)])
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "timeout_killed")
+
+        # 只杀一次
+        self.now = datetime(2026, 11, 21, 9, 2, 30, tzinfo=BEIJING)
+        sched.tick()
+        self.assertEqual(len(self.group_signals), 1)
+
+    def test_hard_timeout_kill_swallows_a_group_that_is_already_gone(self) -> None:
+        self.now = datetime(2026, 11, 21, 8, 0, tzinfo=BEIJING)
+        maa_common.atomic_write_json(
+            self.state_path,
+            {"jobs": {"plan_card_am": {"last_slot": "2026-11-21T07:50"}}},
+        )
+        sched = self._make_scheduler()
+
+        def gone(_pid: int, _sig: int) -> None:
+            raise ProcessLookupError
+
+        sched.signaler = gone
+        sched.group_signaler = gone
+        sched.tick()
+        self.now = datetime(2026, 11, 21, 9, 0, tzinfo=BEIJING)
+        sched.tick()
+        self.now = datetime(2026, 11, 21, 9, 1, 30, tzinfo=BEIJING)
+        sched.tick()
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "timeout_killed")
+
+    def test_default_hard_kill_targets_the_process_group(self) -> None:
+        sched = maa_daemon.DaemonScheduler(state_path=self.state_path, daemon_config_path=self.daemon_cfg_path)
+        self.assertIs(sched.signaler, os.kill)
+        self.assertIs(sched.group_signaler, os.killpg)
 
     def test_restart_does_not_reenter_when_run_lock_is_held_by_surviving_run(self) -> None:
         """守护进程重启后内存 active 为空，但 run.lock 仍被运行中场次持有 → 绝不重复派发。"""
