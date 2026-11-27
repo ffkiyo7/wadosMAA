@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -906,16 +907,170 @@ def ops_writes(project: Project) -> List[WriteSite]:
 
 
 # ---------------------------------------------------------------------------
+# 护栏三：§8 每条不变量都要写明一个真实存在的测试（PLAN_GUARDRAILS §2.3）
+# ---------------------------------------------------------------------------
+#
+# 数据源就是 DEV_GUIDE §8 的表（不另外给测试打标记）：「落点」一栏里反引号包着、长得像测试的名字
+# （`test_*`、`*Tests`、`tests/test_*.py`）必须在 tests/ 里真实存在；每条未退役的至少写明一个。
+
+INVARIANTS_DOC = "docs/DEV_GUIDE.md"
+INVARIANTS_HEADING = "## 8."
+_RETIRED_RE = re.compile(r"切线后退役（[^）]*编号不复用）")
+_TICK_RE = re.compile(r"`([^`]+)`")
+_TEST_FILE_RE = re.compile(r"^(?:tests/)?(test_\w+\.py)$")
+_TEST_FUNC_RE = re.compile(r"^test_\w+$")
+_TEST_CLASS_RE = re.compile(r"^\w+Tests$")
+
+
+class Invariant:
+    def __init__(self, number: str, text: str, landing: str, line: int) -> None:
+        self.number = number
+        self.text = text
+        self.landing = landing
+        self.line = line
+
+    @property
+    def retired(self) -> bool:
+        return bool(_RETIRED_RE.search(self.text)) and "保留" not in self.text
+
+    def test_names(self) -> List[str]:
+        names = []
+        for raw in _TICK_RE.findall(self.landing):
+            name = raw.strip()
+            if name.endswith("()"):
+                name = name[:-2]
+            if _TEST_FILE_RE.match(name) or _TEST_FUNC_RE.match(name) or _TEST_CLASS_RE.match(name):
+                names.append(name)
+        return names
+
+
+def invariants(project: Project) -> List[Invariant]:
+    def compute() -> List[Invariant]:
+        doc = project.root / INVARIANTS_DOC
+        rows: List[Invariant] = []
+        inside = False
+        for number, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.startswith("## "):
+                inside = line.startswith(INVARIANTS_HEADING)
+                continue
+            if not inside or not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 3 or cells[0] == "#" or not cells[0] or set(cells[0]) <= set("-: "):
+                continue
+            rows.append(Invariant(cells[0], cells[1], cells[2], number))
+        return rows
+
+    return project.cached("invariants", compute)
+
+
+def known_tests(project: Project) -> Dict[str, set]:
+    """tests/ 里真实存在的测试文件、类、函数（含方法）。"""
+
+    def compute() -> Dict[str, set]:
+        files, classes, funcs = set(), set(), set()
+        for path in sorted((project.root / "tests").glob("*.py")):
+            files.add(path.name)
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    classes.add(node.name)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    funcs.add(node.name)
+        return {"files": files, "classes": classes, "funcs": funcs}
+
+    return project.cached("known_tests", compute)
+
+
+def _test_exists(inventory: Dict[str, set], name: str) -> bool:
+    match = _TEST_FILE_RE.match(name)
+    if match:
+        return match.group(1) in inventory["files"]
+    if _TEST_CLASS_RE.match(name):
+        return name in inventory["classes"]
+    return name in inventory["funcs"]
+
+
+def invariant_state(project: Project) -> Dict[str, Any]:
+    rows = invariants(project)
+    inventory = known_tests(project)
+    seen: Dict[str, Invariant] = {}
+    duplicates: List[Tuple[Invariant, Invariant]] = []
+    dangling: List[Tuple[Invariant, str]] = []
+    missing: List[Invariant] = []
+    for row in rows:
+        if row.number in seen:
+            duplicates.append((seen[row.number], row))
+        else:
+            seen[row.number] = row
+        if row.retired:
+            continue
+        names = row.test_names()
+        real = [name for name in names if _test_exists(inventory, name)]
+        dangling.extend((row, name) for name in names if name not in real)
+        if not real:
+            missing.append(row)
+    return {"rows": rows, "duplicates": duplicates, "dangling": dangling, "missing": missing}
+
+
+def check_invariants(project: Project, baseline: Dict[str, Any]) -> List[str]:
+    state = invariant_state(project)
+    allowed = [str(item) for item in baseline.get("invariants", {}).get("missing_tests", [])]
+    doc = INVARIANTS_DOC
+    errors: List[str] = []
+    if not state["rows"]:
+        errors.append(f"{doc} 里找不到 §8 的不变量表（标题以「{INVARIANTS_HEADING}」开头、表格行以 | 开头）：解析器和文档对不上了。")
+    for first, again in state["duplicates"]:
+        errors.append(
+            f"不变量编号重复：#{again.number} 在 {doc}:{first.line} 和 {doc}:{again.line} 各出现一次。"
+            "编号固定、删掉的不复用：新条目换一个没用过的编号。"
+        )
+    for row, name in state["dangling"]:
+        errors.append(
+            f"不变量 #{row.number}（{doc}:{row.line}）的落点写了 `{name}`，但 tests/ 里没有这个"
+            f"{'文件' if name.endswith('.py') else '类' if name.endswith('Tests') else '测试函数'}。"
+            "测试改了名或删了：把落点改成现在的名字；真没有了就补一个测试。"
+        )
+    missing_numbers = [row.number for row in state["missing"]]
+    for row in state["missing"]:
+        if row.number in allowed:
+            continue
+        errors.append(
+            f"不变量 #{row.number}（{doc}:{row.line}）没写明一个真实存在的测试。"
+            "在「落点」一栏用反引号写上守它的测试（`test_*` 函数、`*Tests` 类或 `tests/test_*.py` 文件）；"
+            "还没有测试就先补一个。别往白名单里加。"
+        )
+    for number in allowed:
+        if number not in missing_numbers:
+            errors.append(
+                _stale(
+                    "invariants.missing_tests",
+                    entry_line(number, mapping=False),
+                    None,
+                    f"不变量 #{number} 已经写明了真实存在的测试（或者这一条退役/删掉了）",
+                )
+            )
+    return errors
+
+
+def baseline_invariants(project: Project, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    missing = [row.number for row in invariant_state(project)["missing"]]
+    return {"initial": len(missing), "missing_tests": missing}
+
+
+# ---------------------------------------------------------------------------
 # 命令行（只读）
 # ---------------------------------------------------------------------------
 
 CHECKS = {
     "imports": check_imports,
     "writers": check_writers,
+    "invariants": check_invariants,
 }
 BUILDERS = {
     "imports": lambda project, previous: baseline_imports(project),
     "writers": baseline_writers,
+    "invariants": baseline_invariants,
 }
 
 

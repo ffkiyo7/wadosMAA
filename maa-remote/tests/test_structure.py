@@ -47,6 +47,9 @@ class StructureGuardTests(unittest.TestCase):
     def test_each_state_file_has_one_writer(self) -> None:
         _fail_on(self, structure.check_writers(PROJECT, self.baseline))
 
+    def test_every_invariant_names_a_real_test(self) -> None:
+        _fail_on(self, structure.check_invariants(PROJECT, self.baseline))
+
     def test_the_baseline_file_is_in_canonical_form(self) -> None:
         text = (ROOT / structure.BASELINE_REL).read_text(encoding="utf-8")
         self.assertEqual(
@@ -448,6 +451,92 @@ class WriterAnalyzerTests(_TreeCase):
             "白名单过期",
             "writers.write_sites",
             '删掉这一行：\n    "maa_daily.gone": ["state/maa/x.json"]',
+        )
+
+
+GUIDE = """\
+# 指南
+
+## 8. 不可破坏的不变量
+
+### 8.1 一组
+| # | 不变量 | 落点 | 来由 |
+|---|---|---|---|
+| 1 | 有测试 | `foo()` + `FooTests` | — |
+| 2 | 只有文件 | `tests/test_sample.py` | — |
+| 3 | 只有函数 | `foo()` / `test_bar_works()` | — |
+| 4 | **切线后退役（编号不复用）**：没了 | `foo()` | — |
+| 5 | **切线后退役（编号不复用）**：保留一部分 | `foo()` | — |
+{extra}
+## 9. 别的
+
+| 9 | 不在 §8 里 | `foo()` | — |
+"""
+
+SAMPLE_TEST = """\
+import unittest
+
+
+class FooTests(unittest.TestCase):
+    def test_bar_works(self):
+        pass
+"""
+
+
+def _invariants_baseline(missing: List[str] | None = None) -> dict:
+    return {"invariants": {"initial": 0, "missing_tests": missing or []}}
+
+
+class InvariantAnalyzerTests(_TreeCase):
+    def tree(self, extra: str = "") -> structure.Project:
+        return self.make_tree(
+            {"docs/DEV_GUIDE.md": GUIDE.replace("{extra}", extra), "tests/test_sample.py": SAMPLE_TEST},
+            layers={},
+        )
+
+    def test_rows_retirement_and_test_names_are_parsed(self) -> None:
+        project = self.tree()
+        rows = {row.number: row for row in structure.invariants(project)}
+        self.assertEqual(sorted(rows), ["1", "2", "3", "4", "5"])  # §9 的表不算
+        self.assertTrue(rows["4"].retired)
+        self.assertFalse(rows["5"].retired)  # 带「保留」不豁免
+        self.assertEqual(rows["1"].test_names(), ["FooTests"])
+        self.assertEqual(rows["3"].test_names(), ["test_bar_works"])
+        self.assertEqual(rows["1"].line, 8)
+
+    def test_an_invariant_without_a_real_test_is_red(self) -> None:
+        project = self.tree()
+        self.assertOneError(
+            structure.check_invariants(project, _invariants_baseline()),
+            "不变量 #5（docs/DEV_GUIDE.md:12）没写明一个真实存在的测试",
+            "落点",
+            "别往白名单里加",
+        )
+        self.assertEqual(structure.check_invariants(project, _invariants_baseline(["5"])), [])
+
+    def test_a_renamed_test_in_the_landing_column_is_red(self) -> None:
+        project = self.tree("| 6 | 名字写错了 | `test_bar_works` / `GoneTests` / `tests/test_gone.py` | — |\n")
+        errors = structure.check_invariants(project, _invariants_baseline(["5"]))
+        self.assertEqual(len(errors), 2, "\n\n".join(errors))
+        self.assertIn("不变量 #6（docs/DEV_GUIDE.md:13）的落点写了 `GoneTests`，但 tests/ 里没有这个类", errors[0])
+        self.assertIn("`tests/test_gone.py`，但 tests/ 里没有这个文件", errors[1])
+
+    def test_a_duplicate_number_is_red(self) -> None:
+        project = self.tree("| 3 | 又一个 3 | `FooTests` | — |\n")
+        self.assertOneError(
+            structure.check_invariants(project, _invariants_baseline(["5"])),
+            "不变量编号重复：#3",
+            "docs/DEV_GUIDE.md:10",
+            "docs/DEV_GUIDE.md:13",
+        )
+
+    def test_an_entry_whose_test_was_written_down_is_stale(self) -> None:
+        project = self.tree()
+        self.assertOneError(
+            structure.check_invariants(project, _invariants_baseline(["5", "2"])),
+            "白名单过期",
+            "invariants.missing_tests",
+            '删掉这一行：\n    "2"',
         )
 
 
