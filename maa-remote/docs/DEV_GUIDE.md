@@ -138,6 +138,7 @@
 | `daemon/init_daemon.py` / `rotate_tls.py` / `cutover.py` | 一次性运维：生成证书、Token、配对二维码 / 证书轮换（`--stage` 预生成、`--activate` 切换并重载）/ 生产切线与 `--rollback`（回滚时两个 LaunchAgent 先 `launchctl disable` 再 `bootout`，重启也不复活；重新切线先 `launchctl enable` 再 bootstrap；旧侧用切线时的状态快照；回滚后要用旧版 Mac App） | 人工，从仓库直接跑 | 秒级 |
 | `deploy.py` | 幂等部署 + 备份 + 编译；`--standalone` 部署到 `~/.wados-maa`（现行），不带时直接报错退出（旧 Hermes 模式已停用，§7） | 人工 | 秒级 |
 | `skills/games/maa-operator/SKILL.md` | 旧 Hermes 时期约束 LLM 只能走 `maa_action.py` 的护栏；切线后不部署 | — | — |
+| `tools/structure.py` / `health_report.py` | 结构护栏的分析器（层表、豁免表在这里）/ 只读健康报告（§9「结构护栏」）；**不部署** | 单测 / 人工，在 `maa-remote/` 里跑 | <1s |
 | `tests/test_*.py` | stdlib 单测，按领域分文件；共用桩 `tests/_helpers.py`，隔离层 `tests/_isolation.py`（§9） | 人工 / CI | 约 6s |
 | `.github/workflows/tests.yml` | CI：macOS 上 3.11 / 3.12 × 两种 HOME 跑单测 + ruff + pyright（§9） | push / PR | 几分钟 |
 
@@ -565,7 +566,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 当时由 `maa_schedule.py` 对齐早晚场时间。当时在册：`3ba48fb85d0b`（活动作业监控）、`b2f15f13589f`（仓库对表）、`03d5e98ce8d4`（计划卡·早，**没有 workdir**，待 `hermes cron update` 补 `--workdir ~/.hermes/state/maa/am` 或重建；不改也能按小时兜底成 `am`）、`50cd1fb095f2`（日常早）、`4f48cf619d9f`（日常晚）。以 `hermes cron list` 为准。
 
 ## 8. 不可破坏的不变量
-改任何代码前先读这张表；每一条都有单测，改坏会红。**编号固定**（代码、测试、GUI 和其他文档按编号引用），删掉的编号不复用。来由在 [incidents/](./incidents/README.md)，表里标「来由」的那一列。
+改任何代码前先读这张表。由 `tests/test_structure.py` 守着：每条的「落点」必须用反引号写明一个真实存在的测试（`test_*` 函数、`*Tests` 类或 `tests/test_*.py`），测试改名、删了却没改这里会红；现有 14 条缺测试，登记在白名单 `invariants.missing_tests` 里，只减不增（§9「结构护栏」）。**编号固定**（代码、测试、GUI 和其他文档按编号引用），删掉的编号不复用。来由在 [incidents/](./incidents/README.md)，表里标「来由」的那一列。
 
 ### 8.1 日常执行与任务文件
 | # | 不变量 | 落点 | 来由 |
@@ -717,12 +718,35 @@ python3 scripts/maa_daemon.py --once                  # 调度器只走一个 ti
 **脚本暂不拆**（2026-11-04 定）：入口文件名是对外契约（调度器按文件名跑，按钮白名单精确到 `maa_action.py`，worker 按路径 spawn，`deploy.py` 只拷不删）。真要拆有两条路：(B) 按接缝抽平铺模块，入口名不变、新文件进 `SCRIPT_NAMES`，测试里的 `patch.object` 目标跟着搬；(C) 包目录 `~/.hermes/scripts/maa_remote/`、入口仍平铺，最干净但 `deploy.py` 要学会删旧文件、`--check` 要跟着改。
 
 ### 静态检查（ruff + pyright）
-运行脚本仍是纯标准库。配置在 `maa-remote/pyproject.toml`（只有 `[tool.ruff]` / `[tool.pyright]`），版本钉死、`uvx` 现下现跑；范围 `scripts/*.py`、`deploy.py`、`tests/*.py`。两条都必须 **0 报错**。升级版本号时连同本节和 CI 一起改。
+运行脚本仍是纯标准库。配置在 `maa-remote/pyproject.toml`（只有 `[tool.ruff]` / `[tool.pyright]`），版本钉死、`uvx` 现下现跑；范围 `scripts/*.py`、`daemon/*.py`、`deploy.py`、`tests/*.py`、`tools/*.py`。两条都必须 **0 报错**。升级版本号时连同本节和 CI 一起改。
 
 - **ruff**：`E4` / `E7` / `E9` + `F` + `BLE`；不开 `E501`。
 - **pyright**（3.11、basic）：状态文件形状写成 `TypedDict`（`total=False`：`Config` / `Plan` / `PlanFile` / `SessionOverride` / `LastRun`、`Ledger` / `LedgerStage` / `LedgerAttempt`），状态值是 `Literal`（`Phase`、`PlanPhase`、`RunStatus`、`ManualRunStatus`、`Outcome`、`SearchStatus`）。它们只描述「写进去应该长什么样」，`load_json()` 仍返回 `Any`，运行时校验一条都不能删；加新键要同步加 TypedDict。`str` 收窄成场次用 `is_phase()` / `is_plan_phase()`（`TypeGuard`，只在 `if TYPE_CHECKING:` 下 import）。
   **脚本必须能被系统 3.9 加载**（`maa_copilot_morning.sh` 用 `/usr/bin/env python3`），运行时类型构造只限 `TypedDict`、`Literal`、`cast`。`tests/` 关掉`reportTypedDictNotRequiredAccess` / `reportOptionalSubscript` / `reportOptionalMemberAccess`。故意喂坏值写 `# pyright: ignore[reportArgumentType]  # 故意传坏值`；别处的 ignore 必须带规则名和原因。
 - **`except Exception`（BLE001）**：能说清会抛什么就只抓那几种（`OSError`、`subprocess.SubprocessError`、`ValueError`、`json.JSONDecodeError`、`RuntimeError`、`MaaToolsError`；MaaTools 操作用 `DEVICE_ERRORS`）。确实要兜住一切的只有三类，写 `except Exception as exc:  # noqa: BLE001 — (<类别>) <原因>`：(a) 进程顶层兜底 / 汇报路径；(b) 清理 / finally；(c) 尽力而为的辅助（watchdog、救场、截图、旁路信息）。拿不准归 (c)，别为过检查去收窄。`except Exception: pass` 不许出现（至少打一行日志）；`except BaseException` 一律不许。
+
+### 结构护栏（`tests/test_structure.py`）
+棘轮：现有违规登记在白名单 `tests/structure_baseline.json` 里，新违规让单测红。分析器 `tools/structure.py` 只读源码、不 import `scripts/`；规划和口径见 [PLAN_GUARDRAILS.md](./PLAN_GUARDRAILS.md)。
+
+- **依赖分 5 层**（L0 `maa_common` → L4 入口与服务，层表 `LAYERS`）：只能 import 同层或下层，函数里的延迟 import、`if TYPE_CHECKING:` 里的都算；全图不许有环；`scripts/` 的新模块不在层表里直接红。
+- **一个状态文件一个写入方**：直接调落盘原语（`atomic_write_*`、`write_text`、写模式的 `open` 等）的模块才算写入方，别的模块改调它的函数。认不出目标的写入点在 `writers.write_sites` 里声明写哪个文件（这是声明，可以加）。锁文件、按场次产物 `runs/<run_id>.*`、运维脚本豁免。
+- **§8 每条写明真实存在的测试**：见 §8 开头。
+- **复杂度只降不升**：`scripts/`、`daemon/`、`deploy.py` 的函数圈复杂度 ≤ 15、行数 ≤ 100（嵌套函数单独算）；白名单里的不许超过登记值。改名、搬模块在 `complexity.moved` 里写「旧名 → 新名」。
+
+红只有两种：
+
+- **新违规**：报错写明文件、行、违反哪条、怎么改。按它改代码，**别往白名单里加**。
+- **白名单过期**（修好了一处，或者变小了）：报错给出删掉或改好的那一行，原样粘进白名单（一条一行）。
+
+白名单只减不增：单测拿 `git show main:` 上的白名单比，多一条或数值变大就红（拿不到 `main` 时跳过这一条）；确实要放宽先问用户。**层表、豁免表（连同 `PATH_FUNCTIONS`）只能在用户放行后改**：改它们也能绕开护栏。
+
+```bash
+python3 tools/structure.py                                    # 只读：现状和白名单比，打印每类问题
+python3 tools/structure.py --baseline                         # 打印按现状算的白名单（不落盘）
+python3 tools/health_report.py --home ~/.wados-maa [--days 30] [--json]
+```
+
+健康报告只读（不写文件、不联网、不碰 `run.lock`）：四类白名单剩几条、最近一次缩小和层表 / 豁免表最近一次改动的提交、运维脚本写哪些文件；最近 N 天的场次成功率（成功 /（成功 + 失败 + 取消），跳过单列）、失败分布、代理失误的关；fix /（feat + fix + refactor）按目录分。默认 Markdown，可以直接贴进 HANDOFF。错过、锁冲突、计划卡失败还不进索引，成功率偏高。
 
 ### CI（GitHub Actions）
 仓库根 `.github/workflows/tests.yml`：push 到 `main` 和 PR、且动了 `maa-remote/**` 才跑，`runs-on: macos-latest`。**unittest**：Python 3.11 / 3.12，每个版本runner HOME 和 `HOME="$(mktemp -d)"` 各跑一遍；**lint**：ruff + pyright（`pip install uv==<版本>`）。action 钉 commit SHA（行尾注释写 tag）。CI 上没有 PyYAML、Hermes venv、PlayCover、maa-cli：`needs_yaml` 的用例 skip，新用例不许因缺本机资源而红。本地模拟 CI：干净 HOME + `TZ=UTC`，discover 前把`_isolation.yaml_python` 换成 `lambda: None`，应是 `OK (skipped=10)`。推 `.github/workflows/` 要 token 带 `workflow` scope。
