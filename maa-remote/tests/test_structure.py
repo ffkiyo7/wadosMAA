@@ -53,6 +53,12 @@ class StructureGuardTests(unittest.TestCase):
     def test_function_complexity_and_length_only_go_down(self) -> None:
         _fail_on(self, structure.check_complexity(PROJECT, self.baseline))
 
+    def test_the_baseline_never_grows_past_main(self) -> None:
+        main, reason = structure.load_main_baseline(ROOT)
+        if main is None:
+            self.skipTest(f"拿不到 main 上的白名单，跳过这一条：{reason}")
+        _fail_on(self, structure.baseline_growth(self.baseline, main))
+
     def test_the_baseline_file_is_in_canonical_form(self) -> None:
         text = (ROOT / structure.BASELINE_REL).read_text(encoding="utf-8")
         self.assertEqual(
@@ -657,6 +663,61 @@ class ComplexityAnalyzerTests(_TreeCase):
         self.assertEqual(structure.check_complexity(project, baseline), [])
         baseline = _complexity_baseline({}, {"low.original": "low.renamed"})
         self.assertIn("complexity.moved", "\n".join(structure.check_complexity(project, baseline)))
+
+
+MAIN_BASELINE = {
+    "imports": {"initial": 3, "upward": ["a -> b"], "cycles": [["a", "b", "c"]]},
+    "writers": {"initial": 1, "files": {"state/maa/plan.json": ["x", "y", "z"]}, "write_sites": {"x.f": ["state/maa/a.json"]}},
+    "invariants": {"initial": 2, "missing_tests": ["1", "5b"]},
+    "complexity": {"initial": 1, "functions": {"m.f": {"complexity": 30, "lines": 120}}, "moved": {}},
+}
+
+
+class BaselineGrowthTests(unittest.TestCase):
+    def test_a_shrunk_baseline_passes(self) -> None:
+        shrunk = {
+            "imports": {"upward": [], "cycles": [["a", "b"]]},
+            "writers": {"files": {"state/maa/plan.json": ["x", "y"]}, "write_sites": {"x.f": ["a"], "new.g": ["b"]}},
+            "invariants": {"missing_tests": ["5b"]},
+            "complexity": {"functions": {"m.f": {"complexity": 29, "lines": 120}}, "moved": {}},
+        }
+        self.assertEqual(structure.baseline_growth(MAIN_BASELINE, MAIN_BASELINE), [])
+        self.assertEqual(structure.baseline_growth(shrunk, MAIN_BASELINE), [])
+
+    def test_every_kind_of_growth_is_red(self) -> None:
+        grown = {
+            "imports": {"upward": ["a -> b", "c -> d"], "cycles": [["a", "b", "c", "d"]]},
+            "writers": {"files": {"state/maa/plan.json": ["w", "x"], "state/maa/config.json": ["p", "q"]}},
+            "invariants": {"missing_tests": ["1", "7"]},
+            "complexity": {"functions": {"m.f": {"complexity": 30, "lines": 121}, "m.g": {"complexity": 16, "lines": 10}}},
+        }
+        errors = structure.baseline_growth(grown, MAIN_BASELINE)
+        text = "\n\n".join(errors)
+        self.assertEqual(len(errors), 7, text)
+        for needle in (
+            '"c -> d"',
+            '["a", "b", "c", "d"]',
+            "state/maa/plan.json 多了写入方 w",
+            "state/maa/config.json 在 main 上不是多写入方",
+            "不变量 #7 在 main 上不缺测试",
+            "m.f 的登记值比 main 大：lines 120 → 121",
+            "m.g 在 main 上不在白名单里",
+        ):
+            self.assertIn(needle, text)
+        self.assertIn("白名单只减不增", errors[0])
+
+    def test_a_moved_function_is_compared_against_its_old_entry(self) -> None:
+        moved = {"complexity": {"functions": {"n.f": {"complexity": 30, "lines": 100}}, "moved": {"m.f": "n.f"}}}
+        self.assertEqual(structure.baseline_growth(moved, MAIN_BASELINE), [])
+        moved["complexity"]["functions"]["n.f"]["complexity"] = 31
+        self.assertIn("n.f（从 main 的 m.f 搬来）的登记值比 main 大", "\n".join(structure.baseline_growth(moved, MAIN_BASELINE)))
+
+    def test_no_main_means_no_baseline(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        main, reason = structure.load_main_baseline(Path(tmp.name))
+        self.assertIsNone(main)
+        self.assertIn("git", reason)
 
 
 if __name__ == "__main__":

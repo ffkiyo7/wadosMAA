@@ -17,6 +17,7 @@ import argparse
 import ast
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -1205,6 +1206,104 @@ def baseline_complexity(project: Project, previous: Optional[Dict[str, Any]] = N
 
 
 # ---------------------------------------------------------------------------
+# 白名单不许比 main 多（PLAN_GUARDRAILS §1「只减不增怎么保证」）
+# ---------------------------------------------------------------------------
+#
+# `writers.write_sites` 是声明不是违规，可以增加，不比；`complexity.moved` 只用来认改名。
+
+
+def load_main_baseline(root: Path = ROOT, ref: str = MAIN_REF) -> Tuple[Optional[Dict[str, Any]], str]:
+    """`git show main:maa-remote/tests/structure_baseline.json`。拿不到就返回 (None, 原因)。"""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "show", f"{ref}:./{BASELINE_REL}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"跑不了 git（{type(exc).__name__}: {exc}）"
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout).strip().splitlines()
+        return None, f"git show {ref}:./{BASELINE_REL} 失败（不在仓库里、浅克隆没有 {ref}，或者 {ref} 上还没有这个文件）：{reason[0] if reason else proc.returncode}"
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        return None, f"{ref} 上的 {BASELINE_REL} 不是合法 JSON：{exc}"
+    if not isinstance(data, dict):
+        return None, f"{ref} 上的 {BASELINE_REL} 不是对象"
+    return data, ""
+
+
+def _grown(where: str, line: str, why: str) -> str:
+    return (
+        f"白名单比 {MAIN_REF} 多（{BASELINE_REL} 的 {where}）：{why}。\n"
+        f"    {line}\n"
+        "  白名单只减不增：别加条目、别把数值改大——把这一行恢复成 main 上的样子，改代码消掉这处违规。"
+        "确实要放宽，先问用户。"
+    )
+
+
+def baseline_growth(current: Dict[str, Any], main: Dict[str, Any]) -> List[str]:
+    """当前白名单比 main 上的多出来的条目、变大的数值。"""
+    errors: List[str] = []
+    cur_imports, main_imports = current.get("imports", {}), main.get("imports", {})
+    main_up = set(main_imports.get("upward", []))
+    for key in cur_imports.get("upward", []):
+        if key not in main_up:
+            errors.append(_grown("imports.upward", entry_line(key, mapping=False), f"上行 import {key} 是 main 上没有的"))
+    main_cycles = [set(cycle) for cycle in main_imports.get("cycles", [])]
+    for cycle in cur_imports.get("cycles", []):
+        if not any(set(cycle) <= allowed for allowed in main_cycles):
+            errors.append(_grown("imports.cycles", entry_line(cycle, mapping=False), f"环 {cycle} 不是 main 上任何一个环的子集"))
+
+    main_files = main.get("writers", {}).get("files", {})
+    for path, writers in current.get("writers", {}).get("files", {}).items():
+        before = main_files.get(path)
+        if before is None:
+            errors.append(_grown("writers.files", entry_line(path, writers, mapping=True), f"{path} 在 main 上不是多写入方"))
+        elif not set(writers) <= set(before):
+            extra = sorted(set(writers) - set(before))
+            errors.append(
+                _grown("writers.files", entry_line(path, writers, mapping=True), f"{path} 多了写入方 {', '.join(extra)}（main：{before}）")
+            )
+
+    main_missing = {str(item) for item in main.get("invariants", {}).get("missing_tests", [])}
+    for number in current.get("invariants", {}).get("missing_tests", []):
+        if str(number) not in main_missing:
+            errors.append(
+                _grown("invariants.missing_tests", entry_line(number, mapping=False), f"不变量 #{number} 在 main 上不缺测试")
+            )
+
+    cur_cx = current.get("complexity", {})
+    main_funcs = main.get("complexity", {}).get("functions", {})
+    renamed = {new: old for old, new in cur_cx.get("moved", {}).items()}
+    for name, entry in cur_cx.get("functions", {}).items():
+        line = entry_line(name, entry, mapping=True)
+        source = name if name in main_funcs else renamed.get(name)
+        before = main_funcs.get(source) if source else None
+        if before is None:
+            errors.append(
+                _grown(
+                    "complexity.functions",
+                    line,
+                    f"{name} 在 main 上不在白名单里（改名或搬模块要在 complexity.moved 里写「旧名 → 新名」）",
+                )
+            )
+            continue
+        bigger = [
+            f"{key} {before.get(key)} → {entry.get(key)}"
+            for key in ("complexity", "lines")
+            if int(entry.get(key, 0)) > int(before.get(key, 0))
+        ]
+        if bigger:
+            label = f"{name} " if source == name else f"{name}（从 main 的 {source} 搬来）"
+            errors.append(_grown("complexity.functions", line, f"{label}的登记值比 main 大：{'，'.join(bigger)}"))
+    return errors
+
+
+# ---------------------------------------------------------------------------
 # 命令行（只读）
 # ---------------------------------------------------------------------------
 
@@ -1265,6 +1364,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(dump_baseline(build_baseline(project, previous)))
         return 0
     errors = all_errors(project, previous or {})
+    main_baseline, reason = load_main_baseline(project.root)
+    if main_baseline is None:
+        print(f"（不和 {MAIN_REF} 比：{reason}）")
+    else:
+        errors["main"] = baseline_growth(previous or {}, main_baseline)
     for line in _iter_lines(errors):
         print(line)
     return 1 if any(errors.values()) else 0
