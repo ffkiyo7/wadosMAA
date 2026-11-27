@@ -398,7 +398,7 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
 ```
 ~/.wados-maa/state/maa/        （旧线上是 ~/.hermes/state/maa/，切线时整体复制过来）
   config.json     环境与阈值（§6.2）                                  ← 计划卡会改写
-  defaults.json   持久默认：stage="1-7" / medicine=expiring / tasks 全开
+  defaults.json   持久默认：stage（种子 "1-7"，用户可改，空串 = 上次的本）/ medicine=expiring / tasks 全开
   plan.json       今日覆盖（按场次）：{date, sessions: {am: {stage, stage_source, skip, fight, source, updated_at, farming_drops, farming_fallback_stage}, pm: {…}}, updated_at}
   manual_run.json 手动场请求（单文件）：{token, status ∈ pending/dispatched/expired/superseded, stage, choices, recommendation, recommended_stage, message_id, created_at, expires_at(+10min), …}； 手动关只经它传给 `maa_daily.py now <token>`；`run local` 另带 tasks / annihilation / source / forced
   last_run.json   最近一次运行状态 + threads[] + 资源更新时间戳
@@ -536,7 +536,7 @@ launchctl kickstart -k gui/$(id -u)/io.github.ffkiyo7.wados-maa.daemon   # 让�
 3. **状态**（`deploy_state()`）：
    - `config.json` **逐键合并**，仓库覆盖同名键、本地新增保留；例外是 `PRESERVED_RUNTIME_CACHE_KEYS`（`maa_core_version` / `maa_cli_version` / `activity_stages`）和 `config_meta` 里记过的键——线上有值一律保留，种子只在首次部署兜底（#25，[incidents/2026-09-02-deploy-overwrote-activity-stages.md](./incidents/2026-09-02-deploy-overwrote-activity-stages.md)）。丢掉退役键（`RETIRED_CONFIG_KEYS`）。
    - `channel_id`：仓库存占位符 `REPLACE_WITH_DISCORD_CHANNEL_ID`。独立模式按 `MAA_CHANNEL_ID` → 已部署 config 取，取不到就留空（不发 Discord）；旧 Hermes 模式由 `resolve_channel_id()` 解析，取不到报错终止。
-   - `defaults.json` / `plan.json` / `last_run.json`：**只在不存在时**复制种子，之后强制 `defaults.stage="1-7"`、`medicine="expiring"`、`stone=0`，剥掉 `plan.json` 残留的 `medicine`/`stone`。
+   - `defaults.json` / `plan.json` / `last_run.json`：**只在不存在时**复制种子，之后强制 `defaults.medicine="expiring"`、`stone=0`；`defaults.stage` 是用户的设置，用户设的关和空串（上次的本）都保留，只有缺字段或不是字符串时才补 `"1-7"`；剥掉 `plan.json` 残留的 `medicine`/`stone`。
 4. **只有旧 Hermes 模式**：给 Hermes 打 4 处补丁、部署 `SKILL.md`。下面这些到「cron」为止都只是旧环境的记录：
 
 | 目标 | 改动 |

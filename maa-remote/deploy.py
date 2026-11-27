@@ -594,15 +594,17 @@ def deploy_state(channel_id: str) -> None:
         path = target / name
         if not path.exists():
             copy_file(ROOT / "state" / name, path, 0o600)
-    # Migrate legacy mutable medication state without disturbing the user's
-    # selected stage or skip flag. The runner now enforces this policy itself.
+    # 强制硬约束：只吃临期药、不碎石（medicine / stone 每次部署都写死）。
+    # 默认关是用户的设置（`defaults set stage`）：用户设的关和空串（「上次的本」）都保留，
+    # 只有缺字段或不是字符串时才补 1-7（G9）。
     defaults_path = target / "defaults.json"
     current_defaults = load_json(defaults_path, {})
     if not isinstance(current_defaults, dict):
         raise RuntimeError("existing MAA defaults.json is not an object")
     current_defaults["medicine"] = "expiring"
     current_defaults["stone"] = 0
-    current_defaults["stage"] = "1-7"
+    if not isinstance(current_defaults.get("stage"), str):
+        current_defaults["stage"] = "1-7"
     write_json(defaults_path, current_defaults)
 
     plan_path = target / "plan.json"

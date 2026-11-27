@@ -636,5 +636,46 @@ class StandaloneDeployTests(unittest.TestCase):
             self.assertTrue(deploy.is_standalone_mode(True))
 
 
+class DeployDefaultsStageTests(unittest.TestCase):
+    """G9：部署不再把用户设的默认关重置成 1-7；吃药 / 碎石照旧强制。"""
+
+    def _deploy_with_live_defaults(self, live_defaults: object) -> dict:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            hermes = root / "home"
+            live = hermes / "state" / "maa"
+            live.mkdir(parents=True)
+            repo_state = root / "repo" / "state"
+            repo_state.mkdir(parents=True)
+            for name in ("plan.json", "last_run.json"):
+                (repo_state / name).write_text("{}", encoding="utf-8")
+            (repo_state / "defaults.json").write_text(json.dumps({"stage": "1-7"}), encoding="utf-8")
+            (repo_state / "config.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+            (live / "defaults.json").write_text(json.dumps(live_defaults), encoding="utf-8")
+            with patch.object(deploy, "ROOT", root / "repo"), patch.object(deploy, "HERMES_HOME", hermes):
+                deploy.deploy_state("")
+            return json.loads((live / "defaults.json").read_text(encoding="utf-8"))
+
+    def test_a_stage_the_user_picked_survives_deploy(self) -> None:
+        result = self._deploy_with_live_defaults(
+            {"stage": "CE-6", "medicine": "all", "stone": 3, "source": "ios", "updated_at": "x"}
+        )
+        self.assertEqual(result["stage"], "CE-6")
+        self.assertEqual(result["medicine"], "expiring")
+        self.assertEqual(result["stone"], 0)
+        self.assertEqual(result["source"], "ios")
+
+    def test_an_empty_stage_meaning_last_stage_survives_deploy(self) -> None:
+        self.assertEqual(self._deploy_with_live_defaults({"stage": ""})["stage"], "")
+
+    def test_a_missing_or_non_string_stage_falls_back_to_1_7(self) -> None:
+        for live in ({}, {"stage": None}, {"stage": 17}, {"stage": ["CE-6"]}):
+            with self.subTest(live=live):
+                result = self._deploy_with_live_defaults(live)
+                self.assertEqual(result["stage"], "1-7")
+                self.assertEqual(result["medicine"], "expiring")
+                self.assertEqual(result["stone"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
