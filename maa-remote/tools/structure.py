@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""结构护栏的分析器（docs/PLAN_GUARDRAILS.md）：读源码算出「现状」，和白名单比。
+
+- 只读源码（`ast`），**不 import `scripts/` 下的模块**：它们 import 时就按 HOME 算路径、读配置。
+- 白名单在 `tests/structure_baseline.json`，守护它的单测在 `tests/test_structure.py`。
+  比较规则四类都一样：现状有、白名单没有 → 新违规；白名单有、现状已没有或变好 → 白名单过期；
+  一致才过。报错写明哪个文件哪一行、违反哪条、怎么改，过期的直接给出改好的那一行 JSON。
+- **层表（`LAYERS`）和豁免表只能在用户放行后改**：改它们也能绕开护栏。
+
+手动看现状：`python3 tools/structure.py`（只读，什么都不写）；
+`python3 tools/structure.py --baseline` 把按现状算出的白名单打到标准输出（不落盘）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE_REL = "tests/structure_baseline.json"
+MAIN_REF = "main"
+
+# ---------------------------------------------------------------------------
+# 源码遍历（四道护栏共用）
+# ---------------------------------------------------------------------------
+
+
+class Module:
+    """一个被分析的源文件。`key` 是它在报错和白名单里的名字。
+
+    - `scripts/maa_common.py` → `maa_common`（就是 import 用的名字）
+    - `deploy.py` → `deploy`
+    - `daemon/cutover.py` → `daemon/cutover`（运维脚本，没人 import 它们）
+    """
+
+    def __init__(self, key: str, rel: str, path: Path, kind: str) -> None:
+        self.key = key
+        self.rel = rel
+        self.path = path
+        self.kind = kind  # "script" / "daemon" / "deploy"
+        self._source: Optional[str] = None
+        self._tree: Optional[ast.Module] = None
+
+    @property
+    def source(self) -> str:
+        if self._source is None:
+            self._source = self.path.read_text(encoding="utf-8")
+        return self._source
+
+    @property
+    def tree(self) -> ast.Module:
+        if self._tree is None:
+            self._tree = ast.parse(self.source, filename=self.rel)
+        return self._tree
+
+    def __repr__(self) -> str:
+        return f"Module({self.key!r})"
+
+
+class Project:
+    """一棵源码树（默认是本仓库的 `maa-remote/`；自测时指向临时目录）。解析结果按实例缓存。"""
+
+    def __init__(self, root: Path = ROOT, *, layers: Optional[Dict[str, int]] = None) -> None:
+        self.root = Path(root)
+        self.layers = dict(LAYERS if layers is None else layers)
+        self._modules: Optional[List[Module]] = None
+        self._cache: Dict[str, Any] = {}
+
+    def modules(self) -> List[Module]:
+        if self._modules is None:
+            found: List[Module] = []
+            for path in sorted((self.root / "scripts").glob("*.py")):
+                found.append(Module(path.stem, f"scripts/{path.name}", path, "script"))
+            for path in sorted((self.root / "daemon").glob("*.py")):
+                found.append(Module(f"daemon/{path.stem}", f"daemon/{path.name}", path, "daemon"))
+            deploy = self.root / "deploy.py"
+            if deploy.is_file():
+                found.append(Module("deploy", "deploy.py", deploy, "deploy"))
+            self._modules = found
+        return self._modules
+
+    def module(self, key: str) -> Optional[Module]:
+        for module in self.modules():
+            if module.key == key:
+                return module
+        return None
+
+    def scripts(self) -> List[Module]:
+        return [module for module in self.modules() if module.kind == "script"]
+
+    def importable(self) -> Dict[str, Module]:
+        """import 语句里的名字 → 模块。`scripts/` 平铺在 sys.path 上；`deploy` 只有测试 import。"""
+        names = {module.key: module for module in self.modules() if module.kind != "daemon"}
+        for module in self.modules():
+            if module.kind == "daemon":
+                names.setdefault(module.path.stem, module)
+        return names
+
+    def cached(self, name: str, compute: Any) -> Any:
+        if name not in self._cache:
+            self._cache[name] = compute()
+        return self._cache[name]
+
+
+def iter_functions(tree: ast.AST, prefix: str = "") -> Iterator[Tuple[str, ast.AST]]:
+    """所有函数（含方法和嵌套函数），名字是 `类.方法`、`外层.内层`。同名重复定义的加 `@2`、`@3`。"""
+    seen: Dict[str, int] = {}
+
+    def walk(node: ast.AST, scope: str) -> Iterator[Tuple[str, ast.AST]]:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = f"{scope}{child.name}"
+                seen[name] = seen.get(name, 0) + 1
+                if seen[name] > 1:
+                    name = f"{name}@{seen[name]}"
+                yield name, child
+                yield from walk(child, f"{name}.")
+            elif isinstance(child, ast.ClassDef):
+                yield from walk(child, f"{scope}{child.name}.")
+            else:
+                yield from walk(child, scope)
+
+    yield from walk(tree, prefix)
+
+
+def enclosing_functions(tree: ast.AST) -> Dict[int, str]:
+    """`id(节点)` → 它所在的最内层函数名（同 `iter_functions()` 的命名）；模块顶层不在表里。"""
+    owner: Dict[int, str] = {}
+    for name, func in iter_functions(tree):
+        for node in ast.walk(func):
+            owner[id(node)] = name  # 外层先写、内层后写，最终留下最内层
+    return owner
+
+
+# ---------------------------------------------------------------------------
+# 白名单文件
+# ---------------------------------------------------------------------------
+
+
+def load_baseline(root: Path = ROOT) -> Dict[str, Any]:
+    return json.loads((Path(root) / BASELINE_REL).read_text(encoding="utf-8"))
+
+
+def entry_line(key: Any, value: Any = None, *, mapping: bool) -> str:
+    """白名单里的一行（和 `dump_baseline()` 写出来的格式一致），报错里给出来直接粘。"""
+    if mapping:
+        return f"{json.dumps(key, ensure_ascii=False)}: {json.dumps(value, ensure_ascii=False)}"
+    return json.dumps(key, ensure_ascii=False)
+
+
+def dump_baseline(data: Dict[str, Any]) -> str:
+    """一条一行：diff 按行看得清，报错给出的那一行能直接替换。"""
+    out = ["{"]
+    sections = list(data.items())
+    for s_index, (section, body) in enumerate(sections):
+        s_comma = "," if s_index < len(sections) - 1 else ""
+        if not isinstance(body, dict):
+            out.append(f"  {json.dumps(section, ensure_ascii=False)}: {json.dumps(body, ensure_ascii=False)}{s_comma}")
+            continue
+        out.append(f"  {json.dumps(section, ensure_ascii=False)}: {{")
+        fields = list(body.items())
+        for f_index, (field, value) in enumerate(fields):
+            f_comma = "," if f_index < len(fields) - 1 else ""
+            head = f"    {json.dumps(field, ensure_ascii=False)}: "
+            if isinstance(value, list) and value:
+                out.append(head + "[")
+                for i, item in enumerate(value):
+                    comma = "," if i < len(value) - 1 else ""
+                    out.append(f"      {entry_line(item, mapping=False)}{comma}")
+                out.append(f"    ]{f_comma}")
+            elif isinstance(value, dict) and value:
+                out.append(head + "{")
+                items = list(value.items())
+                for i, (key, item) in enumerate(items):
+                    comma = "," if i < len(items) - 1 else ""
+                    out.append(f"      {entry_line(key, item, mapping=True)}{comma}")
+                out.append(f"    }}{f_comma}")
+            else:
+                out.append(head + json.dumps(value, ensure_ascii=False) + f_comma)
+        out.append(f"  }}{s_comma}")
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+
+def _stale(where: str, old: str, new: Optional[str], why: str) -> str:
+    if new is None:
+        return (
+            f"白名单过期（{BASELINE_REL} 的 {where}）：{why}。\n"
+            f"  删掉这一行：\n    {old}"
+        )
+    return (
+        f"白名单过期（{BASELINE_REL} 的 {where}）：{why}。\n"
+        f"  把\n    {old}\n  改成\n    {new}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 护栏一：依赖方向分 5 层（PLAN_GUARDRAILS §2.1）
+# ---------------------------------------------------------------------------
+
+LAYER_NAMES = {0: "L0 基础", 1: "L1 设施", 2: "L2 领域", 3: "L3 流程", 4: "L4 入口与服务"}
+
+# **只能在用户放行后改**。`daemon/*.py`、`deploy.py` 固定在 L4，不用列。
+LAYERS: Dict[str, int] = {
+    "maa_common": 0,
+    "maa_playcover": 1,
+    "maa_notify": 1,
+    "maa_tls": 1,
+    "maa_upstream": 1,
+    "maa_gamedata": 1,
+    "maa_settings": 1,
+    "maa_copilot": 2,
+    "maa_clearing": 2,
+    "maa_farming": 2,
+    "maa_skland": 2,
+    "maa_daily": 3,
+    "maa_depot": 3,
+    "maa_plan_card": 3,
+    "maa_activity_watch": 3,
+    "maa_copilot_worker": 3,
+    "maa_ios_resign": 3,
+    "maa_schedule": 3,
+    "maa_action": 4,
+    "maa_api": 4,
+    "maa_daemon": 4,
+}
+OPS_LAYER = 4
+
+
+class ImportSite:
+    def __init__(self, src: Module, dst: str, line: int, *, lazy: bool, type_checking: bool) -> None:
+        self.src = src
+        self.dst = dst
+        self.line = line
+        self.lazy = lazy
+        self.type_checking = type_checking
+
+    def where(self) -> str:
+        tags = []
+        if self.lazy:
+            tags.append("函数内延迟 import")
+        if self.type_checking:
+            tags.append("if TYPE_CHECKING")
+        tag = f"（{'，'.join(tags)}）" if tags else ""
+        return f"{self.src.rel}:{self.line} import {self.dst}{tag}"
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+
+
+def import_sites(project: Project) -> List[ImportSite]:
+    """所有模块之间的 import（只算本树里的模块），含函数里的延迟 import 和 `if TYPE_CHECKING:`。"""
+
+    def compute() -> List[ImportSite]:
+        names = project.importable()
+        sites: List[ImportSite] = []
+        for module in project.modules():
+
+            def visit(node: ast.AST, lazy: bool, tc: bool, module: Module = module) -> None:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    lazy = True
+                if isinstance(node, ast.If) and _is_type_checking(node.test):
+                    for child in node.body:
+                        visit(child, lazy, True)
+                    for child in node.orelse:
+                        visit(child, lazy, tc)
+                    return
+                targets: List[str] = []
+                if isinstance(node, ast.Import):
+                    targets = [alias.name.split(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    targets = [node.module.split(".")[0]]
+                for target in targets:
+                    found = names.get(target)
+                    if found is not None and found.key != module.key:
+                        sites.append(ImportSite(module, found.key, getattr(node, "lineno", 0), lazy=lazy, type_checking=tc))
+                for child in ast.iter_child_nodes(node):
+                    visit(child, lazy, tc)
+
+            visit(module.tree, False, False)
+        return sites
+
+    return project.cached("import_sites", compute)
+
+
+def layer_of(project: Project, module: Module) -> Optional[int]:
+    if module.kind != "script":
+        return OPS_LAYER
+    return project.layers.get(module.key)
+
+
+def upward_key(src: str, dst: str) -> str:
+    return f"{src} -> {dst}"
+
+
+def import_state(project: Project) -> Dict[str, Any]:
+    """现状：`upward` 上行边 → 出现的地方；`cycles` 全图（不含 TYPE_CHECKING）的强连通分量；
+    `unlayered` 不在层表里的 `scripts/` 模块；`missing` 层表里有、源码里没有的模块。"""
+    by_key = {module.key: module for module in project.modules()}
+    upward: Dict[str, List[ImportSite]] = {}
+    graph: Dict[str, Dict[str, List[ImportSite]]] = {module.key: {} for module in project.modules()}
+    unlayered = sorted(module.key for module in project.scripts() if module.key not in project.layers)
+    for site in import_sites(project):
+        src_layer = layer_of(project, site.src)
+        dst_layer = layer_of(project, by_key[site.dst])
+        if src_layer is not None and dst_layer is not None and dst_layer > src_layer:
+            upward.setdefault(upward_key(site.src.key, site.dst), []).append(site)
+        if not site.type_checking:
+            graph[site.src.key].setdefault(site.dst, []).append(site)
+    script_keys = {module.key for module in project.scripts()}
+    missing = sorted(key for key in project.layers if key not in script_keys)
+    return {
+        "upward": upward,
+        "cycles": strongly_connected(graph),
+        "graph": graph,
+        "unlayered": unlayered,
+        "missing": missing,
+    }
+
+
+def strongly_connected(graph: Dict[str, Dict[str, Any]]) -> List[List[str]]:
+    """Tarjan：返回含环的强连通分量（≥2 个模块，或自己 import 自己），各自排好序。"""
+    index: Dict[str, int] = {}
+    low: Dict[str, int] = {}
+    stack: List[str] = []
+    on_stack: set = set()
+    result: List[List[str]] = []
+    counter = [0]
+
+    def connect(node: str) -> None:
+        index[node] = low[node] = counter[0]
+        counter[0] += 1
+        stack.append(node)
+        on_stack.add(node)
+        for nxt in sorted(graph.get(node, {})):
+            if nxt not in index:
+                connect(nxt)
+                low[node] = min(low[node], low[nxt])
+            elif nxt in on_stack:
+                low[node] = min(low[node], index[nxt])
+        if low[node] == index[node]:
+            component = []
+            while True:
+                top = stack.pop()
+                on_stack.discard(top)
+                component.append(top)
+                if top == node:
+                    break
+            if len(component) > 1 or node in graph.get(node, {}):
+                result.append(sorted(component))
+
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, 10000))
+    try:
+        for node in sorted(graph):
+            if node not in index:
+                connect(node)
+    finally:
+        sys.setrecursionlimit(limit)
+    return sorted(result)
+
+
+def _shortest_cycle(graph: Dict[str, Dict[str, Any]], members: set, start: str) -> List[str]:
+    """强连通分量里经过 `start` 的一条最短的环（首尾都是 `start`）。"""
+    parents: Dict[str, str] = {}
+    queue = [start]
+    while queue:
+        node = queue.pop(0)
+        for nxt in sorted(graph.get(node, {})):
+            if nxt not in members:
+                continue
+            if nxt == start:
+                path = [node]
+                while path[-1] != start:
+                    path.append(parents[path[-1]])
+                return list(reversed(path)) + [start]
+            if nxt not in parents:
+                parents[nxt] = node
+                queue.append(nxt)
+    return [start]
+
+
+def _layer_text(project: Project, key: str) -> str:
+    module = project.module(key)
+    layer = layer_of(project, module) if module is not None else None
+    return LAYER_NAMES.get(layer, "未定层") if layer is not None else "未定层"
+
+
+def check_imports(project: Project, baseline: Dict[str, Any]) -> List[str]:
+    state = import_state(project)
+    section = baseline.get("imports", {})
+    errors: List[str] = []
+
+    for key in state["unlayered"]:
+        module = project.module(key)
+        rel = module.rel if module is not None else key
+        errors.append(
+            f"新模块先定层：{rel} 不在层表里（tools/structure.py 的 LAYERS）。"
+            "按 docs/PLAN_GUARDRAILS.md §2.1 的五层定好它在哪一层，"
+            "层表要用户放行后才能改——先问用户，再在 LAYERS 里加一行。"
+        )
+    for key in state["missing"]:
+        errors.append(
+            f"层表里的 {key} 在 scripts/ 里已经没有了：把 tools/structure.py 的 LAYERS 里这一行删掉。"
+        )
+
+    allowed_up = list(section.get("upward", []))
+    for key, sites in sorted(state["upward"].items()):
+        if key in allowed_up:
+            continue
+        src, dst = key.split(" -> ")
+        lines = "\n".join(f"    {site.where()}" for site in sites)
+        errors.append(
+            f"上行 import：{src}（{_layer_text(project, src)}）import 了 {dst}（{_layer_text(project, dst)}），"
+            f"违反「只能 import 同层或下层」（函数里的延迟 import 和 if TYPE_CHECKING 里的都算）。\n{lines}\n"
+            f"  改法：把 {src} 要用的东西下沉到 {_layer_text(project, src)} 或更低的模块，"
+            f"或者改成由 {dst} 调 {src}、把结果当参数传下来。别往白名单里加。"
+        )
+    for key in allowed_up:
+        if key not in state["upward"]:
+            errors.append(
+                _stale("imports.upward", entry_line(key, mapping=False), None, f"{key} 这条上行 import 已经没有了")
+            )
+
+    allowed_cycles = [sorted(cycle) for cycle in section.get("cycles", [])]
+    graph = state["graph"]
+    for cycle in state["cycles"]:
+        if any(set(cycle) <= set(allowed) for allowed in allowed_cycles):
+            continue
+        members = set(cycle)
+        grown = [allowed for allowed in allowed_cycles if set(allowed) & members]
+        old_members = set().union(*map(set, grown)) if grown else set()
+        extra = sorted(members - old_members)
+        if not grown:
+            hint, what = "", "一条最短的环"
+        elif extra:
+            olds = "、".join(str(allowed) for allowed in grown)
+            hint, what = f"（把 {', '.join(extra)} 拉进了白名单里的旧环 {olds}）", f"经过 {extra[0]} 的一条最短的环"
+        else:
+            hint, what = "（把白名单里的几个旧环连成了一个）", "把旧环连起来的 import"
+        if extra or not grown:
+            path = _shortest_cycle(graph, members, extra[0] if extra else cycle[0])
+            edges = [graph[src][dst][0] for src, dst in zip(path, path[1:])]
+        else:
+            home = {module: i for i, allowed in enumerate(grown) for module in allowed}
+            edges = [
+                sites[0]
+                for src in cycle
+                for dst, sites in sorted(graph[src].items())
+                if dst in members and home.get(src, -1) != home.get(dst, -1)
+            ]
+        errors.append(
+            f"导入环{hint}：{', '.join(cycle)} 互相 import（含函数里的延迟 import，不含 if TYPE_CHECKING），"
+            f"违反「全图不许有环」。{what}：\n" + "\n".join(f"    {site.where()}" for site in edges) + "\n"
+            "  改法：去掉其中一条（通常是上行的那条）——把共用的东西下沉到更低的层；"
+            "只是注解要用的类型，挪进 if TYPE_CHECKING:。别往白名单里加。"
+        )
+    for allowed in allowed_cycles:
+        inside = [cycle for cycle in state["cycles"] if set(cycle) <= set(allowed)]
+        old = entry_line(allowed, mapping=False)
+        if any(set(cycle) & set(allowed) and not set(cycle) <= set(allowed) for cycle in state["cycles"]):
+            continue  # 旧环被拉大了：上面已经按新环报过，这里不再叫它「过期」
+        if not inside:
+            errors.append(_stale("imports.cycles", old, None, f"环 {allowed} 已经没有了"))
+        elif inside != [allowed]:
+            new = ",\n    ".join(entry_line(cycle, mapping=False) for cycle in inside)
+            errors.append(_stale("imports.cycles", old, new, f"环 {allowed} 变小了（现在是 {inside}）"))
+    return errors
+
+
+def baseline_imports(project: Project) -> Dict[str, Any]:
+    state = import_state(project)
+    upward = sorted(state["upward"])
+    return {"initial": len(upward) + len(state["cycles"]), "upward": upward, "cycles": state["cycles"]}
+
+
+# ---------------------------------------------------------------------------
+# 命令行（只读）
+# ---------------------------------------------------------------------------
+
+CHECKS = {
+    "imports": check_imports,
+}
+BUILDERS = {
+    "imports": baseline_imports,
+}
+
+
+def build_baseline(project: Project, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """按现状算出的白名单。`initial` 沿用 `previous` 里的（装的那天的数，给健康报告算进度）。"""
+    data: Dict[str, Any] = {"说明": BASELINE_NOTE}
+    for name, builder in BUILDERS.items():
+        section = builder(project)
+        if previous and isinstance(previous.get(name), dict) and "initial" in previous[name]:
+            section["initial"] = previous[name]["initial"]
+        data[name] = section
+    return data
+
+
+BASELINE_NOTE = (
+    "结构护栏白名单（docs/PLAN_GUARDRAILS.md，单测 tests/test_structure.py）。只减不增："
+    "修好一处就删掉对应那一行，单测会给出改好的那一行；不许比 main 上的多。initial 是装的那天的条数。"
+)
+
+
+def all_errors(project: Project, baseline: Dict[str, Any]) -> Dict[str, List[str]]:
+    return {name: check(project, baseline) for name, check in CHECKS.items()}
+
+
+def _iter_lines(errors: Dict[str, List[str]]) -> Iterable[str]:
+    for name, items in errors.items():
+        yield f"== {name}：{len(items)} 处 =="
+        for item in items:
+            yield item
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="结构护栏：按现状和白名单比（只读）")
+    parser.add_argument("--root", default=str(ROOT))
+    parser.add_argument("--baseline", action="store_true", help="把按现状算出的白名单打到标准输出")
+    args = parser.parse_args(argv)
+    project = Project(Path(args.root))
+    previous: Optional[Dict[str, Any]] = None
+    try:
+        previous = load_baseline(project.root)
+    except (OSError, ValueError):
+        previous = None
+    if args.baseline:
+        sys.stdout.write(dump_baseline(build_baseline(project, previous)))
+        return 0
+    errors = all_errors(project, previous or {})
+    for line in _iter_lines(errors):
+        print(line)
+    return 1 if any(errors.values()) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,18 @@
+{
+  "说明": "结构护栏白名单（docs/PLAN_GUARDRAILS.md，单测 tests/test_structure.py）。只减不增：修好一处就删掉对应那一行，单测会给出改好的那一行；不许比 main 上的多。initial 是装的那天的条数。",
+  "imports": {
+    "initial": 8,
+    "upward": [
+      "maa_activity_watch -> maa_action",
+      "maa_copilot_worker -> maa_action",
+      "maa_farming -> maa_depot",
+      "maa_farming -> maa_plan_card",
+      "maa_schedule -> maa_daemon"
+    ],
+    "cycles": [
+      ["maa_action", "maa_api", "maa_copilot_worker", "maa_daemon", "maa_schedule"],
+      ["maa_daily", "maa_depot"],
+      ["maa_farming", "maa_plan_card"]
+    ]
+  }
+}
