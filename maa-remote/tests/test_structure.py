@@ -44,6 +44,9 @@ class StructureGuardTests(unittest.TestCase):
     def test_imports_only_go_down_the_layers_and_never_form_new_cycles(self) -> None:
         _fail_on(self, structure.check_imports(PROJECT, self.baseline))
 
+    def test_each_state_file_has_one_writer(self) -> None:
+        _fail_on(self, structure.check_writers(PROJECT, self.baseline))
+
     def test_the_baseline_file_is_in_canonical_form(self) -> None:
         text = (ROOT / structure.BASELINE_REL).read_text(encoding="utf-8")
         self.assertEqual(
@@ -227,6 +230,224 @@ class ImportAnalyzerTests(_TreeCase):
             structure.check_imports(project, baseline),
             "白名单过期",
             '["high", "mid", "top"]\n  改成\n    ["high", "top"]',
+        )
+
+
+COMMON = """\
+from pathlib import Path
+
+WADOS_MAA_HOME = resolve_home()
+STATE_DIR = WADOS_MAA_HOME / "state" / "maa"
+PLAN_PATH = STATE_DIR / "plan.json"
+CONFIG_PATH = STATE_DIR / "config.json"
+RUN_LOCK_PATH = STATE_DIR / "run.lock"
+RUNS_DIR = STATE_DIR / "runs"
+
+
+def atomic_write_json(path, value):
+    with open(path, "w") as handle:
+        handle.write(str(value))
+
+
+def update_config(value):
+    atomic_write_json(CONFIG_PATH, value)
+
+
+def run_lock():
+    with RUN_LOCK_PATH.open("a+") as handle:
+        return handle
+"""
+
+
+def _writers_baseline(files: dict | None = None, sites: dict | None = None) -> dict:
+    return {"writers": {"initial": 0, "files": files or {}, "write_sites": sites or {}}}
+
+
+class WriterAnalyzerTests(_TreeCase):
+    LAYERS = {"maa_common": 0, "maa_copilot": 2, "maa_daily": 3, "maa_action": 4}
+
+    def tree(self, **scripts: str) -> structure.Project:
+        files = {"scripts/maa_common.py": COMMON}
+        files.update({f"scripts/{name}.py": body for name, body in scripts.items()})
+        for name in self.LAYERS:
+            files.setdefault(f"scripts/{name}.py", "")
+        return self.make_tree(files, layers=self.LAYERS)
+
+    def test_path_constants_are_followed_across_modules(self) -> None:
+        project = self.tree(
+            maa_copilot="""\
+            from maa_common import STATE_DIR, atomic_write_json
+            COPILOT_DIR = STATE_DIR / "copilot"
+            CARD_PATH = COPILOT_DIR / "card.json"
+            """,
+            maa_action="""\
+            import maa_common
+            import maa_copilot
+
+
+            def card(state):
+                target = maa_copilot.CARD_PATH
+                maa_common.atomic_write_json(target, state)
+
+
+            def search(token, state):
+                maa_common.atomic_write_json(_search_path(token), state)
+
+
+            def other(path=maa_common.PLAN_PATH):
+                with open(path, "w") as handle:
+                    handle.write("")
+            """,
+        )
+        targets = {site.site_key: site.target for site in structure.write_sites(project)}
+        self.assertEqual(targets["maa_action.card"], "state/maa/copilot/card.json")
+        self.assertEqual(targets["maa_action.search"], "state/maa/copilot/searches/<token>.json")
+        self.assertEqual(targets["maa_action.other"], "state/maa/plan.json")
+        self.assertEqual(targets["maa_common.update_config"], "state/maa/config.json")
+        self.assertNotIn("maa_common.atomic_write_json", targets)  # 原语自己的实现不算
+        self.assertEqual(structure.check_writers(project, _writers_baseline()), [])
+
+    def test_a_second_writer_is_red_with_both_sites_and_the_fix(self) -> None:
+        project = self.tree(
+            maa_daily="""\
+            from maa_common import CONFIG_PATH, atomic_write_json
+
+
+            def patch_config(cfg):
+                atomic_write_json(CONFIG_PATH, cfg)
+            """,
+        )
+        error = self.assertOneError(
+            structure.check_writers(project, _writers_baseline()),
+            "多写入方：state/maa/config.json",
+            "现在有 2 个模块直接写（maa_common, maa_daily）",
+            "scripts/maa_daily.py:5 maa_daily.patch_config() atomic_write_json",
+            "scripts/maa_common.py:17 maa_common.update_config() atomic_write_json",
+            "一个状态文件只许一个模块写",
+            "改法",
+        )
+        self.assertIn("别往白名单里加", error)
+        baseline = _writers_baseline(files={"state/maa/config.json": ["maa_common", "maa_daily"]})
+        self.assertEqual(structure.check_writers(project, baseline), [])
+        baseline = _writers_baseline(files={"state/maa/config.json": ["maa_common", "maa_copilot"]})
+        errors = structure.check_writers(project, baseline)
+        self.assertIn("白名单里是 maa_common, maa_copilot，新增了 maa_daily", errors[0])
+
+    def test_an_unrecognised_write_must_be_declared_and_the_declaration_counts(self) -> None:
+        project = self.tree(
+            maa_daily="""\
+            import maa_common
+
+
+            class Progress:
+                def write(self):
+                    self.path.write_text("{}")
+            """,
+        )
+        self.assertOneError(
+            structure.check_writers(project, _writers_baseline()),
+            "登记这个写入点写的是哪个文件",
+            "scripts/maa_daily.py:6 maa_daily.Progress.write() Path.write_text",
+            'writers.write_sites 里加一行',
+            '"maa_daily.Progress.write": ["state/maa/<文件>.json"]',
+        )
+        self.assertEqual(
+            structure.check_writers(project, _writers_baseline(sites={"maa_daily.Progress.write": ["state/maa/runs/<run_id>.progress.json"]})),
+            [],
+        )
+        # 声明的结果照样受「一个文件一个写入方」约束。
+        self.assertOneError(
+            structure.check_writers(project, _writers_baseline(sites={"maa_daily.Progress.write": ["state/maa/config.json"]})),
+            "多写入方：state/maa/config.json",
+            "→ state/maa/config.json",
+        )
+        self.assertOneError(
+            structure.check_writers(project, _writers_baseline(sites={"maa_daily.Progress.write": ["?"]})),
+            "没写清文件",
+        )
+
+    def test_locks_per_run_artifacts_temp_dirs_and_ops_scripts_are_exempt(self) -> None:
+        project = self.tree(
+            maa_daily="""\
+            import os
+            from maa_common import RUNS_DIR, RUN_LOCK_PATH, atomic_write_json
+
+
+            def finish(run_id, snapshot):
+                atomic_write_json(RUNS_DIR / f"{run_id}.json", snapshot)
+                with (RUNS_DIR / f"{run_id}.log").open("a") as handle:
+                    handle.write("")
+                fd = os.open(str(RUN_LOCK_PATH), os.O_RDWR | os.O_CREAT)
+                os.close(fd)
+
+
+            def scratch(root):
+                atomic_write_json(root / "x.json", {})
+            """,
+            maa_copilot="""\
+            from maa_common import RUNS_DIR, atomic_write_json
+
+
+            def finish(run_id, snapshot):
+                atomic_write_json(RUNS_DIR / f"{run_id}-report.json", snapshot)
+            """,
+        )
+        sites = {"maa_daily.scratch": [structure.TEMP_LABEL]}
+        files: dict = {}
+        (project.root / "deploy.py").write_text(
+            "import maa_common\n\n\ndef seed():\n    maa_common.atomic_write_json(maa_common.CONFIG_PATH, {})\n",
+            encoding="utf-8",
+        )
+        (project.root / "daemon").mkdir()
+        (project.root / "daemon" / "init_daemon.py").write_text(
+            "from maa_common import PLAN_PATH\n\nPLAN_PATH.write_text('')\n", encoding="utf-8"
+        )
+        project = structure.Project(project.root, layers=self.LAYERS)
+        self.assertEqual(structure.check_writers(project, _writers_baseline(files=files, sites=sites)), [])
+        ops = {(site.module.key, site.target) for site in structure.ops_writes(project)}
+        self.assertIn(("deploy", "state/maa/config.json"), ops)
+        self.assertIn(("daemon/init_daemon", "state/maa/plan.json"), ops)
+
+    def test_a_writer_that_went_away_makes_the_entry_stale(self) -> None:
+        project = self.tree(
+            maa_daily="""\
+            from maa_common import PLAN_PATH, atomic_write_json
+
+
+            def save(plan):
+                atomic_write_json(PLAN_PATH, plan)
+            """,
+            maa_copilot="""\
+            from maa_common import PLAN_PATH, atomic_write_json
+
+
+            def save(plan):
+                atomic_write_json(PLAN_PATH, plan)
+            """,
+        )
+        baseline = _writers_baseline(files={"state/maa/plan.json": ["maa_action", "maa_copilot", "maa_daily"]})
+        self.assertOneError(
+            structure.check_writers(project, baseline),
+            "白名单过期",
+            "writers.files",
+            '"state/maa/plan.json": ["maa_action", "maa_copilot", "maa_daily"]\n  改成\n'
+            '    "state/maa/plan.json": ["maa_copilot", "maa_daily"]',
+        )
+        baseline = _writers_baseline(files={"state/maa/config.json": ["maa_common", "maa_daily"]})
+        errors = structure.check_writers(project, baseline)
+        self.assertIn(
+            '删掉这一行：\n    "state/maa/config.json": ["maa_common", "maa_daily"]',
+            "\n".join(errors),
+        )
+        self.assertIn("现在只剩 maa_common 写", "\n".join(errors))
+
+    def test_a_declaration_without_an_unrecognised_write_is_stale(self) -> None:
+        project = self.tree()
+        self.assertOneError(
+            structure.check_writers(project, _writers_baseline(sites={"maa_daily.gone": ["state/maa/x.json"]})),
+            "白名单过期",
+            "writers.write_sites",
+            '删掉这一行：\n    "maa_daily.gone": ["state/maa/x.json"]',
         )
 
 

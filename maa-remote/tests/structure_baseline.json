@@ -14,5 +14,49 @@
       ["maa_daily", "maa_depot"],
       ["maa_farming", "maa_plan_card"]
     ]
+  },
+  "writers": {
+    "initial": 5,
+    "files": {
+      "state/agent-book/buttons.json": ["maa_action", "maa_common", "maa_copilot", "maa_copilot_worker", "maa_plan_card"],
+      "state/maa/activity_watch.json": ["maa_action", "maa_activity_watch"],
+      "state/maa/config.json": ["maa_common", "maa_plan_card", "maa_upstream"],
+      "state/maa/copilot/searches/<token>.json": ["maa_action", "maa_activity_watch", "maa_copilot", "maa_copilot_worker"],
+      "state/maa/plan.json": ["maa_action", "maa_plan_card"]
+    },
+    "write_sites": {
+      "maa_common._trim_run_index": ["state/maa/runs/index.jsonl"],
+      "maa_common.append_run_index": ["state/maa/runs/index.jsonl", "state/maa/runs/index.lock"],
+      "maa_copilot.ensure_ledger": ["state/maa/copilot/ledger-<activity_key>.json"],
+      "maa_copilot_worker.ActivityNavigator._enter_zone": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker.CopilotProgressFile.write": ["state/maa/runs/<run_id>.progress.json"],
+      "maa_copilot_worker._fight_one": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker._isolated_config": ["<临时目录>"],
+      "maa_copilot_worker._navigate_to_stage": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker._prepare_list_file": ["state/maa/copilot/prepared/list-<index>-<position>-<stage_id>.json"],
+      "maa_copilot_worker._run_copilot_list": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker._run_copilot_with_watchdog": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker._run_tasks": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker._write_copilot_report": ["state/maa/runs/<run_id>-report.json"],
+      "maa_copilot_worker.settle_after_battle": ["state/maa/runs/<run_id>.log"],
+      "maa_copilot_worker.switch_to_raid": ["state/maa/runs/<run_id>.log"],
+      "maa_daemon.SchedulerState.save": ["daemon/scheduler.json"],
+      "maa_daily.RunProgressFile.write": ["state/maa/runs/<run_id>.progress.json"],
+      "maa_daily._append_log": ["state/maa/runs/<run_id>.log"],
+      "maa_daily._execute": ["$MAA_CONFIG_DIR/tasks/daily.toml"],
+      "maa_daily._fallback_fight_run": ["$MAA_CONFIG_DIR/tasks/daily.toml"],
+      "maa_daily._salvage_run": ["$MAA_CONFIG_DIR/tasks/daily.toml"],
+      "maa_daily.run_maa": ["state/maa/runs/<run_id>.log"],
+      "maa_daily.run_maa_resilient": ["state/maa/runs/<run_id>.log", "$MAA_CONFIG_DIR/tasks/daily.toml"],
+      "maa_daily.write_report_file": ["state/maa/runs/<run_id>-report.json"],
+      "maa_ios_resign._Log.__init__": ["logs/ios-resign/<stamp>.log"],
+      "maa_ios_resign._save": ["daemon/resign.json"],
+      "maa_ios_resign._try_lock": ["daemon/resign.lock"],
+      "maa_playcover.capture_geometry": ["state/maa/runs/<run_id>.png", "state/maa/runs/.watch.png", "state/maa/runs/.zone.png"],
+      "maa_schedule.set_depot_enabled": ["daemon/daemon.json"],
+      "maa_tls.check_cert_expiry_and_notify": ["daemon/tls_check.json"],
+      "maa_tls.generate_self_signed_cert": ["daemon/tls/cert.pem", "daemon/tls/key.pem"],
+      "maa_tls.merge_secrets": ["daemon/secrets.json"]
+    }
   }
 }

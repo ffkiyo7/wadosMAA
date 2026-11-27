@@ -482,14 +482,440 @@ def baseline_imports(project: Project) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 护栏二：一个状态文件只有一个写入方（PLAN_GUARDRAILS §2.2）
+# ---------------------------------------------------------------------------
+#
+# 「写入方」= 源码里直接对这个文件调落盘原语的模块；调别的模块的函数去写不算。
+# 文件一律写成相对运行根目录的路径（`state/maa/plan.json`），变化的部分写成 `<token>`。
+# 认文件三种办法：路径常量拼出来的；`PATH_FUNCTIONS` 里的路径函数；都认不出就查白名单的
+# `writers.write_sites`（按「模块.函数」声明它写哪些文件）。
+
+WRITE_PRIMITIVES = frozenset({"atomic_write_json", "atomic_write_text"})
+# 原语自己的实现（临时文件 + replace），不算写入方。
+PRIMITIVE_IMPLS = frozenset({"maa_common.atomic_write_json", "maa_common.atomic_write_text"})
+
+# 已知的路径函数（函数名 → 它返回的文件）。**只能在用户放行后改**。
+PATH_FUNCTIONS: Dict[str, str] = {
+    "_search_path": "state/maa/copilot/searches/<token>.json",
+    "_preview_path": "state/maa/copilot/previews/<token>.json",
+    "_cache_path": "state/maa/farming/<name>.json",
+    "stage_manager_state_path": "state/maa/stage_manager.json",
+    "reload_flag_path": "daemon/reload.flag",
+}
+
+# 路径常量的起点（模块, 名字）→ 相对运行根目录的路径。
+PATH_SEEDS: Dict[Tuple[str, str], str] = {
+    ("maa_common", "WADOS_MAA_HOME"): "",
+    ("maa_common", "MAA_CONFIG_DIR"): "$MAA_CONFIG_DIR",
+}
+
+# 豁免表。**只能在用户放行后改**。
+# - 锁文件：只为 flock 打开的 `*.lock`。
+# - 按场次的产物 `runs/<run_id>.{json,log,progress.json,png}`、`<run_id>-report.json`：一场只有一个进程写
+#   （日常的是 `maa_daily` 那个进程，抄作业的是 `maa_copilot_worker`），不算多写入方。
+#   截图由设备层 `maa_playcover.capture_geometry()` 替这两个进程落盘，同样不算。
+# - 运维脚本（`daemon/*.py`、`deploy.py`）：没有场次时人工跑，不进这条规则（健康报告照样列它们写什么）。
+# - `TEMP_LABEL`：写进进程自己建的临时目录，不是状态文件（只能出现在 write_sites 的声明里）。
+PER_RUN_FILE = "state/maa/runs/<run_id>.*"
+TEMP_LABEL = "<临时目录>"
+WRITER_EXEMPT_KINDS = frozenset({"daemon", "deploy"})
+
+
+def _is_lock(path: str) -> bool:
+    return path.endswith(".lock")
+
+
+def _is_per_run(path: str) -> bool:
+    if not path.startswith("state/maa/runs/"):
+        return False
+    name = path[len("state/maa/runs/"):]
+    return "/" not in name and name.startswith("<")
+
+
+class WriteSite:
+    def __init__(self, module: Module, func: str, line: int, primitive: str, target: Optional[str]) -> None:
+        self.module = module
+        self.func = func  # 「模块.函数」里的函数部分；模块顶层是 `<module>`
+        self.line = line
+        self.primitive = primitive
+        self.target = target  # 认出来的文件；None = 认不出
+
+    @property
+    def site_key(self) -> str:
+        return f"{self.module.key}.{self.func}"
+
+    def where(self) -> str:
+        return f"{self.module.rel}:{self.line} {self.site_key}() {self.primitive}"
+
+
+_Value = Tuple[str, str]  # ("path", "state/maa/x.json") / ("str", "index.lock")
+
+
+class _Resolver:
+    """静态地把「路径表达式」算成相对运行根目录的路径。认不出就返回 None。"""
+
+    def __init__(self, project: Project) -> None:
+        self.project = project
+        self.modules = {module.key: module for module in project.scripts()}  # import 得到的
+        self.aliases: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
+        for module in project.modules():
+            table: Dict[str, Tuple[str, Optional[str]]] = {}
+            for node in ast.walk(module.tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.name.split(".")[0]
+                        if name in self.modules:
+                            table.setdefault(alias.asname or name, (name, None))
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in self.modules:
+                    for alias in node.names:
+                        table.setdefault(alias.asname or alias.name, (node.module, alias.name))
+            self.aliases[module.key] = table
+        self.constants: Dict[Tuple[str, str], _Value] = {key: ("path", value) for key, value in PATH_SEEDS.items()}
+        self._solve_constants()
+
+    def _module_assignments(self, module: Module) -> Iterator[Tuple[str, ast.expr]]:
+        for node in module.tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                yield node.targets[0].id, node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                yield node.target.id, node.value
+
+    def _solve_constants(self) -> None:
+        pending = [
+            (module.key, name, value)
+            for module in self.project.modules()
+            for name, value in self._module_assignments(module)
+            if (module.key, name) not in self.constants
+        ]
+        changed = True
+        while changed:
+            changed = False
+            rest = []
+            for module_key, name, value in pending:
+                resolved = self.value(module_key, value, {})
+                if resolved is None:
+                    rest.append((module_key, name, value))
+                else:
+                    self.constants[(module_key, name)] = resolved
+                    changed = True
+            pending = rest
+
+    def _name(self, module_key: str, name: str, local: Dict[str, Optional[ast.expr]]) -> Optional[_Value]:
+        if name in local:
+            expr = local[name]
+            if expr is None:
+                return None
+            inner = dict(local)
+            inner[name] = None  # `x = x / "a"` 这种自指不往下追
+            return self.value(module_key, expr, inner)
+        if (module_key, name) in self.constants:
+            return self.constants[(module_key, name)]
+        target = self.aliases.get(module_key, {}).get(name)
+        if target is not None and target[1] is not None:
+            return self.constants.get((target[0], target[1]))
+        return None
+
+    def value(self, module_key: str, node: ast.expr, local: Dict[str, Optional[ast.expr]]) -> Optional[_Value]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return ("str", node.value)
+        if isinstance(node, ast.Name):
+            return self._name(module_key, node.id, local)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            target = self.aliases.get(module_key, {}).get(node.value.id)
+            if target is not None and target[1] is None:
+                return self.constants.get((target[0], node.attr))
+            return None
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            for piece in node.values:
+                if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
+                    parts.append(piece.value)
+                elif isinstance(piece, ast.FormattedValue):
+                    parts.append(f"<{ast.unparse(piece.value)}>")
+                else:
+                    return None
+            return ("str", "".join(parts))
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            # `path or LEDGER_PATH`：参数只给单测换路径用，按默认的那个文件算。
+            head, last = node.values[:-1], node.values[-1]
+            if all(isinstance(item, ast.Name) and item.id in local and local[item.id] is None for item in head):
+                return self.value(module_key, last, local)
+            return None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left = self.value(module_key, node.left, local)
+            right = self.value(module_key, node.right, local)
+            if left is None or right is None or left[0] != "path":
+                return None
+            return ("path", f"{left[1]}/{right[1]}" if left[1] else right[1])
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if name in PATH_FUNCTIONS:
+                return ("path", PATH_FUNCTIONS[name])
+            if isinstance(func, ast.Attribute) and func.attr == "home" and isinstance(func.value, ast.Name) and func.value.id == "Path":
+                return ("path", "~")
+            if name in {"str", "fspath", "Path"} and len(node.args) == 1 and not node.keywords:
+                inner = self.value(module_key, node.args[0], local)
+                if inner is None:
+                    return None
+                return ("path", inner[1]) if name == "Path" else inner
+            if isinstance(func, ast.Attribute) and func.attr in {"expanduser", "resolve"} and not node.args:
+                return self.value(module_key, func.value, local)
+        return None
+
+    def path(self, module_key: str, node: ast.expr, local: Dict[str, Optional[ast.expr]]) -> Optional[str]:
+        resolved = self.value(module_key, node, local)
+        return resolved[1] if resolved is not None else None
+
+
+def _local_bindings(func: ast.AST) -> Dict[str, Optional[ast.expr]]:
+    """函数里只被简单赋值过一次（或几次都一样）的局部名 → 右边的表达式；别的绑定方式记 None。
+    参数按默认值算（`path: Path = DEPOT_PATH`：传别的路径只是单测在换目录）；没默认值的记 None。"""
+    simple: Dict[str, List[ast.expr]] = {}
+    simple_targets: set = set()
+    other: set = set()
+    args = getattr(func, "args", None)
+    if isinstance(args, ast.arguments):
+        positional = args.posonlyargs + args.args
+        defaults: List[Optional[ast.expr]] = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+        pairs = list(zip(positional, defaults)) + list(zip(args.kwonlyargs, args.kw_defaults))
+        for arg, default in pairs:
+            if default is None or (isinstance(default, ast.Constant) and default.value is None):
+                other.add(arg.arg)
+            else:
+                simple.setdefault(arg.arg, []).append(default)
+        if args.vararg:
+            other.add(args.vararg.arg)
+        if args.kwarg:
+            other.add(args.kwarg.arg)
+
+    def walk(node: ast.AST) -> Iterator[ast.AST]:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            yield child
+            yield from walk(child)
+
+    nodes = list(walk(func))
+    for node in nodes:
+        if isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in node.targets):
+            for target in node.targets:
+                assert isinstance(target, ast.Name)
+                simple.setdefault(target.id, []).append(node.value)
+                simple_targets.add(id(target))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            simple.setdefault(node.target.id, []).append(node.value)
+            simple_targets.add(id(node.target))
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and id(node) not in simple_targets:
+            other.add(node.id)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            other.update(node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            other.add(node.name)
+    local: Dict[str, Optional[ast.expr]] = {}
+    for name, values in simple.items():
+        dumped = {ast.dump(value) for value in values}
+        local[name] = values[0] if name not in other and len(dumped) == 1 else None
+    for name in other:
+        local[name] = None
+    return local
+
+
+_OPEN_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC"})
+
+
+def _mode_writes(mode: Optional[ast.expr]) -> Optional[str]:
+    if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and set(mode.value) & set("wax+"):
+        return mode.value
+    return None
+
+
+def _write_call(node: ast.Call) -> Optional[Tuple[str, ast.expr]]:
+    """这个调用是落盘原语吗？是就返回（原语名, 目标路径表达式）。"""
+    func = node.func
+    name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+    keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+    if name in WRITE_PRIMITIVES:
+        target = node.args[0] if node.args else keywords.get("path")
+        return (name, target) if target is not None else None
+    if isinstance(func, ast.Attribute) and name in {"write_text", "write_bytes"}:
+        return (f"Path.{name}", func.value)
+    if isinstance(func, ast.Name) and name == "open" and node.args:
+        mode = node.args[1] if len(node.args) > 1 else keywords.get("mode")
+        written = _mode_writes(mode)
+        return (f'open(…, "{written}")', node.args[0]) if written else None
+    if isinstance(func, ast.Attribute) and name == "open":
+        if isinstance(func.value, ast.Name) and func.value.id == "os":
+            flags = node.args[1] if len(node.args) > 1 else keywords.get("flags")
+            used = {sub.attr for sub in ast.walk(flags) if isinstance(sub, ast.Attribute)} if flags is not None else set()
+            if used & _OPEN_WRITE_FLAGS and node.args:
+                return ("os.open", node.args[0])
+            return None
+        mode = node.args[0] if node.args else keywords.get("mode")
+        written = _mode_writes(mode)
+        return (f'Path.open("{written}")', func.value) if written else None
+    return None
+
+
+def write_sites(project: Project, modules: Optional[List[Module]] = None) -> List[WriteSite]:
+    """`scripts/`（默认）里每一处落盘原语调用，能认出文件的带上文件。"""
+
+    def compute(targets: List[Module]) -> List[WriteSite]:
+        resolver = _Resolver(project)
+        sites: List[WriteSite] = []
+        for module in targets:
+            owners = enclosing_functions(module.tree)
+            bindings: Dict[str, Dict[str, Optional[ast.expr]]] = {
+                name: _local_bindings(func) for name, func in iter_functions(module.tree)
+            }
+            for node in ast.walk(module.tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                found = _write_call(node)
+                if found is None:
+                    continue
+                func = owners.get(id(node), "<module>")
+                if f"{module.key}.{func}" in PRIMITIVE_IMPLS:
+                    continue
+                primitive, expr = found
+                target = resolver.path(module.key, expr, bindings.get(func, {}))
+                sites.append(WriteSite(module, func, node.lineno, primitive, target))
+        return sorted(sites, key=lambda s: (s.module.rel, s.line))
+
+    if modules is not None:
+        return compute(modules)
+    return project.cached("write_sites", lambda: compute(project.scripts()))
+
+
+def writer_state(project: Project, declared: Dict[str, List[str]]) -> Dict[str, Any]:
+    """现状：`files` 文件 → {模块: [写入点]}；`undeclared` 认不出、也没在 write_sites 里声明的写入点；
+    `stale_declared` 声明了、但那个函数里已经没有认不出的写入点的条目。"""
+    files: Dict[str, Dict[str, List[str]]] = {}
+    undeclared: List[WriteSite] = []
+    used_declared: set = set()
+    for site in write_sites(project):
+        if site.target is not None:
+            targets = [site.target]
+        elif site.site_key in declared:
+            value = declared[site.site_key]
+            targets = [t for t in value if isinstance(t, str) and t != "?"] if isinstance(value, list) else []
+            used_declared.add(site.site_key)
+        else:
+            undeclared.append(site)
+            continue
+        for target in targets:
+            if _is_lock(target) or target == TEMP_LABEL:
+                continue
+            key = PER_RUN_FILE if _is_per_run(target) else target
+            files.setdefault(key, {}).setdefault(site.module.key, []).append(site.where() + f" → {target}")
+    multi: Dict[str, List[str]] = {}
+    for path, writers in files.items():
+        names = sorted(writers)
+        if path != PER_RUN_FILE and len(names) > 1:
+            multi[path] = names
+    return {
+        "files": files,
+        "multi": multi,
+        "undeclared": undeclared,
+        "stale_declared": sorted(set(declared) - used_declared),
+    }
+
+
+def check_writers(project: Project, baseline: Dict[str, Any]) -> List[str]:
+    section = baseline.get("writers", {})
+    declared: Dict[str, List[str]] = section.get("write_sites", {})
+    allowed: Dict[str, List[str]] = section.get("files", {})
+    state = writer_state(project, declared)
+    errors: List[str] = []
+
+    for key, files in sorted(declared.items()):
+        if not isinstance(files, list) or not files or not all(isinstance(f, str) and f and f != "?" for f in files):
+            errors.append(
+                f"{BASELINE_REL} 的 writers.write_sites 里 {key} 没写清文件：值要是文件列表，"
+                f"比如 {entry_line(key, ['state/maa/<文件>.json'], mapping=True)}"
+            )
+    for site in state["undeclared"]:
+        errors.append(
+            f"登记这个写入点写的是哪个文件：{site.where()} 的目标认不出来"
+            "（不是路径常量拼的，也不是 tools/structure.py 的 PATH_FUNCTIONS 里的路径函数）。\n"
+            f"  在 {BASELINE_REL} 的 writers.write_sites 里加一行（文件写成相对运行根目录的路径，变化的部分写成 <名字>；"
+            f"只写进自己建的临时目录写 {json.dumps(TEMP_LABEL, ensure_ascii=False)}）：\n"
+            f"    {entry_line(site.site_key, ['state/maa/<文件>.json'], mapping=True)}\n"
+            "  或者直接传路径常量（比如 PLAN_PATH），分析器就能自己认出来。"
+        )
+    for key in state["stale_declared"]:
+        errors.append(
+            _stale(
+                "writers.write_sites",
+                entry_line(key, declared[key], mapping=True),
+                None,
+                f"{key} 里已经没有认不出目标的写入点了（函数没了、改了名，或者改成直接传路径常量）",
+            )
+        )
+
+    for path, names in sorted(state["multi"].items()):
+        old = allowed.get(path)
+        if old is not None and set(names) <= set(old):
+            continue
+        detail = "\n".join(
+            f"    {line}" for name in names for line in state["files"][path][name]
+        )
+        listed = f"白名单里是 {', '.join(old)}，新增了 {', '.join(sorted(set(names) - set(old)))}" if old else ", ".join(names)
+        errors.append(
+            f"多写入方：{path} 现在有 {len(names)} 个模块直接写（{listed}），"
+            f"违反「一个状态文件只许一个模块写」。\n{detail}\n"
+            "  改法：别在新模块里直接落盘，改调已有写入方模块里写这个文件的那个函数（读改写只在一处）；"
+            "没有合适的函数就在原写入方里加一个。别往白名单里加。"
+        )
+    for path, old in sorted(allowed.items()):
+        now = state["multi"].get(path)
+        if now is not None and not set(now) <= set(old):
+            continue  # 上面已经按新增写入方报过
+        old_line = entry_line(path, old, mapping=True)
+        if now is None:
+            current = sorted(state["files"].get(path, {}))
+            errors.append(
+                _stale("writers.files", old_line, None, f"{path} 现在只剩 {', '.join(current) or '没有模块'} 写，不再是多写入方")
+            )
+        elif now != sorted(old):
+            errors.append(
+                _stale("writers.files", old_line, entry_line(path, now, mapping=True), f"{path} 的写入方少了")
+            )
+    return errors
+
+
+def baseline_writers(project: Project, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    declared = dict((previous or {}).get("writers", {}).get("write_sites", {}))
+    state = writer_state(project, declared)
+    for key in state["stale_declared"]:
+        declared.pop(key, None)
+    for site in state["undeclared"]:
+        declared.setdefault(site.site_key, ["?"])
+    state = writer_state(project, declared)
+    return {
+        "initial": len(state["multi"]),
+        "files": dict(sorted(state["multi"].items())),
+        "write_sites": dict(sorted(declared.items())),
+    }
+
+
+def ops_writes(project: Project) -> List[WriteSite]:
+    """运维脚本（豁免，不进单写入规则）写的东西，给健康报告列出来。"""
+    return write_sites(project, [module for module in project.modules() if module.kind in WRITER_EXEMPT_KINDS])
+
+
+# ---------------------------------------------------------------------------
 # 命令行（只读）
 # ---------------------------------------------------------------------------
 
 CHECKS = {
     "imports": check_imports,
+    "writers": check_writers,
 }
 BUILDERS = {
-    "imports": baseline_imports,
+    "imports": lambda project, previous: baseline_imports(project),
+    "writers": baseline_writers,
 }
 
 
@@ -497,7 +923,7 @@ def build_baseline(project: Project, previous: Optional[Dict[str, Any]] = None) 
     """按现状算出的白名单。`initial` 沿用 `previous` 里的（装的那天的数，给健康报告算进度）。"""
     data: Dict[str, Any] = {"说明": BASELINE_NOTE}
     for name, builder in BUILDERS.items():
-        section = builder(project)
+        section = builder(project, previous)
         if previous and isinstance(previous.get(name), dict) and "initial" in previous[name]:
             section["initial"] = previous[name]["initial"]
         data[name] = section
