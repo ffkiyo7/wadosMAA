@@ -157,6 +157,116 @@ class DaemonSchedulerTests(unittest.TestCase):
         third = sched.tick()
         self.assertEqual(third, ["daily_am"])
 
+    def _seed_am_done(self, status: str = "ok") -> None:
+        maa_common.atomic_write_json(
+            self.state_path,
+            {
+                "jobs": {
+                    "plan_card_am": {"last_slot": "2026-11-21T07:50", "last_status": status},
+                    "daily_am": {"last_slot": "2026-11-21T08:00", "last_status": status},
+                }
+            },
+        )
+
+    def _set_am(self, hhmm: str) -> None:
+        self.config["session_schedule"]["am"]["time"] = hhmm
+
+    def test_moving_a_finished_session_earlier_or_later_never_reruns_it(self) -> None:
+        """S1：早场 08:00 跑完，当天改早一点（下一拍会补跑）或改晚一点（到点会跑）都不再派发。"""
+        self.now = datetime(2026, 11, 21, 8, 0, tzinfo=BEIJING)
+        maa_common.atomic_write_json(
+            self.state_path,
+            {"jobs": {"plan_card_am": {"last_slot": "2026-11-21T07:50", "last_status": "ok"}}},
+        )
+        sched = self._make_scheduler()
+        self.assertIn("daily_am", sched.tick())
+        sched.active["daily_am"].proc.code = 0
+        self.now = datetime(2026, 11, 21, 8, 30, tzinfo=BEIJING)
+        sched.tick()
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "ok")
+
+        # 改早：10:00 改成 09:00，在 2 小时补跑窗里
+        self._set_am("09:00")
+        self.now = datetime(2026, 11, 21, 10, 0, tzinfo=BEIJING)
+        launched = sched.tick()
+        self.assertNotIn("plan_card_am", launched)
+        self.assertNotIn("daily_am", launched)
+
+        # 改晚：改成 11:00，到点也不跑
+        self._set_am("11:00")
+        for moment in (datetime(2026, 11, 21, 10, 50, tzinfo=BEIJING), datetime(2026, 11, 21, 11, 0, tzinfo=BEIJING)):
+            self.now = moment
+            launched = sched.tick()
+            self.assertNotIn("plan_card_am", launched)
+            self.assertNotIn("daily_am", launched)
+
+        daily_spawns = [argv for argv, _proc in self.spawned if "maa_daily.py" in argv[1]]
+        self.assertEqual(len(daily_spawns), 1)
+        self.assertEqual(sched.state.entry("daily_am")["last_slot"], "2026-11-21T08:00")
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "ok")
+
+    def test_a_missed_session_moved_later_still_runs(self) -> None:
+        self._seed_am_done(status="missed")
+        self._set_am("11:00")
+        self.now = datetime(2026, 11, 21, 10, 50, tzinfo=BEIJING)
+        sched = self._make_scheduler()
+        self.assertIn("plan_card_am", sched.tick())
+        sched.active["plan_card_am"].proc.code = 0
+        self.now = datetime(2026, 11, 21, 11, 0, tzinfo=BEIJING)
+        self.assertIn("daily_am", sched.tick())
+        self.assertEqual(sched.state.entry("daily_am")["last_slot"], "2026-11-21T11:00")
+
+    def test_moving_an_unrun_session_more_than_two_hours_back_is_still_missed(self) -> None:
+        self._set_am("09:00")
+        self.now = datetime(2026, 11, 21, 12, 0, tzinfo=BEIJING)
+        sched = self._make_scheduler()
+        launched = sched.tick()
+        self.assertNotIn("daily_am", launched)
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "missed")
+        self.assertEqual(sched.state.entry("daily_am")["last_slot"], "2026-11-21T09:00")
+
+    def test_moving_the_morning_time_in_the_afternoon_keeps_ok(self) -> None:
+        """下午改早场时间：不把当天的 ok 覆盖成 missed（iOS 设置页不误报错过）。"""
+        self._seed_am_done(status="ok")
+        self._set_am("09:00")
+        self.now = datetime(2026, 11, 21, 15, 0, tzinfo=BEIJING)
+        sched = self._make_scheduler()
+        sched.tick()
+        for key, slot in (("plan_card_am", "2026-11-21T07:50"), ("daily_am", "2026-11-21T08:00")):
+            entry = sched.state.entry(key)
+            self.assertEqual(entry["last_status"], "ok")
+            self.assertEqual(entry["last_slot"], slot)
+            self.assertNotIn("missed_at", entry)
+
+    def test_next_run_agrees_with_tick_after_the_time_is_changed(self) -> None:
+        self._set_am("11:00")
+        self.now = datetime(2026, 11, 21, 10, 0, tzinfo=BEIJING)
+        daemon_cfg = maa_daemon.default_daemon_config()
+        tomorrow = datetime(2026, 11, 22, 11, 0, tzinfo=BEIJING)
+        today = datetime(2026, 11, 21, 11, 0, tzinfo=BEIJING)
+        self.assertEqual(
+            maa_daemon.next_run_for("daily_am", self.config, daemon_cfg, self.now, "2026-11-21T08:00", "ok"),
+            tomorrow,
+        )
+        self.assertEqual(
+            maa_daemon.next_run_for("daily_am", self.config, daemon_cfg, self.now, "2026-11-21T08:00", "missed"),
+            today,
+        )
+        # 昨天的槽位不影响今天
+        self.assertEqual(
+            maa_daemon.next_run_for("daily_am", self.config, daemon_cfg, self.now, "2026-11-20T08:00", "ok"),
+            today,
+        )
+
+        # scheduler.json 写的下一次和 tick 的决定一致：今天已跑过就是明天，到点确实不跑
+        self._seed_am_done(status="ok")
+        sched = self._make_scheduler()
+        sched.tick()
+        saved = maa_common.load_json(self.state_path, {})
+        self.assertEqual(saved["jobs"]["daily_am"]["next_run_at"], tomorrow.isoformat())
+        self.now = today
+        self.assertNotIn("daily_am", sched.tick())
+
     def test_depot_defaults_disabled_and_respects_daemon_json(self) -> None:
         self.now = datetime(2026, 11, 21, 4, 30, tzinfo=BEIJING)
         sched = self._make_scheduler()

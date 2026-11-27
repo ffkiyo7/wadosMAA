@@ -13,7 +13,8 @@
    - 错过一次性日槽位时，必须同时满足：① 距计划时刻 ≤ 2 小时；② 同一北京自然日；
      ③ 未进入其他开启场次的 `manual_run_blackout_minutes` 保护窗；
    - 同场 `plan_card_*` 与 `daily_*` 均待补跑时严格串行（先 `plan_card_*` 后 `daily_*`）；
-   - 超时/跨日/挤窗记 `missed`；`activity_watch` 只跑当前槽位，不补历史槽位。
+   - 超时/跨日/挤窗记 `missed`；`activity_watch` 只跑当前槽位，不补历史槽位；
+   - 同一北京日已派发过、且不是 `missed` 的一次性槽位不再派发（改了场次时间也不重跑）。
 3. 进程隔离与超时语义：
    - 子进程一律 `start_new_session=True`，重启守护进程绝不杀运行中业务进程；
    - 防重入以 `run.lock` / `activity_watch.lock` 为准；
@@ -195,14 +196,29 @@ def today_slot_for(
     raise ValueError(f"未知调度任务：{job_key}")
 
 
+def dispatched_today(scheduled: datetime, last_slot: str, last_status: str) -> bool:
+    """一次性日槽位当天是否已派发过：`last_slot` 落在 `scheduled` 的北京日、且不是 `missed`。
+
+    槽位键是「日期+时分」，改了场次时间键就变；只比整键会把当天跑过的那场再跑一遍（S1）。
+    `missed` 不算派发过：当天错过的那场改到更晚时间照常跑。
+    """
+    if not last_slot or last_status == "missed":
+        return False
+    return str(last_slot)[:10] == scheduled.astimezone(BEIJING).strftime("%Y-%m-%d")
+
+
 def next_run_for(
     job_key: str,
     config: Mapping[str, Any],
     daemon_cfg: Mapping[str, Any],
     now: datetime,
     last_slot: str = "",
+    last_status: str = "",
 ) -> datetime | None:
-    """计算下一次计划触发时间（供 `scheduler.json` 和 `schedule show` 展示）。"""
+    """计算下一次计划触发时间（供 `scheduler.json` 和 `schedule show` 展示）。
+
+    和 `tick()` 同一条规则：今天已派发过且不是 `missed` 的，下一次是明天。
+    """
     moment = now.astimezone(BEIJING)
     enabled, current = today_slot_for(job_key, config, daemon_cfg, moment)
     if not enabled or current is None:
@@ -213,7 +229,11 @@ def next_run_for(
             return current + timedelta(minutes=ACTIVITY_WATCH_INTERVAL_MINUTES)
         return current
     current_key = current.strftime("%Y-%m-%dT%H:%M")
-    if moment <= current and last_slot != current_key:
+    if (
+        moment <= current
+        and last_slot != current_key
+        and not dispatched_today(current, last_slot, last_status)
+    ):
         return current
     # 下一个自然日的同一槽位
     tomorrow = (moment + timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
@@ -305,7 +325,14 @@ class SchedulerState:
         for key in JOB_ORDER:
             item = dict(self.jobs.get(key) or {})
             enabled, _cur = today_slot_for(key, config, daemon_cfg, now)
-            nxt = next_run_for(key, config, daemon_cfg, now, str(item.get("last_slot") or ""))
+            nxt = next_run_for(
+                key,
+                config,
+                daemon_cfg,
+                now,
+                str(item.get("last_slot") or ""),
+                str(item.get("last_status") or ""),
+            )
             item["enabled"] = enabled
             item["next_run_at"] = nxt.isoformat() if nxt is not None else None
             out_jobs[key] = item
@@ -451,6 +478,11 @@ class DaemonScheduler:
             slot_key = scheduled.strftime("%Y-%m-%dT%H:%M")
             entry = self.state.entry(job_key)
             if entry.get("last_slot") == slot_key:
+                continue
+            # 改了场次时间槽位键会变：同一北京日已派发过（且不是 missed）就跳过，不派发、也不改写成 missed。
+            if dispatched_today(
+                scheduled, str(entry.get("last_slot") or ""), str(entry.get("last_status") or "")
+            ):
                 continue
             if now < scheduled:
                 continue

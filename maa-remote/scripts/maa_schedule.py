@@ -131,7 +131,12 @@ def schedule_report(config: Mapping[str, Any], at: datetime | None = None) -> di
         recorded: dict[str, Any] = raw_recorded if isinstance(raw_recorded, dict) else {}
         enabled, _cur = maa_daemon.today_slot_for(key, config, daemon_cfg, moment)
         nxt = maa_daemon.next_run_for(
-            key, config, daemon_cfg, moment, str(recorded.get("last_slot") or "")
+            key,
+            config,
+            daemon_cfg,
+            moment,
+            str(recorded.get("last_slot") or ""),
+            str(recorded.get("last_status") or ""),
         )
         jobs_summary[key] = {
             "id": key,
