@@ -2687,6 +2687,25 @@ class UnstartedSessionIndexTests(unittest.TestCase):
         self.assertIsNotNone(caught)
         self.assertEqual([(r["status"], r["skip_reason"]) for r in rows], [("skipped", "plan")])
 
+    def test_session_rows_carry_that_days_plan_card_result(self) -> None:
+        plan = maa_common.normalize_plan({"stage": "OS-9"})
+        with tempfile.TemporaryDirectory() as raw, patch.object(maa_common, "DAEMON_DIR", Path(raw)), patch.object(
+            maa_daily, "now_beijing", return_value=self.AT
+        ), patch.object(maa_daily, "append_run_index") as index:
+            def row(phase: str) -> dict[str, Any]:
+                maa_daily.record_daily_run(phase=phase, started=self.AT, plan=plan, status="success")
+                return index.call_args.args[1]
+
+            self.assertIsNone(row("pm")["plan_card"])  # 没有 scheduler.json（开发副本、终端）
+            jobs = {"plan_card_pm": {"last_slot": "2026-11-28T21:50", "last_status": "failed"},
+                    "plan_card_am": {"last_slot": "2026-11-27T07:50", "last_status": "ok"}}
+            maa_common.atomic_write_json(Path(raw) / "scheduler.json", {"jobs": jobs})
+            self.assertEqual(row("pm")["plan_card"], "failed")
+            self.assertIsNone(row("am")["plan_card"])  # 不是当天的记录
+            self.assertNotIn("plan_card", row("now"))  # 手动场没有计划卡
+            (Path(raw) / "scheduler.json").write_text("{坏的", encoding="utf-8")
+            self.assertIsNone(row("pm")["plan_card"])
+
 
 class GameProbeTests(unittest.TestCase):
     """PLAN_NAV_GATE B: automatic phases must not steal a game in use.

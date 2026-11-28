@@ -59,6 +59,7 @@ from maa_common import (
     medicine_label,
     merge_last_run,
     now_beijing,
+    plan_card_result,
     plan_stage_label,
     report_game_busy as common_report_game_busy,
     require_executable,
@@ -2972,14 +2973,26 @@ def record_daily_run(
             "progress": str(progress.path) if progress is not None else None,
             "log": str(log_path) if log_path is not None else None,
         }
-        if unindexed_drops:
-            row["unindexed_drops"] = dict(unindexed_drops)
-        if detail:
-            row["detail"] = detail
+        row.update(_optional_row_fields(phase, started, unindexed_drops, detail))
     except Exception as exc:  # noqa: BLE001 — (c) 索引只是统计，拼不出来不能拖垮跑场（#66）
         print(f"场次索引没写成：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return
     append_run_index(RUNS_DIR, row)
+
+
+def _optional_row_fields(
+    phase: str, started: datetime, unindexed_drops: dict[str, int] | None, detail: str | None
+) -> dict[str, Any]:
+    """日常索引行里只在有的时候才写的键（`unindexed_drops` #73、`detail` / `plan_card` #74）。"""
+    extra: dict[str, Any] = {}
+    if unindexed_drops:
+        extra["unindexed_drops"] = dict(unindexed_drops)
+    if detail:
+        extra["detail"] = detail
+    if phase in AUTO_PHASES:
+        # 计划卡出错时日常照跑：留下它的结果，事后才分得清「跑法异常」是不是它带来的。
+        extra["plan_card"] = plan_card_result(phase, started.astimezone(BEIJING).date().isoformat())
+    return extra
 
 
 def execute(phase: Phase, manual_token: str = "") -> int:

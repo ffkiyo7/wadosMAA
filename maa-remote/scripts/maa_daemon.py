@@ -63,6 +63,7 @@ from maa_common import (
     load_json,
     lock_holder_text,
     now_beijing,
+    plan_card_status,
     read_run_index,
     run_lock_holder,
     session_schedule,
@@ -432,12 +433,15 @@ class DaemonScheduler:
             close_fds=True,
         )
 
-    def _poll_active(self, now: datetime) -> None:
+    def _poll_active(self, now: datetime) -> bool:
+        """收已退出的子进程、给超时的日常发信号；返回这一拍有没有任务退出。"""
+        finished = False
         for job_key in list(self.active):
             tracked = self.active[job_key]
             code = tracked.proc.poll()
             if code is not None:
                 self._finish(tracked, int(code), now)
+                finished = True
                 continue
 
             # 1 小时硬超时仅适用于日常场，绝不用于抄作业或其他任务。
@@ -467,6 +471,7 @@ class DaemonScheduler:
                 entry = self.state.entry(job_key)
                 entry["last_status"] = "timeout_killed"
                 entry["last_detail"] = f"宽限 {DAILY_TIMEOUT_GRACE_SECONDS}s 后未退出，已对整个进程组 SIGKILL"
+        return finished
 
     def _finish(self, tracked: TrackedProcess, code: int, now: datetime) -> None:
         """子进程退出：记结果；定时场日常非零退出（或被超时停掉）时查它有没有留下索引行（#74）。"""
@@ -520,7 +525,9 @@ class DaemonScheduler:
         config = self.config_loader()
         daemon_cfg = load_daemon_config(self.daemon_config_path)
 
-        self._poll_active(now)
+        if self._poll_active(now):
+            # 有任务刚退出：先落盘，同一拍紧接着拉起的日常读得到计划卡的结果（`plan_card`，#74）。
+            self.state.save(self.state_path, config, daemon_cfg, now)
         launched: list[str] = []
 
         # 1. 先检查一次性日槽位（按 JOB_ORDER：确保同场 plan_card_* 严格排在 daily_* 之前）。
@@ -638,7 +645,10 @@ class DaemonScheduler:
         if has_session_row(read_run_index(self.runs_dir), phase, day):
             return
         failure, detail = self._unrun_cause(entry, scheduled, reason, now)
-        append_run_index(self.runs_dir, unstarted_run_row(phase, scheduled, failure, detail, recorded=now))
+        row = unstarted_run_row(
+            phase, scheduled, failure, detail, recorded=now, plan_card=self._plan_card_on(job_key, day)
+        )
+        append_run_index(self.runs_dir, row)
 
     def _backfill_unrun_sessions(
         self, now: datetime, config: Mapping[str, Any], daemon_cfg: Mapping[str, Any]
@@ -677,8 +687,16 @@ class DaemonScheduler:
             detail = f"超过 {DAILY_HARD_TIMEOUT_SECONDS // 60} 分钟被守护进程停掉，退出码 {code}"
         else:
             failure, detail = "crashed", f"日常进程退出码 {code}，没留下这一场的记录"
-        row = unstarted_run_row(phase, tracked.started_at, failure, detail, finished=now, recorded=now)
+        day = tracked.started_at.date().isoformat()
+        row = unstarted_run_row(
+            phase, tracked.started_at, failure, detail,
+            finished=now, recorded=now, plan_card=self._plan_card_on(tracked.job_key, day),
+        )
         append_run_index(self.runs_dir, row)
+
+    def _plan_card_on(self, job_key: str, day: str) -> str | None:
+        """同场计划卡在 `day` 那天的结果（写进这一场的 `plan_card`）。"""
+        return plan_card_status(self.state.jobs.get(PLAN_CARD_OF[job_key]), day)
 
     def reload(self) -> None:
         """热重载：立即按最新配置刷新 `scheduler.json` 中的下次触发时间。"""

@@ -579,6 +579,30 @@ class UnrunSessionIndexTests(SchedulerHarness):
         sched.tick()
         self.assertEqual(len(self._rows()), 1)
 
+    def test_rows_carry_the_plan_card_result_of_that_day(self) -> None:
+        self.now = self._at(21, 10, 30)  # 计划卡和日常一起错过
+        self._make_scheduler().tick()
+        self.assertEqual([r["plan_card"] for r in self._rows()], ["missed"])
+
+    def test_the_daily_dispatched_right_after_its_plan_card_sees_the_result_on_disk(self) -> None:
+        self.now = self._at(21, 8, 20)
+        seen: list[Any] = []
+        sched = self._make_scheduler()
+        spawn = sched.spawner
+
+        def spawner(argv: list[str]) -> Any:
+            if "maa_daily.py" in argv[1]:
+                saved = maa_common.load_json(self.state_path, {})
+                seen.append(maa_common.plan_card_status(saved["jobs"]["plan_card_am"], "2026-11-21"))
+            return spawn(argv)
+
+        sched.spawner = spawner
+        self.assertEqual(sched.tick(), ["plan_card_am", "activity_watch"])
+        sched.active["plan_card_am"].proc.code = 1
+        self.now = self._at(21, 8, 21)
+        self.assertEqual(sched.tick(), ["daily_am"])
+        self.assertEqual(seen, ["failed"])
+
     def test_a_daily_killed_after_the_hard_timeout_gets_a_timeout_row(self) -> None:
         sched = self._dispatch_am()
         for moment in (self._at(21, 9, 0), self._at(21, 9, 2)):

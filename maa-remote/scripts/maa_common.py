@@ -1316,6 +1316,8 @@ def read_run_index(runs_dir: Path, limit: int | None = None) -> list[dict[str, A
 # `missed` 到点没触发（守护进程没在跑 / 机器睡眠 / 进了下一场保护窗）；`lock_conflict` 游戏
 # 被别的任务占着；`plan_card` 同场计划卡一直没跑完；`crashed` 日常进程出错退出、没留下别的行。
 UNSTARTED_FAILURES = ("missed", "lock_conflict", "plan_card", "crashed")
+# 早晚场日常行的 `plan_card`：守护进程记下的那天同场计划卡结果（`daemon/scheduler.json` 的 `last_status`）。
+PLAN_CARD_RESULTS = frozenset({"ok", "failed", "missed"})
 
 
 def has_session_row(
@@ -1347,6 +1349,7 @@ def unstarted_run_row(
     *,
     finished: datetime | None = None,
     recorded: datetime | None = None,
+    plan_card: str | None = None,
 ) -> dict[str, Any]:
     """守护进程补记的一行（#74）：没开跑的场，字段和日常行一样，计数一律 null。
 
@@ -1365,6 +1368,7 @@ def unstarted_run_row(
         "failure": failure,
         "skip_reason": None,
         "detail": detail,
+        "plan_card": plan_card,
         "retries": None,
         "restarts": None,
         "game_exits": None,
@@ -1376,6 +1380,24 @@ def unstarted_run_row(
         "log": None,
         "recorded_at": (recorded or now_beijing()).isoformat(),
     }
+
+
+def plan_card_status(entry: Any, day: str) -> str | None:
+    """调度状态里一条计划卡记录在 `day` 那天的结果：`ok` / `failed` / `missed`，别的都是 None。"""
+    if not isinstance(entry, dict) or str(entry.get("last_slot") or "")[:10] != day:
+        return None
+    status = entry.get("last_status")
+    return status if status in PLAN_CARD_RESULTS else None
+
+
+def plan_card_result(phase: str, day: str) -> str | None:
+    """守护进程记下的 `day` 那天 `phase` 场计划卡结果（只读 `daemon/scheduler.json`）；读不到是 None。"""
+    try:
+        raw = load_json(DAEMON_DIR / "scheduler.json", {})
+    except (OSError, ValueError):
+        return None
+    jobs = raw.get("jobs") if isinstance(raw, dict) else None
+    return plan_card_status(jobs.get(f"plan_card_{phase}") if isinstance(jobs, dict) else None, day)
 
 
 # 代理指挥失误「一次没打成」的关暂停自动选（不变量 #70）。这句会出现在计划卡和 App 的选关说明里。
