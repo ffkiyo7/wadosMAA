@@ -4,7 +4,8 @@
 
 - 线上运行根目录 `~/.wados-maa`（11-24 切线）。常驻：`io.github.ffkiyo7.wados-maa.daemon`（调度 + HTTPS API，18170）、`io.github.ffkiyo7.wados-maa.cloudflared`（隧道 `maa.luxraykit.com`）。`~/.hermes` 只跑非 MAA 业务，别往那里部署。
 - 代码：
-  - `main`、`dev` 和部署 worktree 指向同一个提交（11-28 把结构护栏快进合到 `main`），比 `origin/dev` 多 20 个。线上脚本仍是 `cb3bed8` 部署的版本：之后合进来的只有 `tests/`、`tools/` 和文档，不用部署。1069 个单测通过，ruff / pyright 0 问题。**都没 push**。
+  - `main` 和部署 worktree 停在结构护栏；线上脚本仍是 `cb3bed8` 部署的版本。
+  - `dev` 比 `main` 多 18 个提交（`f4d5f66`～`7802085`，证据批四项加 Unknown 掉落修复），比 `origin/dev` 多 38 个。其中改了 `scripts/` 和 `shared/`，**要部署并重启守护进程才生效**；动了 `shared/RunHistory.swift`，两个 App 要重编安装才显示新的失败说明。1130 个单测通过，ruff / pyright 0 问题，`swift test` 22 个通过，两个 App 都编过（没装）。**都没 push**。
 - 11-27 09:44 部署修复批次后：1008 个单测通过，ruff / pyright 0 问题，`deploy.py --standalone --check` ok，守护进程已重启，调度状态正常（今天早场没有被重跑）。
 - 仓库对表（Depot）11-27 00:28 已打开，11-27 04:30 第一次对表成功；11-27 08:00 早场刷 OS-9 成功（16 次，没有打空）。
 
@@ -42,7 +43,7 @@
    - 四类白名单 8 / 5 / 14 / 72 条（依赖方向、多写入方的状态文件、缺测试的不变量、超阈值的函数），只减不增；层表和豁免表要你放行才能改。规则见 DEV_GUIDE §9「结构护栏」。
    - 健康报告（只读）：`python3 tools/health_report.py --home ~/.wados-maa`。11-27 第一次跑，近 30 天 46 场：成功 28、失败 8、取消 5、跳过 5，成功率 68%（早场 83%、晚场 64%、手动 50%）；失败里 `task_failed`、`proxy` 各 4，5 场走了救场。
    - 近 30 天 fix /（feat + fix + refactor）= 47%（maa-remote 49%）。索引不记错过和锁冲突，成功率偏高。
-4. **证据批**：
+4. **证据批**（11-28 四项都在 `dev` 上做完，未部署）。新发现、没改的：代理失误的战报批次数少算（汇总段每批是编号行，`_drop_batches()` 只认 `Drops:`，按 1 批计；打空判定和返还总数没错）；掉落识别失败（汇总次数 > 掉落批次合计）没告警，11-27 早场库存少记 9 次；`asst.log` 满 64 MB 轮转、只留一份旧文件，约 7 天一轮，`evidence_pack` 要在轮转前打包才拿得到旧场次的回调：
    - ~~每个定时场都在索引里留一行（包括错过、锁冲突、计划卡失败）~~：11-28 已在 `dev` 上做完（不变量 #74），**未部署**。没开跑的场记 `failed` + `missed` / `lock_conflict` / `plan_card` / `crashed`，守护进程补记错过（最多回看 7 天），早晚场每行带 `plan_card`；健康报告单列没开跑的场。部署要重启守护进程，之后第一次错过 / 锁冲突时看索引行的 `detail`；
    - ~~其他失败类型也统一判据~~：11-28 已在 `dev` 上做完（不变量 #75、#76），**未部署**。盘点表在 DEV_GUIDE §0.6。失败的日常行新增 `evidence`（任务块、那一行、返回码）和 `detail`；`task_failed` 必须定位到没做完的块，定位不到记 `unknown`；登录后掉线的任务整场判红；熔断只数正在打的那块；掉落不再截到 8 种；「跳过本场」留操作记录 `state/maa/skip_log.jsonl`，被跳过那场的行写明何时从哪个入口设的；没日志的场 `log` 是 null。部署后照常重启守护进程。盘点里发现、没改的：主关空跑补跑不看登录是否成功（11-20 晚场 StartUp 就 Error 还补跑）；进度文件 `fight.done` / `drops` 仍按整份输出算；
    - ~~按场次 id 一键打包证据~~：11-28 已在 `dev` 上做完，只读工具不用部署。`python3 tools/evidence_pack.py --home ~/.wados-maa <场次id>`，默认输出到 `~/Downloads`，脱敏规则见 DEV_GUIDE §9；
