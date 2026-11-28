@@ -48,7 +48,9 @@ class FakeProc:
         return self.code
 
 
-class DaemonSchedulerTests(unittest.TestCase):
+class SchedulerHarness(unittest.TestCase):
+    """`DaemonScheduler` 的离线夹具：时钟、配置、锁、派发全由用例控制，状态和场次索引落临时目录。"""
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="daemon-sched-")
         self.addCleanup(self._tmp.cleanup)
@@ -69,6 +71,8 @@ class DaemonSchedulerTests(unittest.TestCase):
         self.signals: list[tuple[int, int]] = []
         self.group_signals: list[tuple[int, int]] = []
         self._next_pid = 10000
+        self.runs_dir = self.root / "runs"
+        self.holder: dict[str, Any] | None = None
 
     def _make_scheduler(self) -> maa_daemon.DaemonScheduler:
         def spawner(argv: list[str]) -> FakeProc:
@@ -89,8 +93,13 @@ class DaemonSchedulerTests(unittest.TestCase):
             spawner=spawner,
             signaler=lambda pid, sig: self.signals.append((pid, sig)),
             group_signaler=lambda pgid, sig: self.group_signals.append((pgid, sig)),
+            runs_dir=self.runs_dir,
+            lock_holder=lambda: self.holder,
         )
 
+
+
+class DaemonSchedulerTests(SchedulerHarness):
     def test_catchup_rules_same_day_2h_limit_midnight_and_blackout(self) -> None:
         # 1. 迟到 90 分钟且同一北京自然日、不在另一场保护窗 → 允许补跑
         sched = datetime(2026, 11, 21, 8, 0, tzinfo=BEIJING)
@@ -409,6 +418,177 @@ class DaemonSchedulerTests(unittest.TestCase):
             )
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout.strip(), "ok-launcher")
+
+
+
+class UnrunSessionIndexTests(SchedulerHarness):
+    """不变量 #74：定时场没开跑（错过 / 等锁 / 等计划卡 / 崩溃）也在场次索引里留且只留一行。"""
+
+    def _rows(self) -> list[dict[str, Any]]:
+        return maa_common.read_run_index(self.runs_dir)
+
+    def _seed(self, jobs: dict[str, dict[str, Any]]) -> None:
+        maa_common.atomic_write_json(self.state_path, {"jobs": jobs})
+
+    def _at(self, day: int, hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 11, day, hour, minute, tzinfo=BEIJING)
+
+    def test_a_session_missed_while_the_daemon_was_down_gets_one_row(self) -> None:
+        self._seed({
+            "plan_card_am": {"last_slot": "2026-11-20T07:50", "last_status": "ok"},
+            "daily_am": {"last_slot": "2026-11-20T08:00", "last_status": "ok"},
+        })
+        self.now = self._at(21, 10, 30)
+        sched = self._make_scheduler()
+        self.assertNotIn("daily_am", sched.tick())
+        sched.tick()
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)  # 计划卡错过不单记一行；第二拍不重复
+        row = rows[0]
+        self.assertEqual((row["id"], row["phase"], row["status"], row["failure"]), ("2026-11-21-am-080000", "am", "failed", "missed"))
+        self.assertEqual(row["started_at"], self._at(21, 8).isoformat())
+        self.assertIsNone(row["finished_at"])
+        self.assertIsNone(row["duration_seconds"])
+        self.assertEqual(row["recorded_at"], self.now.isoformat())
+        self.assertIn("守护进程没在运行", row["detail"])
+        self.assertIn("超过 2 小时", row["detail"])
+        self.assertEqual(row["schema_version"], maa_common.RUN_INDEX_SCHEMA_VERSION)
+
+    def test_a_missed_session_says_the_machine_was_asleep(self) -> None:
+        self.now = self._at(21, 7, 0)
+        sched = self._make_scheduler()
+        sched.tick()
+        self.now = self._at(21, 10, 30)  # 07:00 之后一拍都没走，醒来已过补跑窗
+        sched.tick()
+        self.assertEqual([r["failure"] for r in self._rows()], ["missed"])
+        self.assertIn("没有走拍", self._rows()[0]["detail"])
+
+    def test_waiting_on_the_lock_past_the_window_is_a_lock_conflict(self) -> None:
+        self._seed({"plan_card_am": {"last_slot": "2026-11-21T07:50", "last_status": "ok"}})
+        self.run_locked = True
+        self.holder = {"holder": "copilot", "detail": "OS-EX-1", "since": "2026-11-21T07:40:00+08:00"}
+        self.now = self._at(21, 8, 0)
+        sched = self._make_scheduler()
+        for moment in (self._at(21, 8, 0), self._at(21, 9, 0), self._at(21, 10, 1)):
+            self.now = moment
+            self.assertNotIn("daily_am", sched.tick())
+        rows = self._rows()
+        self.assertEqual([(r["phase"], r["failure"]) for r in rows], [("am", "lock_conflict")])
+        self.assertIn("抄作业·OS-EX-1（自 07:40）一直占着游戏", rows[0]["detail"])
+
+    def test_a_plan_card_that_never_finishes_is_a_plan_card_failure(self) -> None:
+        self.now = self._at(21, 7, 50)
+        sched = self._make_scheduler()
+        self.assertIn("plan_card_am", sched.tick())  # 计划卡进程一直不退出
+        for moment in (self._at(21, 8, 0), self._at(21, 10, 1)):
+            self.now = moment
+            self.assertNotIn("daily_am", sched.tick())
+        self.assertEqual([r["failure"] for r in self._rows()], ["plan_card"])
+        self.assertIn("计划卡一直没跑完", self._rows()[0]["detail"])
+
+    def test_a_session_that_already_has_a_row_is_left_alone(self) -> None:
+        # 终端里跑过一场早场（索引里有行），守护进程那拍判错过也不再补。
+        maa_common.append_run_index(self.runs_dir, {"id": "2026-11-21-am-090000", "phase": "am", "status": "success"})
+        self.now = self._at(21, 10, 30)
+        self._make_scheduler().tick()
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_a_session_switched_off_that_day_is_never_recorded(self) -> None:
+        self.config["session_schedule"]["am"]["enabled"] = False
+        self.now = self._at(21, 7, 0)
+        sched = self._make_scheduler()
+        sched.tick()
+        self.config["session_schedule"]["am"]["enabled"] = True  # 过了补跑窗才打开
+        self.now = self._at(21, 10, 30)
+        sched.tick()
+        self.assertEqual(self._rows(), [])
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "missed")
+
+    def test_days_skipped_entirely_are_backfilled_once(self) -> None:
+        self._seed({
+            "daily_am": {"last_slot": "2026-11-19T08:00", "last_status": "ok"},
+            "daily_pm": {"last_slot": "2026-11-18T22:00", "last_status": "ok"},
+        })
+        # 11-20 晚场其实跑过（索引里有行），不重复补。
+        maa_common.append_run_index(self.runs_dir, {"id": "2026-11-20-pm-220005", "phase": "pm", "status": "success"})
+        self.now = self._at(21, 9, 0)
+        sched = self._make_scheduler()
+        sched.tick()
+        sched.tick()
+        added = [(r["id"], r["failure"]) for r in self._rows()[1:]]
+        self.assertEqual(sorted(added), [
+            ("2026-11-19-pm-220000", "missed"), ("2026-11-20-am-080000", "missed"),
+        ])
+        self.assertTrue(all("过了当天才发现" in r["detail"] for r in self._rows()[1:]))
+        self.assertEqual(sched.state.entry("daily_pm")["accounted_through"], "2026-11-20")
+
+    def test_backfill_looks_back_at_most_a_week_and_skips_sessions_now_off(self) -> None:
+        self._seed({
+            "daily_am": {"last_slot": "2026-11-01T08:00", "last_status": "ok"},
+            "daily_pm": {"last_slot": "2026-11-01T22:00", "last_status": "ok"},
+        })
+        self.config["session_schedule"]["pm"]["enabled"] = False
+        self.now = self._at(21, 9, 0)
+        self._make_scheduler().tick()
+        days = sorted(r["id"][:10] for r in self._rows())
+        self.assertEqual(days, [f"2026-11-{d}" for d in range(14, 21)])
+        self.assertTrue(all(r["phase"] == "am" for r in self._rows()))
+
+    def test_nothing_is_backfilled_when_the_daemon_stopped_with_the_session_off(self) -> None:
+        self._seed({"daily_pm": {"last_slot": "2026-11-18T22:00", "last_status": "ok", "enabled": False}})
+        self.now = self._at(21, 9, 0)
+        self._make_scheduler().tick()
+        self.assertEqual([r["phase"] for r in self._rows()], [])
+
+    def test_a_fresh_install_backfills_nothing(self) -> None:
+        self.now = self._at(21, 9, 0)
+        self._make_scheduler().tick()
+        self.assertEqual(self._rows(), [])
+
+    def _dispatch_am(self) -> maa_daemon.DaemonScheduler:
+        self._seed({"plan_card_am": {"last_slot": "2026-11-21T07:50", "last_status": "ok"}})
+        self.now = self._at(21, 8, 0)
+        sched = self._make_scheduler()
+        self.assertIn("daily_am", sched.tick())
+        return sched
+
+    def test_a_daily_that_exits_without_a_row_gets_a_crashed_row(self) -> None:
+        sched = self._dispatch_am()
+        sched.active["daily_am"].proc.code = 1
+        self.now = self._at(21, 8, 3)
+        sched.tick()
+        rows = self._rows()
+        self.assertEqual([(r["id"], r["failure"]) for r in rows], [("2026-11-21-am-080000", "crashed")])
+        self.assertEqual((rows[0]["finished_at"], rows[0]["duration_seconds"]), (self.now.isoformat(), 180))
+        self.assertIn("退出码 1", rows[0]["detail"])
+
+    def test_a_daily_that_wrote_its_own_row_or_succeeded_gets_nothing_more(self) -> None:
+        sched = self._dispatch_am()
+        maa_common.append_run_index(self.runs_dir, {
+            "id": "2026-11-21-am-080001", "phase": "am", "status": "failed", "failure": "startup",
+            "started_at": self._at(21, 8, 0).replace(second=1).isoformat(),
+        })
+        sched.active["daily_am"].proc.code = 1
+        self.now = self._at(21, 8, 3)
+        sched.tick()
+        self.assertEqual(len(self._rows()), 1)
+
+        sched = self._dispatch_am()
+        sched.active["daily_am"].proc.code = 0  # 正常退出从不补行
+        self.now = self._at(21, 8, 30)
+        sched.tick()
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_a_daily_killed_after_the_hard_timeout_gets_a_timeout_row(self) -> None:
+        sched = self._dispatch_am()
+        for moment in (self._at(21, 9, 0), self._at(21, 9, 2)):
+            self.now = moment
+            sched.tick()
+        sched.active["daily_am"].proc.code = -9
+        self.now = self._at(21, 9, 3)
+        sched.tick()
+        self.assertEqual([r["failure"] for r in self._rows()], ["timeout"])
+        self.assertIn("被守护进程停掉", self._rows()[0]["detail"])
 
 
 if __name__ == "__main__":

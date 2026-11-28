@@ -184,14 +184,14 @@ class FailureCauseTests(unittest.TestCase):
 
 class RunIndexWriterTests(unittest.TestCase):
     def test_only_the_runners_write_the_index(self) -> None:
-        """#66：只有日常和抄作业的收尾写索引；GUI 只读。"""
+        """#66：只有日常和抄作业的收尾、守护进程补记没开跑的定时场（#74）写索引；GUI 只读。"""
         writers = set()
         for path in sorted((ROOT / "scripts").glob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "append_run_index":
                     writers.add(path.name)
-        self.assertEqual(writers, {"maa_daily.py", "maa_copilot_worker.py"})
+        self.assertEqual(writers, {"maa_daily.py", "maa_copilot_worker.py", "maa_daemon.py"})
 
 
 if __name__ == "__main__":

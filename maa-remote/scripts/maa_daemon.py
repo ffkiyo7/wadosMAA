@@ -22,6 +22,8 @@
    - 日常超时先只给 `maa_daily` 发 `SIGINT` 触发 #64 `interrupt_once()` 优雅收尾（它自己收掉 maa-cli），
      宽限 90s 后才对整个进程组 `SIGKILL`（`maa_daily` 是组长，maa-cli 在同组，不能留下它继续动游戏）。
 4. 响应 `SIGHUP` 与 `daemon/reload.flag` 热重载配置与调度表。
+5. 每个开着的定时场在 `runs/index.jsonl` 有且只有一行（不变量 #74）：没开跑的由这里补记
+   （错过 / 一直等锁 / 一直等计划卡 / 过了当天才发现 / 进程退出却没留行），写前按「日期 + 场次」查重。
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -48,16 +50,23 @@ from maa_common import (
     DEFAULT_MANUAL_RUN_BLACKOUT_MINUTES,
     PLAN_CARD_LEAD_MINUTES,
     RUN_LOCK_PATH,
+    RUNS_DIR,
     SCRIPTS_DIR,
     STATE_DIR,
+    append_run_index,
     atomic_write_json,
     atomic_write_text,
     ensure_private_dir,
+    has_session_row,
     is_run_locked,
     load_config,
     load_json,
+    lock_holder_text,
     now_beijing,
+    read_run_index,
+    run_lock_holder,
     session_schedule,
+    unstarted_run_row,
 )
 
 SCHEDULER_STATE_PATH = DAEMON_DIR / "scheduler.json"
@@ -86,6 +95,24 @@ JOB_ORDER = (
     "depot",
     "activity_watch",
 )
+ONE_SHOT_JOBS = JOB_ORDER[:5]
+JOB_LABELS = {
+    "plan_card_am": "早场计划卡",
+    "daily_am": "早场日常",
+    "plan_card_pm": "晚场计划卡",
+    "daily_pm": "晚场日常",
+    "depot": "仓库对表",
+    "activity_watch": "活动监控",
+}
+# 定时场（早晚场日常）→ 场次；每场在场次索引里有且只有一行（不变量 #74）。
+SESSION_JOBS = {"daily_am": "am", "daily_pm": "pm"}
+PLAN_CARD_OF = {"daily_am": "plan_card_am", "daily_pm": "plan_card_pm"}
+# 过了当天才发现的错过最多往回补记几天。
+BACKFILL_DAYS = 7
+# 两拍之间隔了这么久，说明这段时间守护进程没走拍（多半是机器睡眠）。
+TICK_GAP = timedelta(minutes=2)
+# 进程退出后认这一场的行：开始时刻不早于派发时刻减这么多。
+ROW_SINCE_SLACK = timedelta(seconds=5)
 
 
 def default_daemon_config() -> dict[str, Any]:
@@ -364,7 +391,11 @@ class DaemonScheduler:
         spawner: Callable[[list[str]], Any] | None = None,
         signaler: Callable[[int, int], None] = os.kill,
         group_signaler: Callable[[int, int], None] = os.killpg,
+        runs_dir: Path | None = None,
+        lock_holder: Callable[[], Mapping[str, Any] | None] = run_lock_holder,
     ) -> None:
+        self.runs_dir = runs_dir or RUNS_DIR
+        self.lock_holder = lock_holder
         self.state_path = state_path or SCHEDULER_STATE_PATH
         self.daemon_config_path = daemon_config_path or DAEMON_CONFIG_PATH
         self.scripts_dir = scripts_dir or SCRIPTS_DIR
@@ -379,6 +410,15 @@ class DaemonScheduler:
         self.group_signaler = group_signaler
         self.state = SchedulerState.load(self.state_path)
         self.active: dict[str, TrackedProcess] = {}
+        # 判「错过」的原因用：本进程什么时候起来的、上一拍是什么时候（#74）。
+        self.started_at = self.clock().astimezone(BEIJING)
+        self.last_tick_at: datetime | None = None
+        # 停机前那一场是关着的：停机期间那几天不知道开没开，一律不补记。
+        yesterday = (self.started_at - timedelta(days=1)).date().isoformat()
+        for job_key in SESSION_JOBS:
+            entry = self.state.jobs.get(job_key)
+            if isinstance(entry, dict) and entry.get("enabled") is False:
+                entry["accounted_through"] = max(str(entry.get("accounted_through") or ""), yesterday)
 
     @staticmethod
     def _default_spawn(argv: list[str]) -> subprocess.Popen[bytes]:
@@ -397,16 +437,7 @@ class DaemonScheduler:
             tracked = self.active[job_key]
             code = tracked.proc.poll()
             if code is not None:
-                entry = self.state.entry(job_key)
-                entry["last_finished_at"] = now.isoformat()
-                entry["last_exit_code"] = int(code)
-                if tracked.sigint_sent_at is not None:
-                    entry["last_status"] = "timeout"
-                    entry["last_detail"] = "日常超时已停止"
-                else:
-                    entry["last_status"] = "ok" if code == 0 else "failed"
-                    entry["last_detail"] = "" if code == 0 else f"退出码 {code}"
-                self.active.pop(job_key, None)
+                self._finish(tracked, int(code), now)
                 continue
 
             # 1 小时硬超时仅适用于日常场，绝不用于抄作业或其他任务。
@@ -437,6 +468,22 @@ class DaemonScheduler:
                 entry["last_status"] = "timeout_killed"
                 entry["last_detail"] = f"宽限 {DAILY_TIMEOUT_GRACE_SECONDS}s 后未退出，已对整个进程组 SIGKILL"
 
+    def _finish(self, tracked: TrackedProcess, code: int, now: datetime) -> None:
+        """子进程退出：记结果；定时场日常非零退出（或被超时停掉）时查它有没有留下索引行（#74）。"""
+        job_key = tracked.job_key
+        entry = self.state.entry(job_key)
+        entry["last_finished_at"] = now.isoformat()
+        entry["last_exit_code"] = code
+        if tracked.sigint_sent_at is not None:
+            entry["last_status"] = "timeout"
+            entry["last_detail"] = "日常超时已停止"
+        else:
+            entry["last_status"] = "ok" if code == 0 else "failed"
+            entry["last_detail"] = "" if code == 0 else f"退出码 {code}"
+        self.active.pop(job_key, None)
+        if job_key in SESSION_JOBS and (code != 0 or tracked.sigint_sent_at is not None):
+            self._index_exit_without_row(tracked, code, now)
+
     def _is_busy_for(self, job_key: str) -> bool:
         if job_key in self.active:
             return True
@@ -464,6 +511,8 @@ class DaemonScheduler:
         entry["last_status"] = "running"
         entry["last_detail"] = reason
         entry["pid"] = getattr(proc, "pid", None)
+        for key in ("waiting_slot", "waiting_on", "waiting_detail"):
+            entry.pop(key, None)
 
     def tick(self) -> list[str]:
         """执行一拍调度，返回本拍新启动的任务 key 列表。"""
@@ -476,50 +525,11 @@ class DaemonScheduler:
 
         # 1. 先检查一次性日槽位（按 JOB_ORDER：确保同场 plan_card_* 严格排在 daily_* 之前）。
         pending_plan_cards: set[str] = set()
-        for job_key in ("plan_card_am", "daily_am", "plan_card_pm", "daily_pm", "depot"):
-            enabled, scheduled = today_slot_for(job_key, config, daemon_cfg, now)
-            if not enabled or scheduled is None:
-                continue
-            slot_key = scheduled.strftime("%Y-%m-%dT%H:%M")
-            entry = self.state.entry(job_key)
-            if entry.get("last_slot") == slot_key:
-                continue
-            # 改了场次时间槽位键会变：同一北京日已派发过（且不是 missed）就跳过，不派发、也不改写成 missed。
-            if dispatched_today(
-                scheduled, str(entry.get("last_slot") or ""), str(entry.get("last_status") or "")
-            ):
-                continue
-            if now < scheduled:
-                continue
-            decision, reason = evaluate_catchup(job_key, scheduled, now, config)
-            if decision == "missed":
-                entry["last_slot"] = slot_key
-                entry["last_status"] = "missed"
-                entry["last_detail"] = reason
-                entry["missed_at"] = now.isoformat()
-                continue
-            if decision != "run":
-                continue
-
-            # 同场串行约束：plan_card_* 正在跑或本拍刚待跑，daily_* 必须等待。
-            if job_key == "daily_am" and (
-                "plan_card_am" in pending_plan_cards or "plan_card_am" in self.active
-            ):
-                continue
-            if job_key == "daily_pm" and (
-                "plan_card_pm" in pending_plan_cards or "plan_card_pm" in self.active
-            ):
-                continue
-
-            if self._is_busy_for(job_key):
-                if job_key in ("plan_card_am", "plan_card_pm"):
-                    pending_plan_cards.add(job_key)
-                continue
-
-            self._dispatch(job_key, slot_key, reason, now)
-            launched.append(job_key)
-            if job_key in ("plan_card_am", "plan_card_pm"):
-                pending_plan_cards.add(job_key)
+        for job_key in ONE_SHOT_JOBS:
+            if self._tick_one_shot(job_key, now, config, daemon_cfg, pending_plan_cards):
+                launched.append(job_key)
+        # 过了当天才发现的错过（守护进程停了、机器睡过了零点）补记进场次索引（#74）。
+        self._backfill_unrun_sessions(now, config, daemon_cfg)
 
         # 2. 周期任务 activity_watch：只跑当前 15 分钟槽位，不补历史槽位。
         enabled, watch_slot = today_slot_for("activity_watch", config, daemon_cfg, now)
@@ -530,8 +540,145 @@ class DaemonScheduler:
                 self._dispatch("activity_watch", watch_key, "周期触发", now)
                 launched.append("activity_watch")
 
+        self.last_tick_at = now
         self.state.save(self.state_path, config, daemon_cfg, now)
         return launched
+
+    def _tick_one_shot(
+        self,
+        job_key: str,
+        now: datetime,
+        config: Mapping[str, Any],
+        daemon_cfg: Mapping[str, Any],
+        pending_plan_cards: set[str],
+    ) -> bool:
+        """一次性日槽位走一拍：该派发就派发（返回 True），错过就记 `missed`，挡住就等下一拍。"""
+        enabled, scheduled = today_slot_for(job_key, config, daemon_cfg, now)
+        if scheduled is None:
+            return False
+        entry = self.state.entry(job_key)
+        if not enabled:
+            if job_key in SESSION_JOBS:
+                # 关着的那天不算错过：之后不往回补记（#74）。
+                entry["accounted_through"] = scheduled.date().isoformat()
+            return False
+        slot_key = scheduled.strftime("%Y-%m-%dT%H:%M")
+        if entry.get("last_slot") == slot_key:
+            return False
+        # 改了场次时间槽位键会变：同一北京日已派发过（且不是 missed）就跳过，不派发、也不改写成 missed。
+        if dispatched_today(scheduled, str(entry.get("last_slot") or ""), str(entry.get("last_status") or "")):
+            return False
+        if now < scheduled:
+            return False
+        decision, reason = evaluate_catchup(job_key, scheduled, now, config)
+        if decision == "missed":
+            entry.update(last_slot=slot_key, last_status="missed", last_detail=reason, missed_at=now.isoformat())
+            if job_key in SESSION_JOBS:
+                self._index_unrun_session(job_key, scheduled, reason, now)
+            return False
+        if decision != "run" or self._blocked(job_key, slot_key, pending_plan_cards):
+            return False
+        self._dispatch(job_key, slot_key, reason, now)
+        if job_key in PLAN_CARD_OF.values():
+            pending_plan_cards.add(job_key)
+        return True
+
+    def _blocked(self, job_key: str, slot_key: str, pending_plan_cards: set[str]) -> bool:
+        """同场串行约束 + 防重入：被挡住就等下一拍，定时场记下在等什么（#74）。
+
+        plan_card_* 正在跑或本拍刚待跑，daily_* 必须等待；被挡住的计划卡记进 `pending_plan_cards`。
+        """
+        plan_card = PLAN_CARD_OF.get(job_key, "")
+        if plan_card and (plan_card in pending_plan_cards or plan_card in self.active):
+            self._note_wait(job_key, slot_key, "plan_card" if plan_card in self.active else "lock_conflict")
+            return True
+        if not self._is_busy_for(job_key):
+            return False
+        if job_key in PLAN_CARD_OF.values():
+            pending_plan_cards.add(job_key)
+        self._note_wait(job_key, slot_key, "lock_conflict")
+        return True
+
+    # ---- 场次索引：每个定时场有且只有一行（不变量 #74）------------------------------
+
+    def _note_wait(self, job_key: str, slot_key: str, kind: str) -> None:
+        """定时场到点被挡住：记下在等什么，挡到错过时据此写 `failure`。"""
+        if job_key not in SESSION_JOBS:
+            return
+        entry = self.state.entry(job_key)
+        if kind == "plan_card":
+            detail = "同场计划卡一直没跑完"
+        else:
+            busy = [JOB_LABELS.get(key, key) for key in self.active if key in RUN_LOCKED_JOBS]
+            detail = lock_holder_text(self.lock_holder()) or "、".join(busy) or "别的任务"
+        entry.update(waiting_slot=slot_key, waiting_on=kind, waiting_detail=detail)
+
+    def _unrun_cause(
+        self, entry: Mapping[str, Any], scheduled: datetime, reason: str, now: datetime
+    ) -> tuple[str, str]:
+        """没开跑的定时场记哪种 `failure`、给人看的原因是什么。"""
+        if entry.get("waiting_slot") == scheduled.strftime("%Y-%m-%dT%H:%M"):
+            detail = str(entry.get("waiting_detail") or "")
+            if entry.get("waiting_on") == "plan_card":
+                return "plan_card", f"{detail}，本场没有开跑；{reason}"
+            return "lock_conflict", f"{detail}一直占着游戏，本场没有开跑；{reason}"
+        if self.started_at > scheduled:
+            return "missed", f"到点时守护进程没在运行；{reason}"
+        if self.last_tick_at is not None and now - self.last_tick_at > TICK_GAP:
+            return "missed", f"到点时守护进程没有走拍（机器可能在睡眠）；{reason}"
+        return "missed", reason
+
+    def _index_unrun_session(self, job_key: str, scheduled: datetime, reason: str, now: datetime) -> None:
+        """一场定时场判定没开跑：索引里那天还没有这一场的行就补一行。"""
+        entry = self.state.entry(job_key)
+        day = scheduled.date().isoformat()
+        if str(entry.get("accounted_through") or "") >= day:
+            return  # 那天关着过
+        phase = SESSION_JOBS[job_key]
+        if has_session_row(read_run_index(self.runs_dir), phase, day):
+            return
+        failure, detail = self._unrun_cause(entry, scheduled, reason, now)
+        append_run_index(self.runs_dir, unstarted_run_row(phase, scheduled, failure, detail, recorded=now))
+
+    def _backfill_unrun_sessions(
+        self, now: datetime, config: Mapping[str, Any], daemon_cfg: Mapping[str, Any]
+    ) -> None:
+        """前几天的定时场既没派发也没记错过（守护进程停了 / 机器睡过零点）：补记 `missed`。
+
+        起点是 `last_slot` 和 `accounted_through` 里较晚的那天，最多回看 `BACKFILL_DAYS` 天；
+        从没派发过（新装）不补；现在关着的场不补。补完把 `accounted_through` 推到昨天。
+        """
+        yesterday = now.date() - timedelta(days=1)
+        for job_key in SESSION_JOBS:
+            entry = self.state.entry(job_key)
+            marks = [str(entry.get(key) or "")[:10] for key in ("last_slot", "accounted_through")]
+            try:
+                start = max(date.fromisoformat(mark) for mark in marks if mark)
+            except ValueError:  # 都是空的（从没派发过）或认不出
+                start = yesterday
+            if start >= yesterday:
+                continue
+            first = max(start + timedelta(days=1), yesterday - timedelta(days=BACKFILL_DAYS - 1))
+            for offset in range((yesterday - first).days + 1):
+                noon = datetime.combine(first + timedelta(days=offset), dtime(12), tzinfo=BEIJING)
+                enabled, scheduled = today_slot_for(job_key, config, daemon_cfg, noon)
+                if enabled and scheduled is not None:
+                    self._index_unrun_session(job_key, scheduled, "过了当天才发现，不补跑", now)
+            entry["accounted_through"] = yesterday.isoformat()
+
+    def _index_exit_without_row(self, tracked: TrackedProcess, code: int, now: datetime) -> None:
+        """定时场日常非零退出（或被超时停掉）却没留下这一场的行：补一行（崩溃 / 被强杀）。"""
+        phase = SESSION_JOBS[tracked.job_key]
+        since = tracked.started_at - ROW_SINCE_SLACK
+        if has_session_row(read_run_index(self.runs_dir), phase, tracked.started_at.date().isoformat(), since):
+            return
+        if tracked.sigint_sent_at is not None:
+            failure = "timeout"
+            detail = f"超过 {DAILY_HARD_TIMEOUT_SECONDS // 60} 分钟被守护进程停掉，退出码 {code}"
+        else:
+            failure, detail = "crashed", f"日常进程退出码 {code}，没留下这一场的记录"
+        row = unstarted_run_row(phase, tracked.started_at, failure, detail, finished=now, recorded=now)
+        append_run_index(self.runs_dir, row)
 
     def reload(self) -> None:
         """热重载：立即按最新配置刷新 `scheduler.json` 中的下次触发时间。"""

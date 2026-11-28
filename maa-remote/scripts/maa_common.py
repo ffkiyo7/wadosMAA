@@ -1312,6 +1312,72 @@ def read_run_index(runs_dir: Path, limit: int | None = None) -> list[dict[str, A
     return rows[-limit:] if limit else rows
 
 
+# 定时场「每场有且只有一行」（不变量 #74）：没开跑的场 `status = failed`，`failure` 是下面几种。
+# `missed` 到点没触发（守护进程没在跑 / 机器睡眠 / 进了下一场保护窗）；`lock_conflict` 游戏
+# 被别的任务占着；`plan_card` 同场计划卡一直没跑完；`crashed` 日常进程出错退出、没留下别的行。
+UNSTARTED_FAILURES = ("missed", "lock_conflict", "plan_card", "crashed")
+
+
+def has_session_row(
+    rows: Iterable[Mapping[str, Any]], phase: str, day: str, since: datetime | None = None
+) -> bool:
+    """索引里有没有 `day`（北京日期）那天开始的 `phase` 场；给了 `since` 只认这之后开始的。
+
+    `id` 是按北京时间的开始时刻拼的（`make_run_id()`），所以按前缀认日期。
+    """
+    prefix = f"{day}-{phase}-"
+    for row in rows:
+        if row.get("phase") != phase or not str(row.get("id") or "").startswith(prefix):
+            continue
+        if since is None:
+            return True
+        try:
+            if datetime.fromisoformat(str(row.get("started_at"))) >= since:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def unstarted_run_row(
+    phase: str,
+    started: datetime,
+    failure: str,
+    detail: str,
+    *,
+    finished: datetime | None = None,
+    recorded: datetime | None = None,
+) -> dict[str, Any]:
+    """守护进程补记的一行（#74）：没开跑的场，字段和日常行一样，计数一律 null。
+
+    `started` 是计划时刻（错过）或派发时刻（进程退出却没留行）；从没开跑的
+    `finished_at` / `duration_seconds` 是 null，`recorded_at` 是补记的时刻。
+    """
+    return {
+        "id": make_run_id(phase, started),
+        "kind": "daily",
+        "phase": phase,
+        "stage": "",
+        "started_at": started.isoformat(),
+        "finished_at": finished.isoformat() if finished is not None else None,
+        "duration_seconds": max(0, int((finished - started).total_seconds())) if finished else None,
+        "status": "failed",
+        "failure": failure,
+        "skip_reason": None,
+        "detail": detail,
+        "retries": None,
+        "restarts": None,
+        "game_exits": None,
+        "fights": [],
+        "window_fixes": None,
+        "rescue": None,
+        "report": None,
+        "progress": None,
+        "log": None,
+        "recorded_at": (recorded or now_beijing()).isoformat(),
+    }
+
+
 # 代理指挥失误「一次没打成」的关暂停自动选（不变量 #70）。这句会出现在计划卡和 App 的选关说明里。
 PROXY_PAUSE_REASON = "{stage} 代理指挥失误，已暂停自动选"
 

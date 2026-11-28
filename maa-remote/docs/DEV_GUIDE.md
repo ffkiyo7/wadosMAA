@@ -66,7 +66,7 @@
 ### 原则一：可能出错的环节把证据留全
 | 要求 | 现状 |
 |---|---|
-| 每个定时场都在 `runs/index.jsonl` 留一行，含错过、锁冲突、计划卡失败、跳过 | 待办：错过、锁冲突等现在不进索引 |
+| 每个定时场都在 `runs/index.jsonl` 留一行，含错过、锁冲突、计划卡失败、跳过 | 已做到（#74）：没开跑的场记 `failed` + `missed` / `lock_conflict` / `plan_card` / `crashed`，守护进程补记错过 |
 | 失败分类只有一套判据，战报、索引、熔断、补跑共用 | 代理失误已做到（#69）；掉落记账只有真异常才算 `inventory`，认不出的掉落只记下来（#73）；其他失败类型待查 |
 | 按场次 id 能找到全部证据：索引行、日志、战报、截图、当时的计划 | 待办：产物都以 `run_id` 命名，但没有一键打包命令 |
 | 写原始结构化数据，优先于事后用正则还原 | maa-cli 输出是有损翻译；以后可评估让 maa-cli 直接输出回调 JSONL |
@@ -597,7 +597,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 40 | **保留核心**：晚场准备任务不跟随上游更新；无 Discord 时早/晚准备步骤（上游更新/活动探测/自动定关/清理/#56 体检）照常完成。**切线后退役**：计划卡两行 Discord 控件与登记表键 | `maa_plan_card.main()` / `build_components()` + `PlanCardPhaseTests` / `PlanCardNoDiscordTests` | — |
 | 54 | **保留核心**：手动关不进 `plan.json`、不带 drops 和后备关；距开着的场次不足 `manual_run_blackout_minutes` 不发卡不派发（除非显式 `--force`）；`maa_daily.py now <token>` 核验 `manual_run.json`。**切线后退役**：`hermes:btn:maa-now:` 选关卡按钮链路 | `run_now()` / `run_local()` / `run_start()` / `manual_run_blackout_reason()` + `manual_run_stage()` + `ManualRunCardTests` | — |
 | 71 | `plan set-stage` 手动选关清掉 `farming_drops`、留着当天自动算出的 `farming_fallback_stage`（和新关相同就清掉），手动选的关一次没打成时照样改刷后备关；没有上限就不渲染第二个刷理智块（#44）。`plan today` 只对 `stage_source == "auto"` 的那一场给出 `fallback_stage`，两个 App 的展示不变 | `set_stage()` / `_save_override()` / `plan_today()` + `test_picking_a_stage_by_hand_keeps_the_spare_stage_but_never_a_second_block` / `test_plan_today_only_shows_the_spare_stage_for_auto_sessions` | — |
-| 74 | 每个定时场在场次索引里有且只有一行，没开跑的也算（`status = failed`，`failure` 见 §12.3）。`maa_daily.py` 没拿到 `run.lock` 记 `lock_conflict`（占着锁的就是同一场定时场时不记，那一场自己会写）；`_execute()` 抛出来的异常在 `execute()` 里补一行 `crashed`（带异常原文）再原样抛；已经写过一行的场（`marks["indexed"]`）不再补 | `report_lock_conflict()` / `same_session_running()` / `execute()` / `index_crash()` + `UnstartedSessionIndexTests` | 2026-11-27 健康报告：索引不记锁冲突等没开跑的场，成功率偏高 |
+| 74 | 每个开着的定时场（早 / 晚场日常）在场次索引里有且只有一行，没开跑的也算（`status = failed`，`failure` 见 §12.3）。开跑了由 `maa_daily.py` 写：没拿到 `run.lock` 记 `lock_conflict`（占着锁的就是同一场定时场时不记，那一场自己会写）；`_execute()` 抛出来的异常在 `execute()` 里补一行 `crashed`（带异常原文）再原样抛；已经写过一行的场（`marks["indexed"]`）不再补。没开跑的由守护进程补记，写之前都按「日期 + 场次」查索引，已有就不写：当天判 `missed` 时按挡住它的原因记 `lock_conflict`（一直等 `run.lock`）/ `plan_card`（一直等同场计划卡）/ `missed`（守护进程没在跑、没走拍、进了保护窗）；过了当天才发现的最多回看 7 天补 `missed`，起点是 `last_slot` 和 `accounted_through` 里较晚的那天，那天关着的、现在关着的、停机前关着的、从没派发过的都不补；日常进程非零退出（或被硬超时停掉）却没留下这一场的行，补 `crashed` / `timeout`。计划卡错过不单记行 | `report_lock_conflict()` / `same_session_running()` / `execute()` / `index_crash()` / `_tick_one_shot()` / `_index_unrun_session()` / `_backfill_unrun_sessions()` / `_index_exit_without_row()` / `has_session_row()` / `unstarted_run_row()` + `UnstartedSessionIndexTests` / `UnrunSessionIndexTests` | 2026-11-27 健康报告：索引不记错过、锁冲突，成功率偏高 |
 
 ### 8.3 Discord 与按钮（及解耦后通知出口）
 | # | 不变量 | 落点 | 来由 |
@@ -629,7 +629,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 25 | 由线上进程写回的运行时缓存键必须列入 `PRESERVED_RUNTIME_CACHE_KEYS`（线上有值一律保留，种子只首次兜底）；新增此类键必须同步加 | `deploy_state()` + `test_every_known_runtime_cache_key_is_preserved_on_deploy` | [2026-09-02](./incidents/2026-09-02-deploy-overwrote-activity-stages.md) |
 | 58 | 状态文件读时校验、写时带 `schema_version`（§6.1）；`config` / `plan` / `manual_run` 遇未知更高版本拒跑，`last_run` 告警宽读；所有读取都过 `check_schema()`；`schema_version` 不进 `PRESERVED_RUNTIME_CACHE_KEYS` | `check_schema()` / `*_SCHEMA_VERSION` + `migrate_live_config()` + `tests/test_state_schema.py` | — |
 | 65 | **扩展保留（覆盖日常 + 抄作业与 `run_id` 命名）**：本场进度文件 `runs/<run_id>.progress.json`（日常 `kind="daily"`、抄作业 `kind="copilot"`，均含 `run_id`）：字段只增不改语义（改语义就升 `schema_version`）；写失败（含解析异常）只打一行 stderr，绝不影响跑场；`RunProgressFile` / `CopilotProgressFile` 的方法永不抛；GUI 只读不写。日常 `notes` 文本只来自 `PROGRESS_NOTES`、步骤名只来自 `PROGRESS_STEPS`，两者都在 `test_ui_copy` 的禁用词扫描里；只在恢复点加 note，不改控制流 | `RunProgressFile` / `CopilotProgressFile` / `run_maa()` / `_execute()` / `_batch_run_locked()` + `ProgressFileTests` / `CopilotBatchExecutionTests` | REVIEW_2026-11-09 §1.3 |
-| 66 | **扩展保留（覆盖抄作业 `report`/`progress` 与 `run_id` 五类文件）**：场次索引 `runs/index.jsonl` 只追加：日常（含手动场）和抄作业每场结束写一行（`id == run_id`，带 `report`/`progress`/`log` 路径；五类产物均以 `run_id` 命名、互不覆盖，读取层兼容旧 `<日期>-<场次>` 命名）。一行一次 `O_APPEND` 写入、持 `runs/index.lock`；超过 `RUN_INDEX_TRIM_AT` 行才在同一把锁里裁到最近 `RUN_INDEX_KEEP` 行；`cleanup_run_files()` 不碰这两个文件。`append_run_index()` 永不抛，写不进去只打一行 stderr；日常一场只写一行。字段只增不改语义，读的一方跳过坏行和更高版本的行；GUI 只读不写。全库只有 `maa_daily.py` / `maa_copilot_worker.py` 调它 | `append_run_index()` / `read_run_index()` / `record_daily_run()` / `record_copilot_run()` / `resolve_run_artifact()` + `tests/test_run_index.py` / `DiscordOptionalTests` / `CopilotBatchExecutionTests` | REVIEW_2026-11-09 §1.2 |
+| 66 | **扩展保留（覆盖抄作业 `report`/`progress` 与 `run_id` 五类文件）**：场次索引 `runs/index.jsonl` 只追加：日常（含手动场）和抄作业每场结束写一行（`id == run_id`，带 `report`/`progress`/`log` 路径；五类产物均以 `run_id` 命名、互不覆盖，读取层兼容旧 `<日期>-<场次>` 命名）。一行一次 `O_APPEND` 写入、持 `runs/index.lock`；超过 `RUN_INDEX_TRIM_AT` 行才在同一把锁里裁到最近 `RUN_INDEX_KEEP` 行；`cleanup_run_files()` 不碰这两个文件。`append_run_index()` 永不抛，写不进去只打一行 stderr；日常一场只写一行。字段只增不改语义，读的一方跳过坏行和更高版本的行；GUI 只读不写。全库只有 `maa_daily.py` / `maa_copilot_worker.py` 和守护进程（补记没开跑的定时场，#74）调它 | `append_run_index()` / `read_run_index()` / `record_daily_run()` / `record_copilot_run()` / `resolve_run_artifact()` + `tests/test_run_index.py` / `DiscordOptionalTests` / `CopilotBatchExecutionTests` | REVIEW_2026-11-09 §1.2 |
 | 72 | 运行根目录永不是 `~/.hermes`：`resolve_home()` 解析结果（展开 `~`、解析符号链接和尾斜杠后）等于当前用户的 `~/.hermes` 就抛 `LegacyHermesHomeError`，判断只有 `refuse_legacy_hermes_home()` 一份，`init_daemon.py` / `rotate_tls.py` 的 `--home` 和 `deploy.py --target-home` 都走它；`deploy.py` 不是独立模式时直接报错退出，走不到 Hermes 模式 | `refuse_legacy_hermes_home()` / `resolve_home()` / `deploy.main()` + `test_resolve_home_refuses_the_legacy_hermes_home` / `LegacyHomeArgumentTests` / `DeployRefusesHermesModeTests` | REVIEW_2026-11-25 G12 |
 
 ### 8.6 材料推荐与自动定关
@@ -912,7 +912,7 @@ Mac App（同仓库 `gui/`）**只通过下面这些东西**和 maa-remote 打�
 
 ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整场耗时，换过去反而估不准，所以没改。
 
-`runs/index.jsonl`（#66）：每场结束追加一行 JSON，最旧的在前；部署后从零开始积累，不回填旧场。写的时候持 `runs/index.lock`、一行一次 `O_APPEND`，所以读者要么看到整行、要么没有这行；但还是要**逐行解析、跳过解析不了的行**（例如手动改坏的）和 `schema_version` 比自己认识的高的行。行数超过 600 时裁到最近 500 行。正在跑的那一场还没有这一行，看 `last_run.json`。
+`runs/index.jsonl`（#66）：每场结束追加一行 JSON，最旧的在前（守护进程补记的错过行按发现的时刻追加，所以可能排在更晚的场后面，按 `started_at` 排）；部署后从零开始积累，不回填旧场。写的时候持 `runs/index.lock`、一行一次 `O_APPEND`，所以读者要么看到整行、要么没有这行；但还是要**逐行解析、跳过解析不了的行**（例如手动改坏的）和 `schema_version` 比自己认识的高的行。行数超过 600 时裁到最近 500 行。正在跑的那一场还没有这一行，看 `last_run.json`。
 
 | 字段 | 含义 |
 |---|---|
@@ -923,10 +923,11 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `stage` | 日常：本场要刷的关（不刷理智是空串）；抄作业：这一轮的第一关 |
 | `started_at` / `finished_at` / `duration_seconds` | 起止时间（ISO）和整场耗时（秒） |
 | `status` | `success` / `failed` / `cancelled` / `skipped`。成功率只算 `success` 和 `failed` |
-| `failure` | 只在 `failed` 时有值，按先后取第一条：日常 `startup`（游戏没打开）/ `upstream`（上游状态不对，没开游戏）/ `offline` / `game_exited`（游戏中途退出，重开后没能跑完）/ `screen_lost` / `timeout` / `proxy` / `task_failed` / `not_home` / `cleanup` / `inventory` / `unknown`；抄作业 `prefight` / `stopped` / `cleanup` / `stage_failed`。没开跑的日常（#74）：`lock_conflict`（`run.lock` 被别的任务占着）/ `crashed`（日常进程出错退出） |
-| `detail` | 只在没开跑的日常行（`lock_conflict` / `crashed`）有：给人看的一句原因，例如「抄作业·OS-EX-1（自 21:40）正在用游戏，本场没有启动游戏或执行任何任务」、异常原文 |
+| `failure` | 只在 `failed` 时有值，按先后取第一条：日常 `startup`（游戏没打开）/ `upstream`（上游状态不对，没开游戏）/ `offline` / `game_exited`（游戏中途退出，重开后没能跑完）/ `screen_lost` / `timeout` / `proxy` / `task_failed` / `not_home` / `cleanup` / `inventory` / `unknown`；抄作业 `prefight` / `stopped` / `cleanup` / `stage_failed`。没开跑的定时场（#74）：`missed`（到点没触发：守护进程没在跑、机器睡眠、进了下一场保护窗）/ `lock_conflict`（`run.lock` 被别的任务占着）/ `plan_card`（同场计划卡一直没跑完）/ `crashed`（日常进程出错退出）；守护进程硬超时强杀、没留下行的也记 `timeout` |
+| `detail` | 只在没开跑的行（上面五种）有：给人看的一句原因，例如「抄作业·OS-EX-1（自 21:40）一直占着游戏，本场没有开跑；已错过超过 2 小时，不补跑」、异常原文 |
+| `recorded_at` | 只在守护进程补记的行有：补记的时刻。这种行的 `started_at` 是计划时刻（错过）或派发时刻（进程退出却没留行），从没开跑的 `finished_at` / `duration_seconds` 是 `null`，`stage` 是空串，计数都是 `null` |
 | `skip_reason` | 只在 `skipped` 时有值：`plan`（计划里跳过）/ `game_busy`（你在玩） |
-| `retries` / `restarts` / `window_fixes` | 日常：拿不到画面重开 maa run 的次数 / 没登录上重启游戏的次数 / 画面丢了把窗口摆回来的次数；停在主流程外的那种停下是 `null`。抄作业没有这些计数，都是 `null` |
+| `retries` / `restarts` / `window_fixes` | 日常：拿不到画面重开 maa run 的次数 / 没登录上重启游戏的次数 / 画面丢了把窗口摆回来的次数；停在主流程外的那种停下、没开跑的场是 `null`。抄作业没有这些计数，都是 `null` |
 | `game_exits` | 日常：游戏中途退出、被停掉 maa run 的次数（#68）；跳过的场和抄作业是 `null`，旧行没有这个字段 |
 | `rescue` | 日常：`salvage`（代理失误后补跑基建等；熔断后又改刷了后备关也记这个）/ `fallback`（只改刷了后备关）/ `null` |
 | `fights` | 日常：每块跑过的刷理智 `[{stage, times, wiped}]`，顺序同任务链（`刷理智`、`刷理智·续` / 后备关补跑）；`times` 是真打成的次数，`wiped` = 代理指挥失误、一次没打成。没开打的场是 `[]`，抄作业和旧行没有这个字段。「代理失误暂停自动选」只认它（#70） |
@@ -977,6 +978,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 - 错过的一次性槽位，同一北京自然日、2 小时内、且不在另一场的 `manual_run_blackout_minutes` 保护窗里才补跑；同场先计划卡后日常。`activity_watch` 只跑当前槽位。
 - 一次性槽位一天只派发一次：`last_slot` 落在当天、且 `last_status` 不是 `missed`，就不再派发，也不改写成 `missed`，所以当天跑过之后改场次时间不会重跑；当天错过的那场改到更晚照常跑。`next_run_for()` 用同一条规则（`dispatched_today()`），今天已跑过就显示明天。不要在 `maa_action` 里迁移 `last_slot`：守护进程下一拍会用内存状态盖回去。
 - 日常（含手动 `now`）1 小时硬超时：先只给 `maa_daily` 发 `SIGINT` 走 #64 的收尾（它自己收掉 maa-cli），90 秒后才对整个进程组 `SIGKILL`（`os.killpg`；子进程 `start_new_session=True`，`maa_daily` 是组长，maa-cli 在同组，免得它在 `run.lock` 释放后继续动游戏）；抄作业不设超时。防重入看 `run.lock` / `activity_watch.lock`。
+- 每个开着的定时场在 `runs/index.jsonl` 有且只有一行（#74）：判错过时按挡住它的原因补一行（`missed` / `lock_conflict` / `plan_card`），过了当天才发现的最多回看 7 天补 `missed`，日常非零退出却没留下行的补 `crashed` / `timeout`；写之前都按「日期 + 场次」查索引。等锁、等计划卡时 `scheduler.json` 里那条任务记 `waiting_slot` / `waiting_on` / `waiting_detail`，关着的那天记 `accounted_through`。
 - `SIGHUP` 或 `daemon/reload.flag` 热重载；`maa_schedule.py` 改完时间会自动发。状态写 `daemon/scheduler.json`，`schedule show` 读它。
 - 调试：`--once` 只走一个 tick，`--no-api` 只跑调度器不起 API。
 
