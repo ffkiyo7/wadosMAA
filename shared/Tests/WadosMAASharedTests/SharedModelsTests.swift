@@ -232,7 +232,7 @@ import Testing
         #expect(missed.endedAt == nil)
         #expect(missed.startedAt != nil)
         #expect(rows.first?.reason == "")
-        for failure in ["missed", "lock_conflict", "plan_card", "crashed"] {
+        for failure in ["missed", "lock_conflict", "plan_card", "crashed", "unknown"] {
             #expect(RunHistory.failureText[failure]?.isEmpty == false)
         }
     }

@@ -132,6 +132,8 @@ public enum RunHistory {
         "not_home": "最后没回到游戏主页",
         "cleanup": "关游戏时出了问题",
         "inventory": "掉落没记进仓库",
+        // 出错了却定位不到是哪一步（maa-remote 不变量 #76：以前记成 task_failed 的一部分）。
+        "unknown": "出了问题，没查清是哪一步",
         "prefight": "开打前出了问题",
         "stopped": "中途停下了",
         "stage_failed": "有的关没打过",
