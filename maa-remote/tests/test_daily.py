@@ -2249,6 +2249,36 @@ class UnindexedDropTests(DailyExecuteHarness, unittest.TestCase):
         self.assertIn("库存增量记录失败：OSError: No space left on device", result.notes)
 
 
+# 2026-11-23 00:49 手动场的真实日志（节选 `[刷理智]` 段，一字不改）：1-7 一共掉了 9 种。
+# 旧的 `_drop_pairs()` 截到 8 种，排在最后的龙门币 ×2016 没记进库存估算、战报里也没有。
+REAL_1123_NOW_FIGHT = [
+    "[刷理智] 00:49:37 - 00:54:27 (4m 50s) Completed",
+    "Fight 1-7 28 times, drops:",
+    "1. 固源岩 × 14, 基础作战记录 × 11, 声望 × 720, 源岩 × 1, 龙门币 × 720",
+    "2. 代糖 × 2, 固源岩 × 13, 基础作战记录 × 13, 声望 × 720, 源岩 × 1, 破损装置 × 1, 龙门币 × 720",
+    "3. 固源岩 × 9, 基础作战记录 × 9, 声望 × 576, 异铁碎片 × 2, 酯原料 × 1, 龙门币 × 576",
+    "total drops: 代糖 × 2, 固源岩 × 36, 基础作战记录 × 33, 声望 × 2016, 异铁碎片 × 2, 源岩 × 2, 破损装置 × 1, 酯原料 × 1, 龙门币 × 2016",
+    "----------------------------------------",
+    "[基建换班] 00:54:28 - 01:01:59 (7m 30s) Completed",
+]
+
+
+class AllDropsRecordedTests(unittest.TestCase):
+    """一关掉落再多种也全记账：库存估算、战报、进度文件一种都不丢。"""
+
+    def test_nine_kinds_of_drops_are_all_recorded(self) -> None:
+        pairs = maa_daily._drop_pairs(REAL_1123_NOW_FIGHT)
+        self.assertEqual(len(pairs), 9)
+        self.assertIn(("龙门币", 2016), pairs)
+        with patch.object(maa_daily.maa_depot, "record_drops", return_value={}) as record:
+            self.assertEqual(maa_daily.record_farming_drops(REAL_1123_NOW_FIGHT, {}), ("", {}))
+        self.assertEqual(record.call_args.args[0], pairs)
+        summary = maa_daily.extract_summary(
+            REAL_1123_NOW_FIGHT, [], plan=maa_common.normalize_plan({"stage": "1-7"}), ok=True
+        )
+        self.assertIn("酯原料 ×1、龙门币 ×2016", summary)
+
+
 # Text columns copied verbatim from ocrbox output on real 1920x1080 captures.
 HOME_OCR = "\n".join(
     [

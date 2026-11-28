@@ -800,6 +800,11 @@ def _sanity_refund(items: list[tuple[str, int]]) -> int:
 
 
 def _drop_pairs(lines: list[str]) -> list[tuple[str, int]]:
+    """全部掉落 `(名字, 数量)`，一种都不丢：库存记账、战报、进度文件都用它。
+
+    以前末尾截到 8 种，多出来的悄悄没记账（2026-11-23 手动场 1-7 掉了 9 种，排最后的
+    龙门币 ×2016 没进库存估算）。
+    """
     batches, totals = _drop_batches(lines)
     aggregate: dict[str, int] = {}
     # maa-cli can emit per-batch Drops events and one final total. Prefer the
@@ -810,7 +815,7 @@ def _drop_pairs(lines: list[str]) -> list[tuple[str, int]]:
             if name == SANITY_REFUND_ITEM:
                 continue
             aggregate[name] = aggregate.get(name, 0) + quantity
-    return list(aggregate.items())[:8]
+    return list(aggregate.items())
 
 
 def proxy_failures(lines: list[str]) -> tuple[int, int, int]:
