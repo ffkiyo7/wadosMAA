@@ -844,6 +844,19 @@ def proxy_failures(lines: list[str]) -> tuple[int, int, int]:
     return failed, refunded, streak
 
 
+def current_fight_lines(lines: list[str]) -> list[str]:
+    """这一趟流式输出里最后一个 `Fight Start` 之后的行：正在打（或刚打完）的那一块。
+
+    熔断用它数「末尾连续失误」：剿灭和刷理智都是 `Fight`，拿整趟输出数，剿灭末尾的批次会和
+    刷理智开头的批次连成一串。一个 `Fight Start` 都没有（旧日志形状）时原样返回。
+    """
+    for index in range(len(lines) - 1, -1, -1):
+        event = _TASK_EVENT_RE.fullmatch(lines[index].strip())
+        if event and event.groups() == ("Fight", "Start"):
+            return lines[index + 1:]
+    return lines
+
+
 def fight_wiped_out(lines: list[str]) -> tuple[int, int]:
     """全部批次都是代理失误（一关没打成）时返回 (批次, 返还理智)，否则 (0, 0)。
 
@@ -1991,7 +2004,7 @@ def run_maa(
                             process.wait(timeout=5)
                         break
                     if proxy_limit:
-                        streak = proxy_failures(live)[2]
+                        streak = proxy_failures(current_fight_lines(live))[2]  # 只数正在打的这一块（#69）
                         if streak >= proxy_limit:
                             proxy_tripped = streak
                             process.terminate()

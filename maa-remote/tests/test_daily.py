@@ -2086,6 +2086,21 @@ class ProxyWipeFallbackTests(DailyExecuteHarness, unittest.TestCase):
         self.assertEqual(maa_daily.proxy_failures(stream)[2], 1)
         self.assertEqual(maa_daily.proxy_failures(stream + ["Drops: 理智 × 84"])[2], 2)
 
+    def test_the_breaker_only_counts_the_block_being_fought(self) -> None:
+        stream = REAL_1124_AM_LOG[: REAL_1124_AM_LOG.index("Summary")]
+        current = maa_daily.current_fight_lines(stream)
+        self.assertEqual(current[0], "Current sanity: 84/208")
+        self.assertNotIn("Drops: 初级作战记录 × 10, 合成玉 × 370, 声望 × 250, 龙门币 × 250", current)
+        # 剿灭末尾要是有一批只返还了理智，也不能和 OS-7 第一批连成「连续 2 批」。
+        pure_tail = [
+            line.replace("初级作战记录 × 9, 合成玉 × 320, 声望 × 240, 理智 × 1, 龙门币 × 240", "理智 × 1")
+            for line in stream
+        ]
+        self.assertEqual(maa_daily.proxy_failures(pure_tail)[2], 2)
+        self.assertEqual(maa_daily.proxy_failures(maa_daily.current_fight_lines(pure_tail))[2], 1)
+        # 没有流式段（旧日志形状）原样返回。
+        self.assertEqual(maa_daily.current_fight_lines(["Drops: 理智 × 1"]), ["Drops: 理智 × 1"])
+
     def test_the_same_split_feeds_the_summary_and_the_index(self) -> None:
         merged = REAL_1124_AM_LOG + SALVAGED_LOG + SPARE_WON_LOG
         outcomes = maa_daily.fight_outcomes(merged, self._plan())
