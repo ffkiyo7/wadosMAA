@@ -642,6 +642,9 @@ class DaemonScheduler:
         if str(entry.get("accounted_through") or "") >= day:
             return  # 那天关着过
         phase = SESSION_JOBS[job_key]
+        holder = self.lock_holder() or {}
+        if str(holder.get("run_id") or "").startswith(f"{day}-{phase}-"):
+            return  # 这一场正由别处（终端）跑着，它收尾时自己写
         if has_session_row(read_run_index(self.runs_dir), phase, day):
             return
         failure, detail = self._unrun_cause(entry, scheduled, reason, now)

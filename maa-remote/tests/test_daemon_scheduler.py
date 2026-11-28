@@ -493,6 +493,15 @@ class UnrunSessionIndexTests(SchedulerHarness):
         self._make_scheduler().tick()
         self.assertEqual(len(self._rows()), 1)
 
+    def test_a_session_still_running_elsewhere_is_left_to_write_its_own_row(self) -> None:
+        self.run_locked = True
+        self.holder = {"holder": "daily", "detail": "早", "run_id": "2026-11-21-am-075500"}
+        self.now = self._at(21, 10, 30)
+        sched = self._make_scheduler()
+        sched.tick()
+        self.assertEqual(self._rows(), [])
+        self.assertEqual(sched.state.entry("daily_am")["last_status"], "missed")
+
     def test_a_session_switched_off_that_day_is_never_recorded(self) -> None:
         self.config["session_schedule"]["am"]["enabled"] = False
         self.now = self._at(21, 7, 0)
