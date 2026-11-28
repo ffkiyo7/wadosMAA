@@ -2327,6 +2327,42 @@ class FailureEvidenceTests(DailyExecuteHarness, unittest.TestCase):
         self.assertEqual(row["detail"], "代理指挥失误，一次没打成；任务块「刷理智」；total drops: 理智 × 84")
         self.assertNotIn("block", row["fights"][0])  # `fights` 的字段不变
 
+    def test_offline_after_login_turns_the_whole_run_red(self) -> None:
+        """登录后撞上掉线弹窗：MaaCore 照报 Completed、返回码 0，战报那一项已经 ❌，整场也判红（#61 / #76）。"""
+        stream = [
+            "StartUp Start", "StartUp Completed", "Fight Start", "Fight Completed",
+            "Infrast Start", "Infrast Completed", "Recruit Start", "Recruit Completed",
+            "Mall Start", "GameOffline", "Mall Completed", "Award Start", "Award Completed",
+            "Custom Start", "Custom Completed",
+        ]
+        result = self._execute(
+            (0, stream + REAL_1128_AM_LOG, [], 0, 0),
+            plan=self._plan(stage="OS-9", farming_fallback_stage="", annihilation=False),
+        )
+        self.assertEqual(result.code, 1)
+        self.assertEqual(result.finished["status"], "failed")
+        self.assertIn("🌟 总体：❌ 未完成", result.finished["summary"])
+        self.assertIn("🛒 信用商店：❌ 未完成（游戏掉线）", result.finished["summary"])
+        row = result.index[-1]
+        self.assertEqual(row["failure"], "task_failed")
+        self.assertEqual(row["evidence"], {
+            "block": "信用商店", "line": "GameOffline", "return_code": 0, "blocks": ["信用商店"],
+        })
+        # 没撞上掉线的同一场照常成功。
+        clean = self._execute(
+            (0, [line for line in stream if line != "GameOffline"] + REAL_1128_AM_LOG, [], 0, 0),
+            plan=self._plan(stage="OS-9", farming_fallback_stage="", annihilation=False),
+        )
+        self.assertEqual(clean.finished["status"], "success")
+
+    def test_a_rescued_main_block_is_not_blamed_when_another_cause_fails_the_run(self) -> None:
+        # 主关空跑 Error、后备关补上了（返回码 0）；整场因截图不在主页判红，不能怪到刷理智头上。
+        lines = ["[启动国服] 08:00:00 - 08:00:05 (5s) Completed", "[刷理智] 08:00:05 - 08:00:09 (4s) Error"]
+        failure, evidence = self._verdict(
+            lines + SPARE_WON_LOG, return_code=0, home_verified=False, home_verify_detail="识别到 2/9 个主页标识",
+        )
+        self.assertEqual((failure, evidence["line"]), ("not_home", "识别到 2/9 个主页标识"))
+
     def test_a_task_failure_row_names_the_block_end_to_end(self) -> None:
         result = self._execute(
             (1, REAL_1120_PM_LOG, [], 0, 0), plan=self._plan(farming_fallback_stage=""),

@@ -3014,8 +3014,42 @@ def _stream_blocks(lines: list[str]) -> list[dict[str, str]]:
 
 
 def failed_blocks(lines: list[str]) -> list[dict[str, str]]:
-    """没做完的任务块（`task_blocks()` 里 Error / Stopped / Unfinished 的），顺序同任务链。"""
-    return [item for item in task_blocks(lines) if item["state"] in FAILED_BLOCK_STATES]
+    """没做完的任务块，顺序同任务链：`task_blocks()` 里 Error / Stopped / Unfinished 的，加上登录后
+    撞上掉线弹窗、被 MaaCore 停掉却报 Completed 的（`offline_tasks()`，state 记 `Offline`，`line`
+    是那行 `GameOffline`）。"""
+    keys = offline_tasks(lines)
+    offline = {_TASK_LABELS[key] for key in keys} | keys
+    marker = _line_with(lines, GAME_OFFLINE_MARKER)
+    found: list[dict[str, str]] = []
+    for item in task_blocks(lines):
+        if item["state"] in FAILED_BLOCK_STATES:
+            found.append(item)
+        elif item["state"] == "Completed" and item["block"] in offline:
+            found.append({"block": item["block"], "state": "Offline", "line": marker or item["line"]})
+    return found
+
+
+def run_ok(
+    *,
+    cancelled: bool,
+    return_code: int,
+    cleanup_errors: list[str],
+    home_verified: bool | None,
+    proxy_batches: int,
+    inventory_error: str,
+    lines: list[str],
+) -> bool:
+    """这一场算不算成功。登录后撞上掉线弹窗的任务 MaaCore 照报 Completed、返回码可能是 0，
+    战报逐项已经判它没做完（#61），整场也跟着判红（#76）。"""
+    return (
+        not cancelled
+        and return_code == 0
+        and not cleanup_errors
+        and home_verified is not False
+        and not proxy_batches
+        and not inventory_error
+        and not offline_tasks(lines)
+    )
 
 
 def _line_with(lines: list[str], marker: str, *, prefix: str = "") -> str | None:
@@ -3052,11 +3086,11 @@ def daily_verdict(
 
     `evidence` = `{block, line, return_code}`：任务块名（收尾汇总的 `[名字]`；整场性质的判据是
     None）、判它的那一行原文、本场返回码；`task_failed` 另带 `blocks`（所有没做完的块）。证据只认
-    能定位到的东西：`task_failed` 必须定位到没做完的任务块（`failed_blocks()`），返回码非零却一块
-    都定位不到就记 `unknown`，证据是返回码和最后一行输出。`lines` 是本场全部输出（stdout + stderr，
+    能定位到的东西：`task_failed` 必须定位到没做完的任务块（`failed_blocks()`；返回码是 0 时只认
+    登录后掉线的块），返回码非零却一块都定位不到就记 `unknown`，证据是返回码和最后一行输出。`lines` 是本场全部输出（stdout + stderr，
     含重开、补跑那几趟）。
     """
-    text, blocks, first, running, wiped, last = _verdict_context(lines, fights)
+    text, blocks, first, running, wiped, last = _verdict_context(lines, fights, return_code)
     rules: tuple[tuple[str, bool, Callable[[], tuple[str | None, str | None]]], ...] = (
         ("startup", bool(startup_error), lambda: (None, startup_error[:EVIDENCE_LINE_LIMIT])),
         ("offline", offline_gave_up, lambda: ("启动国服", _line_with(text, OFFLINE_GAVE_UP))),
@@ -3066,7 +3100,7 @@ def daily_verdict(
         ("screen_lost", connect_gave_up, lambda: (None, _line_with(text, CONNECT_GAVE_UP))),
         ("timeout", timed_out, lambda: (running.get("block"), _line_with(text, "maa run 超时"))),
         ("proxy", bool(proxy_batches), lambda: (wiped.get("block"), wiped.get("line"))),
-        ("task_failed", return_code != 0 and bool(blocks), lambda: (first["block"], first["line"])),
+        ("task_failed", bool(blocks), lambda: (first["block"], first["line"])),
         ("unknown", return_code != 0, lambda: (None, last)),
         ("not_home", home_verified is False, lambda: (None, home_verify_detail or None)),
         ("cleanup", bool(cleanup_errors), lambda: (None, "；".join(cleanup_errors)[:EVIDENCE_LINE_LIMIT])),
@@ -3083,11 +3117,16 @@ def daily_verdict(
 
 
 def _verdict_context(
-    lines: list[str] | None, fights: list[dict[str, Any]] | None
+    lines: list[str] | None, fights: list[dict[str, Any]] | None, return_code: int
 ) -> tuple[list[str], list[dict[str, str]], dict[str, str], dict[str, str], dict[str, Any], str | None]:
-    """`daily_verdict()` 要的几样：非空行、没做完的块、第一块、开了头没收尾的那块、打空的刷理智、最后一行。"""
+    """`daily_verdict()` 要的几样：非空行、没做完的块、第一块、开了头没收尾的那块、打空的刷理智、最后一行。
+
+    返回码是 0 时只认撞上掉线弹窗的块：报 Error 的块那时已经被补跑救回来了（主关空跑改刷后备关）。
+    """
     text = [line for line in (lines or []) if line.strip()]
     blocks = failed_blocks(text)
+    if return_code == 0:
+        blocks = [item for item in blocks if item["state"] == "Offline"]
     first = blocks[0] if blocks else {}
     running = next((item for item in blocks if item["state"] == "Unfinished"), first)
     wiped = next((item for item in fights or [] if item.get("wiped")), {})
@@ -3663,13 +3702,10 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         game_exit_gave_up = return_code == GAME_EXITED_CODE or any(
             GAME_EXIT_GAVE_UP in line and line.startswith(GAME_EXITED_NOTE) for line in stderr_lines
         )
-        ok = (
-            not cancelled
-            and return_code == 0
-            and not cleanup_errors
-            and home_verified is not False
-            and not proxy_batches
-            and not inventory_error
+        ok = run_ok(
+            cancelled=cancelled, return_code=return_code, cleanup_errors=cleanup_errors,
+            home_verified=home_verified, proxy_batches=proxy_batches, inventory_error=inventory_error,
+            lines=stdout_lines + stderr_lines,
         )
         summary = extract_summary(
             stdout_lines,
