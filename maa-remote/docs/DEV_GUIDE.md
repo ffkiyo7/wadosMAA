@@ -597,6 +597,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 40 | **保留核心**：晚场准备任务不跟随上游更新；无 Discord 时早/晚准备步骤（上游更新/活动探测/自动定关/清理/#56 体检）照常完成。**切线后退役**：计划卡两行 Discord 控件与登记表键 | `maa_plan_card.main()` / `build_components()` + `PlanCardPhaseTests` / `PlanCardNoDiscordTests` | — |
 | 54 | **保留核心**：手动关不进 `plan.json`、不带 drops 和后备关；距开着的场次不足 `manual_run_blackout_minutes` 不发卡不派发（除非显式 `--force`）；`maa_daily.py now <token>` 核验 `manual_run.json`。**切线后退役**：`hermes:btn:maa-now:` 选关卡按钮链路 | `run_now()` / `run_local()` / `run_start()` / `manual_run_blackout_reason()` + `manual_run_stage()` + `ManualRunCardTests` | — |
 | 71 | `plan set-stage` 手动选关清掉 `farming_drops`、留着当天自动算出的 `farming_fallback_stage`（和新关相同就清掉），手动选的关一次没打成时照样改刷后备关；没有上限就不渲染第二个刷理智块（#44）。`plan today` 只对 `stage_source == "auto"` 的那一场给出 `fallback_stage`，两个 App 的展示不变 | `set_stage()` / `_save_override()` / `plan_today()` + `test_picking_a_stage_by_hand_keeps_the_spare_stage_but_never_a_second_block` / `test_plan_today_only_shows_the_spare_stage_for_auto_sessions` | — |
+| 74 | 每个定时场在场次索引里有且只有一行，没开跑的也算（`status = failed`，`failure` 见 §12.3）。`maa_daily.py` 没拿到 `run.lock` 记 `lock_conflict`（占着锁的就是同一场定时场时不记，那一场自己会写）；`_execute()` 抛出来的异常在 `execute()` 里补一行 `crashed`（带异常原文）再原样抛；已经写过一行的场（`marks["indexed"]`）不再补 | `report_lock_conflict()` / `same_session_running()` / `execute()` / `index_crash()` + `UnstartedSessionIndexTests` | 2026-11-27 健康报告：索引不记锁冲突等没开跑的场，成功率偏高 |
 
 ### 8.3 Discord 与按钮（及解耦后通知出口）
 | # | 不变量 | 落点 | 来由 |
@@ -614,7 +615,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
 | 13 | 抄作业与日常互斥（`run.lock`），场次前 `copilot_blackout_minutes` 内拒绝派发。闸门只有一份 `dispatch_blocker()`，三处各查一次：`start_copilot_search()`（被挡什么都不写）、`cmd_search()`（被挡改 `scheduled` 写原因）、`cmd_run_batch()`（抢到锁后只查三条时间闸门） | `dispatch_blocker()` + worker `run_lock(blocking=False)` + `test_the_gate_has_exactly_one_implementation` / `ManualCopilotPathTests` | — |
-| 23 | Depot 不在计划卡链路内跑，独立定时任务只做 7 天到期检查；日常抢锁失败必须写 `last_lock_conflict_*`、发 Discord、返回失败；`merge_last_run()` 必须持专用锁 | `maa_depot.main()` / `report_lock_conflict()` / `last_run_lock()` | — |
+| 23 | Depot 不在计划卡链路内跑，独立定时任务只做 7 天到期检查；日常抢锁失败必须写 `last_lock_conflict_*`、发 Discord、写一行 `lock_conflict` 索引（#74）、返回失败；`merge_last_run()` 必须持专用锁 | `maa_depot.main()` / `report_lock_conflict()` / `last_run_lock()` | — |
 | 24 | 每条自动链路在拿到锁之后、`launch_game()` 之前探测游戏进程，在跑就跳过并发 Discord、写 `last_run`（日常 `skipped`/`game_busy`；Depot `skipped_busy` 不动 `snapshot_at`；抄作业放回 `scheduled`）。`now` 永不跳过。探测永不抛、预算 `game_probe_timeout`，不复用 `wait_for_game()` / `settle_game_window()`，实现只有一份 | `game_is_online()` + `report_game_busy()` + `AUTO_PHASES` + `test_there_is_exactly_one_probe_implementation` | — |
 | 36 | 每开新一关前查距下一场是否够 `auto_copilot_min_lead_minutes`；三条时间闸门（blackout / Depot 窗口 / 时间预算）只有一份，在 `maa_action.py` | `min_lead_reason()` / `_copilot_blackout_reason()` / `depot_window_reason()` + `CopilotTimeBudgetTests` | — |
 | 60 | 上游更新只有一份（`maa_upstream.run_update()`），全库只有它调 `maa update` / `hot-update` / `brew upgrade`，期间持 `run.lock`。开跑前 `hard_block()` 只在钉住项被改、或上次更新不自洽时拒跑；开发副本只检查不更新 | `run_update()` / `hard_block()` / `update_gate()` + `tests/test_upstream.py` | [2026-08-26](./incidents/2026-08-26-maaresource-out-of-sync.md)、[2026-09-07](./incidents/2026-09-07-hot-update-libgit2-proxy.md) |
@@ -922,7 +923,8 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `stage` | 日常：本场要刷的关（不刷理智是空串）；抄作业：这一轮的第一关 |
 | `started_at` / `finished_at` / `duration_seconds` | 起止时间（ISO）和整场耗时（秒） |
 | `status` | `success` / `failed` / `cancelled` / `skipped`。成功率只算 `success` 和 `failed` |
-| `failure` | 只在 `failed` 时有值，按先后取第一条：日常 `startup`（游戏没打开）/ `upstream`（上游状态不对，没开游戏）/ `offline` / `game_exited`（游戏中途退出，重开后没能跑完）/ `screen_lost` / `timeout` / `proxy` / `task_failed` / `not_home` / `cleanup` / `inventory` / `unknown`；抄作业 `prefight` / `stopped` / `cleanup` / `stage_failed` |
+| `failure` | 只在 `failed` 时有值，按先后取第一条：日常 `startup`（游戏没打开）/ `upstream`（上游状态不对，没开游戏）/ `offline` / `game_exited`（游戏中途退出，重开后没能跑完）/ `screen_lost` / `timeout` / `proxy` / `task_failed` / `not_home` / `cleanup` / `inventory` / `unknown`；抄作业 `prefight` / `stopped` / `cleanup` / `stage_failed`。没开跑的日常（#74）：`lock_conflict`（`run.lock` 被别的任务占着）/ `crashed`（日常进程出错退出） |
+| `detail` | 只在没开跑的日常行（`lock_conflict` / `crashed`）有：给人看的一句原因，例如「抄作业·OS-EX-1（自 21:40）正在用游戏，本场没有启动游戏或执行任何任务」、异常原文 |
 | `skip_reason` | 只在 `skipped` 时有值：`plan`（计划里跳过）/ `game_busy`（你在玩） |
 | `retries` / `restarts` / `window_fixes` | 日常：拿不到画面重开 maa run 的次数 / 没登录上重启游戏的次数 / 画面丢了把窗口摆回来的次数；停在主流程外的那种停下是 `null`。抄作业没有这些计数，都是 `null` |
 | `game_exits` | 日常：游戏中途退出、被停掉 maa run 的次数（#68）；跳过的场和抄作业是 `null`，旧行没有这个字段 |

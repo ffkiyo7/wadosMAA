@@ -438,6 +438,7 @@ class UpdateWaitTests(unittest.TestCase):
         posted: list = []
         with patch.object(maa_daily, "run_lock_holder", return_value={"holder": "gui", "since": "2026-11-06T07:58:00+08:00"}), \
                 patch.object(maa_daily, "merge_last_run", lambda update: None), \
-                patch.object(maa_daily, "discord_request", side_effect=lambda *a, **k: posted.append(a)):
+                patch.object(maa_daily, "discord_request", side_effect=lambda *a, **k: posted.append(a)), \
+                patch.object(maa_daily, "append_run_index"):
             maa_daily.report_lock_conflict({}, "t", "1", "am", datetime(2026, 11, 6, 8, 0, tzinfo=BEIJING))
         self.assertIn("Wado's MAA（自 07:58）正在用游戏", posted[0][3]["embeds"][0]["description"])

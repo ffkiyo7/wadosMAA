@@ -763,7 +763,7 @@ class ManualRunCardTests(unittest.TestCase):
                                "farming_drops": {"30012": 5}, "farming_fallback_stage": "SR-7"},
         ), patch.object(maa_daily, "attach_annihilation", side_effect=capture), patch.object(
             maa_daily, "run_lock", side_effect=AssertionError("must not take the run lock")
-        ):
+        ), patch.object(maa_daily, "append_run_index"):  # 拦在中途抛出时的 `crashed` 行（#74）
             try:
                 code = maa_daily.execute("now", manual_token)
             except RuntimeError as exc:
@@ -881,7 +881,9 @@ class ManualRunCardTests(unittest.TestCase):
             maa_daily, "discord_token", return_value="t"
         ), patch.object(maa_daily, "effective_plan", lambda at, phase: maa_common.normalize_plan({"stage": "1-7"})
         ), patch.object(maa_daily, "attach_annihilation", lambda plan, *a, **k: {**plan, "annihilation": True}
-        ), patch.object(maa_daily, "attach_sanity_yield", side_effect=capture):
+        ), patch.object(maa_daily, "attach_sanity_yield", side_effect=capture), patch.object(
+            maa_daily, "append_run_index"  # 拦在中途抛出时的 `crashed` 行（#74）
+        ):
             with self.assertRaisesRegex(RuntimeError, "stop-here"):
                 maa_daily.execute("now", token)
         plan = seen["plan"]

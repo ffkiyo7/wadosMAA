@@ -2566,7 +2566,7 @@ class LockConflictTests(unittest.TestCase):
         at = datetime(2026, 8, 8, 8, 0, tzinfo=BEIJING)
         with patch.object(maa_daily, "merge_last_run") as merge, patch.object(
             maa_daily, "discord_request"
-        ) as request:
+        ) as request, patch.object(maa_daily, "append_run_index"):
             maa_daily.report_lock_conflict({}, "token", "123", "am", at)
         record = merge.call_args.args[0]
         self.assertNotIn("status", record)
@@ -2591,8 +2591,101 @@ class LockConflictTests(unittest.TestCase):
         ) as report:
             self.assertEqual(maa_daily.execute("am"), 1)
         report.assert_called_once_with(
-            {"channel_id": "123"}, "token", "123", "am", at
+            {"channel_id": "123"}, "token", "123", "am", at, unittest.mock.ANY, unittest.mock.ANY
         )
+
+
+class UnstartedSessionIndexTests(unittest.TestCase):
+    """不变量 #74：没开跑的日常（锁冲突、崩溃）也在场次索引里留且只留一行。"""
+
+    AT = datetime(2026, 11, 28, 22, 0, 5, tzinfo=BEIJING)
+
+    def setUp(self) -> None:
+        isolate_stage_index(self)
+
+    def _conflict(self, phase: maa_common.Phase, marker: dict[str, Any] | None) -> list[dict[str, Any]]:
+        plan = maa_common.normalize_plan({"stage": "OS-9"})
+        with patch.object(maa_daily, "merge_last_run"), patch.object(maa_daily, "discord_request"), patch.object(
+            maa_daily.maa_notify, "notify"
+        ), patch.object(maa_daily, "run_lock_holder", return_value=marker), patch.object(
+            maa_daily, "now_beijing", return_value=self.AT
+        ), patch.object(maa_daily, "append_run_index") as index:
+            marks: dict[str, Any] = {}
+            maa_daily.report_lock_conflict({}, "", "", phase, self.AT, plan, marks)
+        self.assertTrue(marks["indexed"])
+        return [call.args[1] for call in index.call_args_list]
+
+    def test_a_lock_conflict_leaves_one_failed_row_naming_the_holder(self) -> None:
+        marker = {"holder": "copilot", "detail": "OS-EX-1", "since": "2026-11-28T21:40:00+08:00", "run_id": "x"}
+        rows = self._conflict("pm", marker)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["status"], row["failure"], row["phase"], row["stage"]), ("failed", "lock_conflict", "pm", "OS-9"))
+        self.assertIn("抄作业", row["detail"])
+        self.assertIn("21:40", row["detail"])
+        self.assertEqual(row["id"], "2026-11-28-pm-220005")
+        self.assertIsNone(row["progress"])
+
+    def test_the_same_session_already_running_writes_no_second_row(self) -> None:
+        marker = {"holder": "daily", "detail": "晚", "run_id": "2026-11-28-pm-220000"}
+        self.assertEqual(self._conflict("pm", marker), [])
+        # 手动场每次都是新的一场：别的手动场占着锁照样记一行。
+        self.assertEqual(len(self._conflict("now", {"holder": "daily", "run_id": "2026-11-28-now-215900"})), 1)
+
+    def _execute(self, *, fail_on: str, skip: bool = False) -> tuple[list[dict[str, Any]], BaseException | None]:
+        lock = unittest.mock.MagicMock()
+        lock.__enter__.return_value = True
+        lock.__exit__.return_value = False
+        caught: BaseException | None = None
+        boom = RuntimeError("磁盘满了")
+        with contextlib.ExitStack() as stack:
+            def stub(name: str, **kwargs: Any) -> unittest.mock.MagicMock:
+                if name == fail_on:
+                    kwargs = {**kwargs, "side_effect": boom}
+                return stack.enter_context(patch.object(maa_daily, name, **kwargs))
+
+            stub("now_beijing", return_value=self.AT)
+            stub("load_config", return_value={})
+            stub("load_json", return_value={})
+            stub("effective_plan", return_value=maa_common.normalize_plan({"stage": "OS-9"}))
+            stub("attach_annihilation", side_effect=lambda p, *_a, **_k: p)
+            stub("attach_sanity_yield", side_effect=lambda p, *_a, **_k: p)
+            stub("run_lock", return_value=lock)
+            stub("cleanup_run_files")
+            stub("atomic_write_json")
+            stub("should_skip", return_value=skip)
+            stub("discord_request")
+            stack.enter_context(patch.object(maa_daily.maa_notify, "notify"))
+            stack.enter_context(patch.object(maa_daily.RunProgressFile, "write"))
+            # 跳过那一场收尾时状态写不进去：第二次 merge_last_run 才抛。
+            if fail_on == "skip_finish":
+                stack.enter_context(patch.object(maa_daily, "merge_last_run", side_effect=[None, boom]))
+            else:
+                stub("merge_last_run")
+            index = stack.enter_context(patch.object(maa_daily, "append_run_index"))
+            try:
+                maa_daily.execute("pm")
+            except RuntimeError as exc:
+                caught = exc
+        return [call.args[1] for call in index.call_args_list], caught
+
+    def test_a_crash_after_the_lock_leaves_one_crashed_row_with_the_exception(self) -> None:
+        rows, caught = self._execute(fail_on="merge_last_run")
+        self.assertIsNotNone(caught)  # 照样抛出去，守护进程记非零退出码
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["status"], rows[0]["failure"]), ("failed", "crashed"))
+        self.assertEqual(rows[0]["detail"], "RuntimeError: 磁盘满了")
+        self.assertEqual(rows[0]["stage"], "OS-9")
+
+    def test_a_crash_before_the_lock_still_leaves_a_row(self) -> None:
+        rows, caught = self._execute(fail_on="load_config")
+        self.assertIsNotNone(caught)
+        self.assertEqual([(r["phase"], r["failure"], r["stage"]) for r in rows], [("pm", "crashed", "")])
+
+    def test_a_crash_after_the_row_was_written_adds_nothing(self) -> None:
+        rows, caught = self._execute(fail_on="skip_finish", skip=True)
+        self.assertIsNotNone(caught)
+        self.assertEqual([(r["status"], r["skip_reason"]) for r in rows], [("skipped", "plan")])
 
 
 class GameProbeTests(unittest.TestCase):

@@ -14,7 +14,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, TextIO, cast
+from typing import Any, Iterable, Mapping, TextIO, cast
 
 import maa_depot
 import maa_notify
@@ -2725,20 +2725,41 @@ def wait_for_update_holder(
     return clock() - start
 
 
+def same_session_running(marker: Mapping[str, Any] | None, phase: str, at: datetime) -> bool:
+    """占着 `run.lock` 的就是这一场定时场自己（被重复拉起）：那一场会写自己的索引行（#74）。"""
+    if phase not in AUTO_PHASES or not marker or marker.get("holder") != "daily":
+        return False
+    return str(marker.get("run_id") or "").startswith(f"{at.astimezone(BEIJING).date().isoformat()}-{phase}-")
+
+
 def report_lock_conflict(
     config: Config,
     token: str,
     channel_id: str,
     phase: Phase,
     attempted_at: datetime,
+    plan: Plan | None = None,
+    marks: dict[str, Any] | None = None,
 ) -> None:
-    """Make a rejected daily run visible without clobbering the active run."""
-    busy = lock_holder_text(run_lock_holder())
+    """Make a rejected daily run visible without clobbering the active run.
+
+    这一场没开跑也要在场次索引里留一行 `lock_conflict`（#74），只有占着锁的就是同一场时不写。
+    `marks` 是 `execute()` 的记账：记下「已写过索引」，后面状态写不进去抛出来时不再补 `crashed`。
+    """
+    if marks is not None:
+        marks["indexed"] = True
+    marker = run_lock_holder()
+    busy = lock_holder_text(marker)
     reason = (
         f"{busy}正在用游戏，本场没有启动游戏或执行任何任务"
         if busy
         else "run.lock 被另一场 MAA 占用，本场没有启动游戏或执行任何任务"
     )
+    if not same_session_running(marker, phase, attempted_at):
+        record_daily_run(
+            phase=phase, started=attempted_at, plan=plan or cast(Plan, {}), status="failed",
+            failure="lock_conflict", detail=reason,
+        )
     # Another runner may currently own last_run.status=running. Keep its state
     # intact and append conflict-specific observation fields instead.
     errors: list[str] = []
@@ -2915,12 +2936,14 @@ def record_daily_run(
     game_exits: int | None = None,
     fights: list[dict[str, Any]] | None = None,
     unindexed_drops: dict[str, int] | None = None,
+    detail: str | None = None,
 ) -> None:
     """一场日常结束，往 `runs/index.jsonl` 追加一行（#66）。永不抛。
 
     `fights` 是每块跑过的刷理智 `{stage, times, wiped}`（`fight_outcomes()`），没开打的场是
     空表；它是「代理失误暂停自动选」唯一的证据（#70）。`unindexed_drops` 是没记进库存的
-    认不出的掉落 `{名字: 数量}`，只在有的时候写这个键（#73）。
+    认不出的掉落 `{名字: 数量}`，只在有的时候写这个键（#73）。`detail` 是没开跑的场
+    （锁冲突、崩溃，#74）给人看的一句原因，只在有的时候写。
 
     `retries` / `restarts` / `game_exits` 拿不到就是 None；`window_fixes` / `rescue` 来自进度文件的说明计数。
     """
@@ -2951,6 +2974,8 @@ def record_daily_run(
         }
         if unindexed_drops:
             row["unindexed_drops"] = dict(unindexed_drops)
+        if detail:
+            row["detail"] = detail
     except Exception as exc:  # noqa: BLE001 — (c) 索引只是统计，拼不出来不能拖垮跑场（#66）
         print(f"场次索引没写成：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return
@@ -2980,6 +3005,27 @@ def execute(phase: Phase, manual_token: str = "") -> int:
                 if marks["progress"] is not None:
                     marks["progress"].finish("cancelled")
             return CANCEL_EXIT_CODE
+        except Exception as exc:  # noqa: BLE001 — (a) 进程顶层：先给这一场补一行索引，再原样抛（#74）
+            index_crash(phase, marks, exc)
+            raise
+
+
+def index_crash(phase: str, marks: dict[str, Any], exc: BaseException) -> None:
+    """`_execute()` 抛了异常、这一场还没写过索引：补一行 `failed` / `crashed`（#74）。永不抛。
+
+    守护进程拉起的子进程 stderr 进 /dev/null，这一行是异常原文唯一留下的地方。
+    """
+    if marks.get("indexed"):
+        return
+    detail = f"{type(exc).__name__}: {exc}"[:300]
+    record = marks.get("record")
+    if record is not None:
+        record("failed", failure="crashed", detail=detail)
+        return
+    record_daily_run(
+        phase=phase, started=now_beijing(), plan=cast(Plan, {}), status="failed",
+        failure="crashed", detail=detail,
+    )
 
 
 def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
@@ -3033,7 +3079,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         })
     with run_lock(blocking=False, holder="daily", detail=PHASE_LABELS[phase], run_id=run_id) as acquired:
         if not acquired:
-            report_lock_conflict(config, token, channel_id, phase, started)
+            report_lock_conflict(config, token, channel_id, phase, started, plan, marks)
             return 1
         marks["locked"] = True
         cleanup_run_files(int(config.get("retention_days", 14)), started)
