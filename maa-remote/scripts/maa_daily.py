@@ -2976,7 +2976,8 @@ def record_daily_run(
             "rescue": _rescue_kind(counts),
             "report": report,
             "progress": str(progress.path) if progress is not None else None,
-            "log": str(log_path) if log_path is not None else None,
+            # 没开游戏的场（跳过、你在玩、上游拒跑、开游戏前出错）没有日志：写 null，不指向不存在的文件。
+            "log": str(log_path) if log_path is not None and log_path.is_file() else None,
         }
         row.update(_optional_row_fields(phase, started, unindexed_drops, detail))
     except Exception as exc:  # noqa: BLE001 — (c) 索引只是统计，拼不出来不能拖垮跑场（#66）

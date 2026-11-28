@@ -1163,7 +1163,11 @@ class DiscordOptionalTests(unittest.TestCase):
             launch = stub(maa_playcover, "launch_game")
             stub(maa_playcover, "wait_for_game")
             stub(maa_playcover, "settle_game_window", return_value="")
-            run = stub(maa_daily, "run_maa_resilient", return_value=run_result)
+            def run_side_effect(_config: Any, log_path: Path, *_a: Any, **_k: Any) -> Any:
+                log_path.write_text("StartUp Start\n", encoding="utf-8")  # 真跑过的场有日志
+                return run_result
+
+            run = stub(maa_daily, "run_maa_resilient", side_effect=run_side_effect)
             stub(maa_daily, "capture_home_screenshot", return_value=(True, "", True, ""))
             close = stub(maa_playcover, "close_game", return_value=[])
             if progress_path is not None:
@@ -1236,6 +1240,24 @@ class DiscordOptionalTests(unittest.TestCase):
         self.assertTrue(row["progress"].endswith("2026-11-09-pm-220000.progress.json"))
         self.assertTrue(row["log"].endswith("2026-11-09-pm-220000.log"))
         self.assertEqual(row["duration_seconds"], 0)
+
+    def test_a_run_that_left_no_log_writes_null_instead_of_a_dead_path(self) -> None:
+        """跳过的场、开游戏前就停下的场没有日志：索引 `log` 写 null（11-21～23 晚场指向不存在的文件）。"""
+        started = datetime(2026, 11, 21, 22, 0, 7, tzinfo=BEIJING)
+        with tempfile.TemporaryDirectory() as raw, patch.object(maa_daily, "RUNS_DIR", Path(raw)):
+            missing = Path(raw) / "2026-11-21-pm-220007.log"
+            maa_daily.record_daily_run(
+                phase="pm", started=started, plan=maa_common.normalize_plan({"stage": "1-7"}),
+                status="skipped", log_path=missing, skip_reason="plan",
+            )
+            missing.write_text("StartUp Start\n", encoding="utf-8")
+            maa_daily.record_daily_run(
+                phase="pm", started=started, plan=maa_common.normalize_plan({"stage": "1-7"}),
+                status="success", log_path=missing,
+            )
+            rows = maa_common.read_run_index(Path(raw))
+        self.assertIsNone(rows[0]["log"])
+        self.assertEqual(rows[1]["log"], str(missing))
 
     def test_a_failed_run_is_indexed_with_its_cause_and_counts(self) -> None:
         result = self._execute(
