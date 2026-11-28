@@ -897,9 +897,9 @@ def fight_outcomes(lines: list[str], plan: Plan) -> list[dict[str, Any]]:
     """
     main, spare = farming_block_sections(lines, plan)
     outcomes: list[dict[str, Any]] = []
-    for sections, stage in (
-        (main, str(plan.get("stage") or "")),
-        (spare, str(plan.get("farming_fallback_stage") or "")),
+    for sections, stage, block in (
+        (main, str(plan.get("stage") or ""), FARMING_TASK_NAMES[0]),
+        (spare, str(plan.get("farming_fallback_stage") or ""), FARMING_TASK_NAMES[1]),
     ):
         if not sections:
             continue
@@ -912,8 +912,14 @@ def fight_outcomes(lines: list[str], plan: Plan) -> list[dict[str, Any]]:
             "wiped": bool(batches),
             "proxy_batches": batches,
             "refunded": refunded,
+            # 索引 `evidence` 用：这块叫什么、判它打空的那一行（最后一行带返还理智的掉落）。
+            "block": block,
+            "line": next((ln for ln in reversed(body) if _REFUND_LINE_RE.search(ln)), None),
         })
     return outcomes
+
+
+_REFUND_LINE_RE = re.compile(rf"Drops:.*\b{SANITY_REFUND_ITEM} [x×] \d+", re.I)
 
 
 def wiped_out_totals(outcomes: list[dict[str, Any]]) -> tuple[int, int]:
@@ -2937,7 +2943,96 @@ def report_manual_run_mismatch(
     )
 
 
-def daily_failure(
+# maa-cli 收尾汇总里一条任务链的结果行，例如 `[启动国服] 22:00:53 - 22:02:12 (1m 18s) Error`、
+# `[刷理智] 08:03:06 - Unfinished`（被掐掉）、`[基建换班] Unstarted`（2026-11-20 晚场、11-24 早场原文）。
+_SUMMARY_RESULT_RE = re.compile(
+    r"^\[([^\]]+)\](?: \d{2}:\d{2}:\d{2} -(?: \d{2}:\d{2}:\d{2} \([^)]*\))?)?"
+    r" (Completed|Error|Stopped|Unfinished|Unstarted)$"
+)
+# 没做完的任务块：报错、被停、开了头没收尾。没开始的（Unstarted）只是前面出事的后果，不算。
+FAILED_BLOCK_STATES = ("Error", "Stopped", "Unfinished")
+# 失败的场（索引 `failure`）给人看的一句开头；后面接任务块、那一行原文和返回码（`evidence`）。
+FAILURE_DETAIL = {
+    "startup": "开游戏前出错",
+    "upstream": "上游状态不对，没开游戏",
+    "offline": "游戏一直没登录上",
+    "game_exited": "游戏中途退出，重开后没能跑完",
+    "screen_lost": "游戏画面一直拿不到",
+    "timeout": "maa run 超时被停掉",
+    "proxy": "代理指挥失误，一次没打成",
+    "task_failed": "任务块没做完",
+    "not_home": "截图不在主页",
+    "cleanup": "关游戏出错",
+    "inventory": "掉落记账出错",
+    "unknown": "返回码不是 0，但没有任务块报错",
+}
+EVIDENCE_LINE_LIMIT = 300
+
+
+def task_blocks(lines: list[str]) -> list[dict[str, str]]:
+    """每个任务块的结果 `[{block, state, line}]`，顺序同任务链；`line` 是判它的那一行原文。
+
+    以 maa-cli 收尾汇总为准（块名是 `daily.toml` 的 `name`，如「刷理智」）；整份输出一个汇总行
+    都没有（maa-cli 被掐得来不及汇总）时退回流式段，块名是 MaaCore 任务类型（`Fight`），开了头
+    没收尾的记 `Unfinished`。同一块跑了几趟（重开、接着跑、补跑）合成一条：哪一趟 Completed 就算
+    Completed；否则取第一条没做完的（Error / Stopped / Unfinished）；都没开始就是 Unstarted。
+    """
+    found: list[dict[str, str]] = []
+    for raw in lines:
+        line = _clean_line(raw, EVIDENCE_LINE_LIMIT).strip()
+        match = _SUMMARY_RESULT_RE.match(line)
+        if match:
+            found.append({"block": match.group(1), "state": match.group(2), "line": line})
+    streamed = not found
+    if streamed:
+        found = _stream_blocks(lines)
+    merged: dict[str, dict[str, str]] = {}
+    for index, item in enumerate(found):
+        # 流式段里剿灭和两块刷理智都叫 `Fight`，分不清是哪块就不合并。
+        key = f"{item['block']}#{index}" if streamed and item["block"] not in _UNAMBIGUOUS_TASK_TYPES else item["block"]
+        kept = merged.setdefault(key, item)
+        if kept["state"] == "Completed":
+            continue
+        if item["state"] == "Completed" or kept["state"] == "Unstarted":
+            merged[key] = item
+    return list(merged.values())
+
+
+def _stream_blocks(lines: list[str]) -> list[dict[str, str]]:
+    """没有收尾汇总时按流式 `<Task> Start` … `<Task> Completed|Error|Stopped` 认任务块。"""
+    found: list[dict[str, str]] = []
+    for raw in lines:
+        line = raw.strip()
+        event = _TASK_EVENT_RE.fullmatch(line)
+        if not event:
+            continue
+        if event.group(2) == "Start":
+            found.append({"block": event.group(1), "state": "Unfinished", "line": line})
+        elif found and found[-1]["block"] == event.group(1) and found[-1]["state"] == "Unfinished":
+            found[-1] = {"block": event.group(1), "state": event.group(2), "line": line}
+    return found
+
+
+def failed_blocks(lines: list[str]) -> list[dict[str, str]]:
+    """没做完的任务块（`task_blocks()` 里 Error / Stopped / Unfinished 的），顺序同任务链。"""
+    return [item for item in task_blocks(lines) if item["state"] in FAILED_BLOCK_STATES]
+
+
+def _line_with(lines: list[str], marker: str, *, prefix: str = "") -> str | None:
+    """含 `marker`（且以 `prefix` 开头）的第一行原文，截到 `EVIDENCE_LINE_LIMIT`；没有是 None。"""
+    for raw in lines:
+        line = raw.strip()
+        if marker in line and line.startswith(prefix):
+            return _clean_line(line, EVIDENCE_LINE_LIMIT)
+    return None
+
+
+def daily_failure(**facts: Any) -> str:
+    """一场日常没成功的主因（场次索引 `failure`，#66）。判据和证据只有 `daily_verdict()` 一份。"""
+    return daily_verdict(**facts)[0]
+
+
+def daily_verdict(
     *,
     startup_error: str,
     offline_gave_up: bool,
@@ -2949,29 +3044,91 @@ def daily_failure(
     cleanup_errors: list[str],
     inventory_error: str,
     game_exit_gave_up: bool = False,
-) -> str:
-    """一场日常没成功的主因（场次索引 `failure`，#66）：按下面的先后取第一条。"""
-    if startup_error:
-        return "startup"
-    if offline_gave_up:
-        return "offline"
-    if game_exit_gave_up:
-        return "game_exited"
-    if connect_gave_up:
-        return "screen_lost"
-    if timed_out:
-        return "timeout"
-    if proxy_batches:
-        return "proxy"
-    if return_code != 0:
-        return "task_failed"
-    if home_verified is False:
-        return "not_home"
-    if cleanup_errors:
-        return "cleanup"
-    if inventory_error:
-        return "inventory"
-    return "unknown"
+    lines: list[str] | None = None,
+    fights: list[dict[str, Any]] | None = None,
+    home_verify_detail: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """一场日常没成功的主因和所依据的证据 `(failure, evidence)`，按下面的先后取第一条（#76）。
+
+    `evidence` = `{block, line, return_code}`：任务块名（收尾汇总的 `[名字]`；整场性质的判据是
+    None）、判它的那一行原文、本场返回码；`task_failed` 另带 `blocks`（所有没做完的块）。证据只认
+    能定位到的东西：`task_failed` 必须定位到没做完的任务块（`failed_blocks()`），返回码非零却一块
+    都定位不到就记 `unknown`，证据是返回码和最后一行输出。`lines` 是本场全部输出（stdout + stderr，
+    含重开、补跑那几趟）。
+    """
+    text, blocks, first, running, wiped, last = _verdict_context(lines, fights)
+    rules: tuple[tuple[str, bool, Callable[[], tuple[str | None, str | None]]], ...] = (
+        ("startup", bool(startup_error), lambda: (None, startup_error[:EVIDENCE_LINE_LIMIT])),
+        ("offline", offline_gave_up, lambda: ("启动国服", _line_with(text, OFFLINE_GAVE_UP))),
+        ("game_exited", game_exit_gave_up, lambda: (
+            running.get("block"), _line_with(text, "", prefix=f"{GAME_EXITED_NOTE}（"),
+        )),
+        ("screen_lost", connect_gave_up, lambda: (None, _line_with(text, CONNECT_GAVE_UP))),
+        ("timeout", timed_out, lambda: (running.get("block"), _line_with(text, "maa run 超时"))),
+        ("proxy", bool(proxy_batches), lambda: (wiped.get("block"), wiped.get("line"))),
+        ("task_failed", return_code != 0 and bool(blocks), lambda: (first["block"], first["line"])),
+        ("unknown", return_code != 0, lambda: (None, last)),
+        ("not_home", home_verified is False, lambda: (None, home_verify_detail or None)),
+        ("cleanup", bool(cleanup_errors), lambda: (None, "；".join(cleanup_errors)[:EVIDENCE_LINE_LIMIT])),
+        ("inventory", bool(inventory_error), lambda: (None, inventory_error[:EVIDENCE_LINE_LIMIT])),
+    )
+    failure, pick = next(
+        ((name, evidence) for name, hit, evidence in rules if hit), ("unknown", lambda: (None, last))
+    )
+    block, line = pick()
+    evidence: dict[str, Any] = {"block": block, "line": line, "return_code": return_code}
+    if failure == "task_failed":
+        evidence["blocks"] = [item["block"] for item in blocks]
+    return failure, evidence
+
+
+def _verdict_context(
+    lines: list[str] | None, fights: list[dict[str, Any]] | None
+) -> tuple[list[str], list[dict[str, str]], dict[str, str], dict[str, str], dict[str, Any], str | None]:
+    """`daily_verdict()` 要的几样：非空行、没做完的块、第一块、开了头没收尾的那块、打空的刷理智、最后一行。"""
+    text = [line for line in (lines or []) if line.strip()]
+    blocks = failed_blocks(text)
+    first = blocks[0] if blocks else {}
+    running = next((item for item in blocks if item["state"] == "Unfinished"), first)
+    wiped = next((item for item in fights or [] if item.get("wiped")), {})
+    last = _clean_line(text[-1], EVIDENCE_LINE_LIMIT) if text else None
+    return text, blocks, first, running, wiped, last
+
+
+def failure_detail(failure: str, evidence: Mapping[str, Any]) -> str:
+    """索引 `detail`：给人看的一句——主因、哪个任务块、那一行原文、返回码。"""
+    parts = [FAILURE_DETAIL.get(failure, failure)]
+    if evidence.get("block"):
+        parts.append(f"任务块「{evidence['block']}」")
+    if evidence.get("line"):
+        parts.append(str(evidence["line"]))
+    others = [name for name in evidence.get("blocks") or [] if name != evidence.get("block")]
+    if others:
+        parts.append(f"没做完的还有：{'、'.join(others)}")
+    if evidence.get("return_code") not in (None, 0):
+        parts.append(f"返回码 {evidence['return_code']}")
+    return "；".join(parts)
+
+
+def failure_fields(
+    status: str, stdout_lines: list[str], stderr_lines: list[str], **facts: Any
+) -> dict[str, Any]:
+    """失败的场写进索引的 `failure` / `evidence` / `detail`（#76）；没失败的场一个都不写。"""
+    if status != "failed":
+        return {}
+    failure, evidence = daily_verdict(
+        offline_gave_up=any(OFFLINE_GAVE_UP in line for line in stderr_lines),
+        connect_gave_up=any(CONNECT_GAVE_UP in line for line in stderr_lines),
+        lines=stdout_lines + stderr_lines,
+        **facts,
+    )
+    return {"failure": failure, "evidence": evidence, "detail": failure_detail(failure, evidence)}
+
+
+def unstarted_evidence(failure: str, line: str) -> dict[str, Any]:
+    """开游戏之前就停下的失败（上游拒跑）写进索引的 `failure` / `evidence` / `detail`。"""
+    evidence = {"block": None, "line": line[:EVIDENCE_LINE_LIMIT] or None, "return_code": None}
+    return {"failure": failure, "evidence": evidence, "detail": failure_detail(failure, evidence)}
 
 
 def _rescue_kind(counts: dict[str, int] | None) -> str | None:
@@ -3001,6 +3158,7 @@ def record_daily_run(
     unindexed_drops: dict[str, int] | None = None,
     detail: str | None = None,
     skip_change: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
 ) -> None:
     """一场日常结束，往 `runs/index.jsonl` 追加一行（#66）。永不抛。
 
@@ -3009,6 +3167,8 @@ def record_daily_run(
     认不出的掉落 `{名字: 数量}`，只在有的时候写这个键（#73）。`detail` 是给人看的一句原因
     （没开跑的场 #74；计划里跳过的场写何时由哪个入口设的），只在有的时候写。`skip_change`
     是计划里跳过的场指向的那条操作记录 `{at, entry}`，找不到是 null（只有这种场写这个键）。
+    `evidence` 是失败的场判成这个 `failure` 所依据的 `{block, line, return_code}`（`daily_verdict()`，
+    #76），只在有的时候写。
 
     `retries` / `restarts` / `game_exits` 拿不到就是 None；`window_fixes` / `rescue` 来自进度文件的说明计数。
     """
@@ -3038,7 +3198,7 @@ def record_daily_run(
             # 没开游戏的场（跳过、你在玩、上游拒跑、开游戏前出错）没有日志：写 null，不指向不存在的文件。
             "log": str(log_path) if log_path is not None and log_path.is_file() else None,
         }
-        row.update(_optional_row_fields(phase, started, unindexed_drops, detail))
+        row.update(_optional_row_fields(phase, started, unindexed_drops, detail, evidence))
         row.update(_skip_change_field(status, skip_reason, skip_change))
     except Exception as exc:  # noqa: BLE001 — (c) 索引只是统计，拼不出来不能拖垮跑场（#66）
         print(f"场次索引没写成：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
@@ -3056,14 +3216,20 @@ def _skip_change_field(
 
 
 def _optional_row_fields(
-    phase: str, started: datetime, unindexed_drops: dict[str, int] | None, detail: str | None
+    phase: str,
+    started: datetime,
+    unindexed_drops: dict[str, int] | None,
+    detail: str | None,
+    evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """日常索引行里只在有的时候才写的键（`unindexed_drops` #73、`detail` / `plan_card` #74）。"""
+    """日常索引行里只在有的时候才写的键（`unindexed_drops` #73、`detail` / `plan_card` #74、`evidence` #76）。"""
     extra: dict[str, Any] = {}
     if unindexed_drops:
         extra["unindexed_drops"] = dict(unindexed_drops)
     if detail:
         extra["detail"] = detail
+    if evidence:
+        extra["evidence"] = dict(evidence)
     if phase in AUTO_PHASES:
         # 计划卡出错时日常照跑：留下它的结果，事后才分得清「跑法异常」是不是它带来的。
         extra["plan_card"] = plan_card_result(phase, started.astimezone(BEIJING).date().isoformat())
@@ -3237,7 +3403,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         # 自动场和手动场都查；其余（不新鲜、上游有新版）只显示，不挡跑。
         blocked = upstream_hard_block(config)
         if blocked:
-            record("failed", failure="upstream", retries=0, restarts=0)
+            record("failed", retries=0, restarts=0, **unstarted_evidence("upstream", blocked))
             report_upstream_block(token, channel_id, phase, blocked, now_beijing(), run_id=run_id)
             progress.finish("failed")
             return 1
@@ -3248,7 +3414,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         if phase in AUTO_PHASES:
             online, probe_detail = maa_playcover.game_is_online(config)
             if online:
-                record("skipped", skip_reason="game_busy", retries=0, restarts=0)
+                record("skipped", skip_reason="game_busy", retries=0, restarts=0, detail=probe_detail or None)
                 report_game_busy(
                     config, token, channel_id, phase, probe_detail, now_beijing()
                 )
@@ -3621,17 +3787,12 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         record(
             finished["status"],
             report=finished["report"],
-            failure=daily_failure(
-                startup_error=startup_error,
-                offline_gave_up=any(OFFLINE_GAVE_UP in line for line in stderr_lines),
-                connect_gave_up=any(CONNECT_GAVE_UP in line for line in stderr_lines),
-                timed_out=bool(progress.counts.get("timeout")),
-                proxy_batches=proxy_batches,
-                return_code=return_code,
-                home_verified=home_verified,
-                cleanup_errors=cleanup_errors,
-                inventory_error=inventory_error,
-                game_exit_gave_up=game_exit_gave_up,
+            **failure_fields(
+                finished["status"], stdout_lines, stderr_lines, startup_error=startup_error,
+                timed_out=bool(progress.counts.get("timeout")), proxy_batches=proxy_batches,
+                return_code=return_code, home_verified=home_verified, home_verify_detail=home_verify_detail,
+                cleanup_errors=cleanup_errors, inventory_error=inventory_error,
+                game_exit_gave_up=game_exit_gave_up, fights=fights,
             ),
             retries=connect_retries,
             restarts=offline_retries,

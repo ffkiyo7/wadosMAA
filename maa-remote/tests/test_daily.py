@@ -1265,8 +1265,13 @@ class DiscordOptionalTests(unittest.TestCase):
         )
         self.assertEqual(result.finished["status"], "failed")
         row = result.index[-1]
-        self.assertEqual((row["status"], row["failure"]), ("failed", "task_failed"))
+        # 返回码 1 却没有一个任务块报错：定位不到就不说是哪块没做完（#76）。
+        self.assertEqual((row["status"], row["failure"]), ("failed", "unknown"))
+        self.assertEqual(row["evidence"], {"block": None, "line": "游戏画面没拿到", "return_code": 1})
         self.assertEqual((row["retries"], row["restarts"]), (2, 1))
+        success = self._execute({}).index[-1]
+        self.assertNotIn("evidence", success)
+        self.assertNotIn("detail", success)
 
     def test_a_dead_outlet_never_patches_progress(self) -> None:
         self.assertIsNone(maa_daily.notify("", "POST", "/channels/1/messages", {}, what="x"))
@@ -2190,6 +2195,147 @@ class ProxyWipeFallbackTests(DailyExecuteHarness, unittest.TestCase):
         )
         self.assertEqual(result.calls, ["salvage"])
         self.assertEqual(result.code, maa_daily.CANCEL_EXIT_CODE)
+
+
+# 2026-11-20 22:00 晚场的真实日志（`runs/2026-11-20-pm.log` 第 3 行起，一字不改）：每条任务链都 Error。
+# 旧索引只记 `task_failed`，看不出是登录那一步就没过、后面全跟着错。
+REAL_1120_PM_LOG = [
+    "Updating hot update files...",
+    "Hot update completed successfully",
+    "Detected connection with PlayTools",
+    "Using platform diff resource: iOS",
+    "Game is already running!",
+    "StartUp Start",
+    "StartUp Error",
+    "Fight Start",
+    "Fight Error",
+    "Infrast Start",
+    "Infrast Error",
+    "Recruit Start",
+    "Recruit Error",
+    "Mall Start",
+    "Mall Error",
+    "Award Start",
+    "Award Error",
+    "Custom Start",
+    "Custom Error",
+    "AllTasksCompleted",
+    "Summary",
+    "----------------------------------------",
+    "Error: Some error occurred during running task!",
+    "[启动国服] 22:00:53 - 22:02:12 (1m 18s) Error",
+    "----------------------------------------",
+    "[刷理智] 22:02:13 - 22:02:17 (4s) Error",
+    "----------------------------------------",
+    "[基建换班] 22:02:17 - 22:02:32 (14s) Error",
+    "----------------------------------------",
+    "[公开招募] 22:02:33 - 22:02:47 (14s) Error",
+    "----------------------------------------",
+    "[信用商店] 22:02:48 - 22:03:20 (31s) Error",
+    "----------------------------------------",
+    "[领取奖励] 22:03:20 - 22:03:36 (15s) Error",
+    "----------------------------------------",
+    "[返回主界面] 22:03:36 - 22:03:50 (13s) Error",
+]
+
+
+class FailureEvidenceTests(DailyExecuteHarness, unittest.TestCase):
+    """不变量 #76：失败的场只按能定位到的证据判，判据和证据（任务块、那一行、返回码）都进索引。"""
+
+    def setUp(self) -> None:
+        isolate_stage_index(self)
+
+    def _verdict(self, lines: list[str], **facts: Any) -> tuple[str, dict[str, Any]]:
+        base: dict[str, Any] = dict(
+            startup_error="", offline_gave_up=False, connect_gave_up=False, timed_out=False,
+            proxy_batches=0, return_code=1, home_verified=True, cleanup_errors=[], inventory_error="",
+        )
+        return maa_daily.daily_verdict(**{**base, **facts, "lines": lines})
+
+    def test_the_real_1120_evening_names_the_login_block_first(self) -> None:
+        failure, evidence = self._verdict(REAL_1120_PM_LOG)
+        self.assertEqual(failure, "task_failed")
+        self.assertEqual(evidence["block"], "启动国服")
+        self.assertEqual(evidence["line"], "[启动国服] 22:00:53 - 22:02:12 (1m 18s) Error")
+        self.assertEqual(evidence["return_code"], 1)
+        self.assertEqual(
+            evidence["blocks"], ["启动国服", "刷理智", "基建换班", "公开招募", "信用商店", "领取奖励", "返回主界面"]
+        )
+        detail = maa_daily.failure_detail(failure, evidence)
+        self.assertTrue(detail.startswith("任务块没做完；任务块「启动国服」；[启动国服] 22:00:53"))
+        self.assertIn("没做完的还有：刷理智、基建换班", detail)
+        self.assertTrue(detail.endswith("返回码 1"))
+
+    def test_a_block_that_completed_on_a_later_attempt_is_not_blamed(self) -> None:
+        # 连接失败重开：第一趟全 Error，第二趟全做完了；只剩第二趟的 [刷理智] 报错。
+        second = [line.replace(") Error", ") Completed") for line in REAL_1120_PM_LOG]
+        second = [line.replace("[刷理智] 22:02:13 - 22:02:17 (4s) Completed", "[刷理智] 22:10:00 - 22:10:04 (4s) Error")
+                  for line in second]
+        failure, evidence = self._verdict(REAL_1120_PM_LOG + second)
+        self.assertEqual((failure, evidence["block"]), ("task_failed", "刷理智"))
+        self.assertEqual(evidence["blocks"], ["刷理智"])
+        self.assertEqual(evidence["line"], "[刷理智] 22:02:13 - 22:02:17 (4s) Error")
+
+    def test_unstarted_blocks_are_consequences_not_causes(self) -> None:
+        # 11-24 早场熔断后：[刷理智] 没收尾，后面都没开始；没补跑（预算不够）也没打空时记在刷理智头上。
+        stderr = ["连续 2 批代理指挥失误，理智全额返还、一关没打成，已中止 maa run，避免空转到超时。"]
+        failure, evidence = self._verdict(REAL_1124_AM_LOG + stderr, return_code=maa_daily.PROXY_BREAK_CODE)
+        self.assertEqual((failure, evidence["block"]), ("task_failed", "刷理智"))
+        self.assertEqual(evidence["line"], "[刷理智] 08:03:06 - Unfinished")
+        self.assertEqual(evidence["blocks"], ["刷理智"])
+
+    def test_without_a_summary_the_stream_still_names_the_block(self) -> None:
+        stream = REAL_1124_AM_LOG[: REAL_1124_AM_LOG.index("Summary")]
+        self.assertEqual(maa_daily.failed_blocks(stream), [
+            {"block": "Fight", "state": "Unfinished", "line": "Fight Start"},
+        ])
+
+    def test_timeout_and_game_exit_name_the_block_that_was_running(self) -> None:
+        timeout_line = "maa run 超时，已终止；可能是客户端更新、登录提示或识别流程卡住。"
+        failure, evidence = self._verdict(REAL_1124_AM_LOG + [timeout_line], return_code=124, timed_out=True)
+        self.assertEqual((failure, evidence["block"], evidence["line"]), ("timeout", "刷理智", timeout_line))
+        exited = "游戏中途退出（08:05:00 发现，旧 PID 1 / 新 PID 无），MaaCore 不会重连，已停掉 maa run。没有崩溃报告。"
+        failure, evidence = self._verdict(
+            REAL_1124_AM_LOG + [exited, "游戏中途退出，已重开 1 次，不再重开。"],
+            return_code=maa_daily.GAME_EXITED_CODE, game_exit_gave_up=True,
+        )
+        self.assertEqual((failure, evidence["block"], evidence["line"]), ("game_exited", "刷理智", exited))
+
+    def test_whole_run_causes_carry_their_own_line(self) -> None:
+        cases = [
+            ({"startup_error": "RuntimeError: 游戏没装"}, "startup", None, "RuntimeError: 游戏没装"),
+            ({"offline_gave_up": True}, "offline", "启动国服", f"游戏没登录上（获取网络配置失败），重启游戏 2 次{maa_daily.OFFLINE_GAVE_UP}。"),
+            ({"connect_gave_up": True}, "screen_lost", None, f"游戏连接失败（ScreencapFailed），重试 2 次{maa_daily.CONNECT_GAVE_UP}。"),
+            ({"return_code": 0, "home_verified": False, "home_verify_detail": "识别到 1/9 个主页标识"},
+             "not_home", None, "识别到 1/9 个主页标识"),
+            ({"return_code": 0, "cleanup_errors": ["游戏进程没退出"]}, "cleanup", None, "游戏进程没退出"),
+            ({"return_code": 0, "inventory_error": "OSError: 磁盘满了"}, "inventory", None, "OSError: 磁盘满了"),
+        ]
+        notes = [case[3] for case in cases[1:3]]
+        for facts, cause, block, line in cases:
+            with self.subTest(cause=cause):
+                failure, evidence = self._verdict(notes, **facts)
+                self.assertEqual((failure, evidence["block"], evidence["line"]), (cause, block, line))
+
+    def test_a_wiped_block_is_named_with_its_refund_line(self) -> None:
+        result = self._execute(
+            (maa_daily.PROXY_BREAK_CODE, REAL_1124_AM_LOG, ["连续 2 批代理指挥失误"], 0, 0)
+        )
+        row = result.index[-1]
+        self.assertEqual(row["failure"], "proxy")
+        self.assertEqual(row["evidence"], {"block": "刷理智", "line": "total drops: 理智 × 84", "return_code": 0})
+        self.assertEqual(row["detail"], "代理指挥失误，一次没打成；任务块「刷理智」；total drops: 理智 × 84")
+        self.assertNotIn("block", row["fights"][0])  # `fights` 的字段不变
+
+    def test_a_task_failure_row_names_the_block_end_to_end(self) -> None:
+        result = self._execute(
+            (1, REAL_1120_PM_LOG, [], 0, 0), plan=self._plan(farming_fallback_stage=""),
+            fallback=(None, [], []),
+        )
+        row = result.index[-1]
+        self.assertEqual((row["status"], row["failure"]), ("failed", "task_failed"))
+        self.assertEqual(row["evidence"]["block"], "启动国服")
+        self.assertIn("任务块「启动国服」", row["detail"])
 
 
 # 2026-11-28 08:00 早场的真实日志（节选 Summary 段，一字不改）：游戏里全做完了，掉落里有 MaaCore

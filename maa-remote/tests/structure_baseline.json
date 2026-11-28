@@ -118,7 +118,7 @@
       "maa_copilot_worker.cmd_search": {"complexity": 21, "lines": 109},
       "maa_daemon.run_forever": {"complexity": 32, "lines": 136},
       "maa_daily.RunProgressFile._compute": {"complexity": 43, "lines": 65},
-      "maa_daily._execute": {"complexity": 108, "lines": 529},
+      "maa_daily._execute": {"complexity": 107, "lines": 524},
       "maa_daily._parse_drop_items": {"complexity": 17, "lines": 31},
       "maa_daily._task_state": {"complexity": 22, "lines": 23},
       "maa_daily.extract_summary": {"complexity": 80, "lines": 164},

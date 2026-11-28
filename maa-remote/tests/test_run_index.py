@@ -171,7 +171,9 @@ class FailureCauseTests(unittest.TestCase):
             ({"connect_gave_up": True, "return_code": 1}, "screen_lost"),
             ({"timed_out": True, "return_code": 1}, "timeout"),
             ({"proxy_batches": 2}, "proxy"),
-            ({"return_code": 1}, "task_failed"),
+            # task_failed 必须定位到没做完的任务块（#76）；定位不到只有返回码就是 unknown。
+            ({"return_code": 1, "lines": ["[刷理智] 22:02:13 - 22:02:17 (4s) Error"]}, "task_failed"),
+            ({"return_code": 1}, "unknown"),
             ({"home_verified": False}, "not_home"),
             ({"cleanup_errors": ["x"]}, "cleanup"),
             ({"inventory_error": "x"}, "inventory"),
