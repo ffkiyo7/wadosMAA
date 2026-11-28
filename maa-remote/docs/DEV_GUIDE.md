@@ -68,7 +68,7 @@
 |---|---|
 | 每个定时场都在 `runs/index.jsonl` 留一行，含错过、锁冲突、计划卡失败、跳过 | 已做到（#74）：没开跑的场记 `failed` + `missed` / `lock_conflict` / `plan_card` / `crashed`，守护进程补记错过 |
 | 失败分类只有一套判据，战报、索引、熔断、补跑共用 | 已做到：代理失误按块判（#69），掉落记账只有真异常才算 `inventory`（#73），其余失败由 `daily_verdict()` 一份判、证据随索引行写下（#76）；盘点见下表 |
-| 按场次 id 能找到全部证据：索引行、日志、战报、截图、当时的计划 | 待办：产物都以 `run_id` 命名，但没有一键打包命令 |
+| 按场次 id 能找到全部证据：索引行、日志、战报、截图、当时的计划 | 已做到：`tools/evidence_pack.py` 一键打包（只读、脱敏），用法见 §9 |
 | 写原始结构化数据，优先于事后用正则还原 | maa-cli 输出是有损翻译；以后可评估让 maa-cli 直接输出回调 JSONL |
 
 **失败判据盘点**（2026-11-28）。规则：判据只认能定位到具体任务块的证据（maa-cli 收尾汇总的结果行、按块切出的输出段）或结构化证据（返回码、我们自己写的说明行、异常、探测结果）；判成什么、依据哪一块哪一行，写进索引行的 `evidence` / `detail`（#76）。
@@ -771,9 +771,14 @@ python3 scripts/maa_daemon.py --once                  # 调度器只走一个 ti
 python3 tools/structure.py                                    # 只读：现状和白名单比，打印每类问题
 python3 tools/structure.py --baseline                         # 打印按现状算的白名单（不落盘）
 python3 tools/health_report.py --home ~/.wados-maa [--days 30] [--json]
+python3 tools/evidence_pack.py --home ~/.wados-maa 2026-11-28-am-080001 [--out <目录>] [--margin 5]
 ```
 
 健康报告只读（不写文件、不联网、不碰 `run.lock`）：四类白名单剩几条、最近一次缩小和层表 / 豁免表最近一次改动的提交、运维脚本写哪些文件；最近 N 天的场次成功率（成功 /（成功 + 失败 + 取消），跳过单列）、失败分布、代理失误的关；fix /（feat + fix + refactor）按目录分。默认 Markdown，可以直接贴进 HANDOFF。没开跑的定时场（#74：错过、锁冲突、计划卡、崩溃）记成失败、计入分母，另列一行；计划卡没跑成、日常照跑的场单独计数。#74 上线前的场不补，那段成功率偏高。
+
+证据包（`tools/evidence_pack.py`，§0.6 原则一）也只读：参数是索引行的 `id`，只给「日期-场次」（如 `2026-11-28-am`）时那天那一场的行全取；找不到返回 1。输出一个 zip，**默认放 `~/Downloads`**（`--out` 指到运行根目录或 `~/.hermes` 下面直接拒绝，返回 2）。每场一个目录：索引行、`runs/<id>*` 全部产物（战报、进度、maa-cli 日志、计划快照 `runs/<id>.json`、主页截图、补跑 / 后备关日志）、`skip_log.jsonl` 里同日同场的行、`last_run.json`（还是这一场时）、MaaCore `asst.log` / `asst.bak.log`（`~/Library/Application Support/com.loong.maa/debug/`，按本机时间截 `started_at` ～ `finished_at` 前后各 `--margin` 分钟）、同时间窗里 `debug/<子目录>/` 的截图（最多 40 张）；共用的 `config.json`、`daemon/scheduler.json`、`depot.json`、`upstream.json`、`plan.json` 是**打包时的现状**（没有历史版本），守护进程日志不带时间戳、整份收（超过 1 MB 收末尾 3000 行）。`MANIFEST.md` / `manifest.json` 写每个文件的来源、大小、截取范围，缺了什么、为什么（跳过的场、补记的没开跑场、索引字段是 null、已被清理）。
+
+脱敏：`daemon/secrets.json`、`tls/`、配对二维码和配对文本、cloudflared 配置、`hg_token.txt` / `skland.json`、`daemon.json` 一律不收；JSON 里名字像密钥的字段（`token` / `secret` / `*_key` / `channel_id` 等）换成 `***已掩码***`（`depot.json` 的键是物品 id，例外）；所有文本再按已知密钥原文（从上述文件读出来，只在内存里比对）和常见形状（Bearer、PEM 私钥、Bark 地址、`token=`）清洗；打包前再查一遍，还有已知密钥原文就拒绝输出（返回 3）。
 
 ### CI（GitHub Actions）
 仓库根 `.github/workflows/tests.yml`：push 到 `main` 和 PR、且动了 `maa-remote/**` 才跑，`runs-on: macos-latest`。**unittest**：Python 3.11 / 3.12，每个版本runner HOME 和 `HOME="$(mktemp -d)"` 各跑一遍；**lint**：ruff + pyright（`pip install uv==<版本>`）。action 钉 commit SHA（行尾注释写 tag）。CI 上没有 PyYAML、Hermes venv、PlayCover、maa-cli：`needs_yaml` 的用例 skip，新用例不许因缺本机资源而红。本地模拟 CI：干净 HOME + `TZ=UTC`，discover 前把`_isolation.yaml_python` 换成 `lambda: None`，应是 `OK (skipped=10)`。推 `.github/workflows/` 要 token 带 `workflow` scope。

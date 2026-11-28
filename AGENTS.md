@@ -28,6 +28,7 @@
 - §8 的不变量不能破坏。
 - 结构护栏（`tests/test_structure.py`，DEV_GUIDE §9）：`scripts/` 的新模块先在 `tools/structure.py` 的层表 `LAYERS` 里定层。白名单 `tests/structure_baseline.json` 只减不增，新违规改代码、别加白名单；层表和豁免表要用户放行才能改。
 - 只读健康报告（护栏余量、近 30 天成功率和失败分布、fix 占比）：在 `maa-remote/` 里跑 `python3 tools/health_report.py --home ~/.wados-maa`。
+- 按场次打包证据（只读、脱敏，默认输出到 `~/Downloads`）：在 `maa-remote/` 里跑 `python3 tools/evidence_pack.py --home ~/.wados-maa <场次id>`（如 `2026-11-28-am-080001`，或 `2026-11-28-am` 取那天那一场全部）。包里 `MANIFEST.md` 写明来源和缺了什么。
 - 运行根目录按 `WADOS_MAA_HOME` → `HERMES_HOME` → `~/.wados-maa` 解析（`maa_common.resolve_home()`）。代码里仍叫 `HERMES_HOME` 的常量是同一个目录的旧名字。
 - 守护进程跑 6 条内置任务（北京时间，不再有 UTC cron）：早晚计划卡、早晚日常、04:30 仓库对表（`depot_enabled`，默认关）、每 15 分钟活动监控。早晚场时间以 `config.json` 的 `session_schedule` 为准，查看用 `python3 ~/.wados-maa/scripts/maa_action.py schedule show`。
 - 通知走 Bark（`maa_notify.py` + `barkcrypt` 加密）。Discord 代码还在，但线上没有 token，所有 Discord 出口都会跳过（#63）。
