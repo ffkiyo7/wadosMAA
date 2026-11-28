@@ -48,6 +48,7 @@ from maa_common import (
     PlanFile,
     PlanPhase,
     SessionOverride,
+    action_entry,
     action_source,
     atomic_write_json,
     check_schema,
@@ -66,6 +67,7 @@ from maa_common import (
     normalize_plan,
     now_beijing,
     plan_stage_label,
+    record_skip_change,
     require_executable,
     retire_discord_components,
     session_label,
@@ -338,6 +340,9 @@ def skip_today(value: str, phase: str) -> tuple[bool, str]:
         return _reject_phase(phase)
     was_running = is_run_locked()
     plan = _save_override(phase, "skip", value == "on")
+    # `plan.json` 每天被覆盖：谁、什么时候、从哪个入口设的跳过另记一行，被跳过的那一场
+    # 的索引行据此写 `detail`（`maa_daily`）。写不进去不挡跳过。
+    record_skip_change(phase, value == "on", at=now_beijing(), entry=action_entry())
     return done("skip_set", _confirmation(plan, was_running, phase))
 
 

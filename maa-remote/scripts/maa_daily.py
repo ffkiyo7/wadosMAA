@@ -14,7 +14,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Mapping, TextIO, cast
+from typing import Any, Callable, Iterable, Mapping, TextIO, cast
 
 import maa_depot
 import maa_notify
@@ -63,6 +63,7 @@ from maa_common import (
     plan_stage_label,
     report_game_busy as common_report_game_busy,
     require_executable,
+    skip_detail,
     lock_holder_text,
     run_lock,
     run_lock_holder,
@@ -2690,6 +2691,49 @@ def send_direct_failure(
     )
 
 
+def report_plan_skip(
+    token: str,
+    channel_id: str,
+    phase: Phase,
+    started: datetime,
+    run_id: str,
+    record: Callable[..., None],
+) -> None:
+    """计划里跳过了本场：发灰卡、推送，写索引行（带何时由哪个入口设的跳过）。"""
+    notify(
+        token,
+        "POST",
+        f"/channels/{channel_id}/messages",
+        {
+            "embeds": [
+                {
+                    "title": f"⏭️ MAA 日常·{PHASE_LABELS[phase]}已跳过",
+                    "description": "计划卡上把**本场**设成了跳过；未启动游戏。"
+                    "今天的另一场和手动开跑（「现在跑」）都不受影响。",
+                    "color": 0x99AAB5,
+                    "timestamp": started.isoformat(),
+                }
+            ],
+            "allowed_mentions": {"parse": []},
+        },
+        what="跳过通知",
+    )
+    maa_notify.notify(
+        f"⏭️ {PHASE_LABELS[phase]}场已跳过",
+        "本场已设为跳过，未启动游戏。",
+        level="passive",
+        notification_id=f"run-skip-{run_id}",
+        url="wadosmaa://today",
+    )
+    # 谁、什么时候、从哪个入口设的跳过（`plan skip-today` 的操作记录）：`plan.json` 每天被覆盖，
+    # 索引行是事后唯一查得到的地方。
+    skip_text, skip_change = skip_detail(started.date().isoformat(), phase)
+    record(
+        "skipped", skip_reason="plan", retries=0, restarts=0,
+        detail=skip_text, skip_change=skip_change,
+    )
+
+
 def should_skip(plan: Plan, phase: Phase) -> bool:
     """Whether this run bails out before touching the game.
 
@@ -2943,13 +2987,15 @@ def record_daily_run(
     fights: list[dict[str, Any]] | None = None,
     unindexed_drops: dict[str, int] | None = None,
     detail: str | None = None,
+    skip_change: dict[str, Any] | None = None,
 ) -> None:
     """一场日常结束，往 `runs/index.jsonl` 追加一行（#66）。永不抛。
 
     `fights` 是每块跑过的刷理智 `{stage, times, wiped}`（`fight_outcomes()`），没开打的场是
     空表；它是「代理失误暂停自动选」唯一的证据（#70）。`unindexed_drops` 是没记进库存的
-    认不出的掉落 `{名字: 数量}`，只在有的时候写这个键（#73）。`detail` 是没开跑的场
-    （锁冲突、崩溃，#74）给人看的一句原因，只在有的时候写。
+    认不出的掉落 `{名字: 数量}`，只在有的时候写这个键（#73）。`detail` 是给人看的一句原因
+    （没开跑的场 #74；计划里跳过的场写何时由哪个入口设的），只在有的时候写。`skip_change`
+    是计划里跳过的场指向的那条操作记录 `{at, entry}`，找不到是 null（只有这种场写这个键）。
 
     `retries` / `restarts` / `game_exits` 拿不到就是 None；`window_fixes` / `rescue` 来自进度文件的说明计数。
     """
@@ -2980,10 +3026,20 @@ def record_daily_run(
             "log": str(log_path) if log_path is not None and log_path.is_file() else None,
         }
         row.update(_optional_row_fields(phase, started, unindexed_drops, detail))
+        row.update(_skip_change_field(status, skip_reason, skip_change))
     except Exception as exc:  # noqa: BLE001 — (c) 索引只是统计，拼不出来不能拖垮跑场（#66）
         print(f"场次索引没写成：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return
     append_run_index(RUNS_DIR, row)
+
+
+def _skip_change_field(
+    status: str, skip_reason: str | None, skip_change: dict[str, Any] | None
+) -> dict[str, Any]:
+    """计划里跳过的场指向那条「跳过本场」操作记录（`{at, entry}`，找不到是 null）；别的场不写这个键。"""
+    if status != "skipped" or skip_reason != "plan":
+        return {}
+    return {"skip_change": dict(skip_change) if skip_change else None}
 
 
 def _optional_row_fields(
@@ -3159,32 +3215,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         )
 
         if should_skip(plan, phase):
-            notify(
-                token,
-                "POST",
-                f"/channels/{channel_id}/messages",
-                {
-                    "embeds": [
-                        {
-                            "title": f"⏭️ MAA 日常·{PHASE_LABELS[phase]}已跳过",
-                            "description": "计划卡上把**本场**设成了跳过；未启动游戏。"
-                            "今天的另一场和手动开跑（「现在跑」）都不受影响。",
-                            "color": 0x99AAB5,
-                            "timestamp": started.isoformat(),
-                        }
-                    ],
-                    "allowed_mentions": {"parse": []},
-                },
-                what="跳过通知",
-            )
-            maa_notify.notify(
-                f"⏭️ {PHASE_LABELS[phase]}场已跳过",
-                "本场已设为跳过，未启动游戏。",
-                level="passive",
-                notification_id=f"run-skip-{run_id}",
-                url="wadosmaa://today",
-            )
-            record("skipped", skip_reason="plan", retries=0, restarts=0)
+            report_plan_skip(token, channel_id, phase, started, run_id, record)
             merge_last_run({"status": "skipped", "finished_at": now_beijing().isoformat()})
             progress.finish("skipped")
             return 0

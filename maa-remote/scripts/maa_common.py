@@ -875,6 +875,86 @@ def is_app_source(source: str | None) -> bool:
     return source in APP_ACTION_SOURCES
 
 
+# 「跳过本场」的操作记录（`plan skip-today`）：`plan.json` 每天被覆盖，查不到是谁、什么时候、
+# 从哪个入口设的跳过（2026-11-21～23 晚场）。每次设 / 取消都追加一行，被跳过的那一场的索引行
+# 按「日期 + 场次」找最后一条、写进 `detail`。只有 `maa_action.skip_today()` 经这里写。
+SKIP_LOG_PATH = STATE_DIR / "skip_log.jsonl"
+SKIP_LOG_SCHEMA_VERSION = 1
+SKIP_LOG_KEEP = 300
+# 入口：`MAA_ACTION_SOURCE` 原样（Mac App 带 `gui`、守护进程的 HTTPS API 带 `ios`），
+# 不带的是终端（旧 Discord 按钮也不带；那条链路 11-24 起停用）。
+SKIP_ENTRY_LABELS = {"gui": "Mac App", "ios": "iOS App", "discord": "Discord", "terminal": "终端"}
+
+
+def action_entry() -> str:
+    """这次改动从哪个入口来：`gui` / `ios` / `discord` / `terminal`（`action_source()` 把终端记成 discord）。"""
+    value = os.environ.get("MAA_ACTION_SOURCE", "")
+    return value if value in ACTION_SOURCES else "terminal"
+
+
+def record_skip_change(phase: str, skip: bool, *, at: datetime, entry: str) -> bool:
+    """追加一条「跳过本场」的操作记录。永不抛：写不进去只打一行 stderr，不挡跳过本身。"""
+    row = {
+        "schema_version": SKIP_LOG_SCHEMA_VERSION,
+        "date": at.date().isoformat(),
+        "phase": phase,
+        "skip": skip,
+        "at": at.isoformat(),
+        "entry": entry,
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+    }
+    try:
+        with state_lock():
+            try:
+                lines = SKIP_LOG_PATH.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                lines = []
+            lines.append(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+            atomic_write_text(SKIP_LOG_PATH, "".join(line + "\n" for line in lines[-SKIP_LOG_KEEP:]))
+        return True
+    except Exception as exc:  # noqa: BLE001 — (c) 操作记录是旁路证据，写不进去不能挡住跳过
+        print(f"跳过记录没写成：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def skip_change_for(date: str, phase: str) -> dict[str, Any] | None:
+    """这一天这一场最后一条「跳过本场」操作记录；没有、读不出来都是 None。永不抛。"""
+    try:
+        raw = SKIP_LOG_PATH.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    found: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        version = row.get("schema_version", 1)
+        if not isinstance(version, int) or version > SKIP_LOG_SCHEMA_VERSION:
+            continue
+        if row.get("date") == date and row.get("phase") == phase:
+            found = row
+    return found
+
+
+def skip_detail(date: str, phase: str) -> tuple[str, dict[str, Any] | None]:
+    """被跳过的那一场索引行的 `detail` 和它指向的那条操作记录（`skip_change`）。"""
+    change = skip_change_for(date, phase)
+    if change is None or change.get("skip") is not True:
+        return f"计划里本场设成了跳过，{SKIP_LOG_PATH.name} 里没有这一场设跳过的记录", None
+    at = str(change.get("at") or "")
+    try:
+        when = datetime.fromisoformat(at).strftime("%m-%d %H:%M:%S")
+    except ValueError:
+        when = at or "不知道什么时候"
+    entry = str(change.get("entry") or "")
+    label = SKIP_ENTRY_LABELS.get(entry, entry or "不明入口")
+    return f"{when} 设为跳过本场，入口：{label}", {"at": at, "entry": entry}
+
+
 def update_config(
     updates: Mapping[str, Any], source: str, at: datetime | None = None
 ) -> Config:

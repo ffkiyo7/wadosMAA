@@ -936,6 +936,7 @@ class PlanFightSwitchTests(unittest.TestCase):
             defaults = Path(raw) / "defaults.json"
             with patch.object(maa_common, "PLAN_PATH", plan_path), \
                  patch.object(maa_common, "DEFAULTS_PATH", defaults), \
+                 patch.object(maa_common, "SKIP_LOG_PATH", Path(raw) / "skip_log.jsonl"), \
                  patch.object(maa_action, "PLAN_PATH", plan_path), \
                  patch.object(maa_action, "is_run_locked", return_value=False):
                 self.assertTrue(maa_action.dispatch(["plan", "fight", "off", "pm"])[0])
@@ -949,6 +950,66 @@ class PlanFightSwitchTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(pm["tasks"]["fight"])
 
+
+
+class SkipLogTests(unittest.TestCase):
+    """`plan skip-today` 每次设 / 取消都留一条操作记录：何时、从哪个入口（App、iOS API、终端）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.log = root / "skip_log.jsonl"
+        for target, name, value in (
+            (maa_common, "SKIP_LOG_PATH", self.log),
+            (maa_common, "PLAN_PATH", root / "plan.json"),
+            (maa_common, "DEFAULTS_PATH", root / "defaults.json"),
+            (maa_action, "PLAN_PATH", root / "plan.json"),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for patcher in (
+            patch.object(maa_action, "is_run_locked", return_value=False),
+            patch.object(maa_action, "_spawn_action"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _rows(self) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in self.log.read_text("utf-8").splitlines()]
+
+    def test_every_entry_point_is_recorded(self) -> None:
+        for source, value, entry in (("gui", "on", "gui"), ("ios", "off", "ios"), ("", "on", "terminal")):
+            with self.subTest(source=source), patch.dict(os.environ, {"MAA_ACTION_SOURCE": source}):
+                self.assertTrue(maa_action.dispatch(["plan", "skip-today", value, "pm"])[0])
+        rows = self._rows()
+        self.assertEqual([(r["phase"], r["skip"], r["entry"]) for r in rows], [
+            ("pm", True, "gui"), ("pm", False, "ios"), ("pm", True, "terminal"),
+        ])
+        self.assertTrue(all(r["schema_version"] == 1 and r["at"] and r["date"] for r in rows))
+        text, change = maa_common.skip_detail(rows[-1]["date"], "pm")
+        self.assertTrue(text.endswith("设为跳过本场，入口：终端"))
+        self.assertEqual(change, {"at": rows[-1]["at"], "entry": "terminal"})
+
+    def test_a_cancelled_skip_is_not_reported_as_the_cause(self) -> None:
+        at = datetime(2026, 11, 21, 21, 5, tzinfo=BEIJING)
+        maa_common.record_skip_change("pm", True, at=at, entry="gui")
+        maa_common.record_skip_change("pm", False, at=at + timedelta(minutes=1), entry="gui")
+        text, change = maa_common.skip_detail("2026-11-21", "pm")
+        self.assertIn("没有这一场设跳过的记录", text)
+        self.assertIsNone(change)
+
+    def test_the_log_is_trimmed_and_never_raises(self) -> None:
+        at = datetime(2026, 11, 21, 21, 5, tzinfo=BEIJING)
+        with patch.object(maa_common, "SKIP_LOG_KEEP", 3):
+            for minute in range(5):
+                maa_common.record_skip_change("am", True, at=at + timedelta(minutes=minute), entry="ios")
+        self.assertEqual(len(self._rows()), 3)
+        with patch.object(maa_common, "atomic_write_text", side_effect=OSError("磁盘满了")):
+            self.assertFalse(maa_common.record_skip_change("am", True, at=at, entry="ios"))
+            # 记录写不进去也不挡跳过本身。
+            self.assertTrue(maa_action.dispatch(["plan", "skip-today", "on", "am"])[0])
 
 
 class PlanTodayTests(unittest.TestCase):

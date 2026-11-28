@@ -2911,6 +2911,10 @@ class SessionDailyTests(unittest.TestCase):
         root = Path(self._tmp.name)
         self.defaults = root / "defaults.json"
         self.plan_path = root / "plan.json"
+        self.skip_log = root / "skip_log.jsonl"
+        skip_log_patch = patch.object(maa_common, "SKIP_LOG_PATH", self.skip_log)
+        skip_log_patch.start()
+        self.addCleanup(skip_log_patch.stop)
         maa_common.atomic_write_json(self.defaults, {"stage": "1-7"})
         maa_common.atomic_write_json(
             self.plan_path,
@@ -2969,6 +2973,22 @@ class SessionDailyTests(unittest.TestCase):
                 # 开游戏那一步炸了：启动失败也写一行。
                 (_dir, row), _ = other.index.call_args
                 self.assertEqual((row["status"], row["failure"]), ("failed", "startup"))
+
+    def test_a_skipped_row_points_at_who_set_the_skip(self) -> None:
+        """「跳过本场」留了操作记录：被跳过那场的索引行写明何时、从哪个入口设的（11-21～23 晚场查不到）。"""
+        unknown = self._execute("am")
+        (_dir, row), _ = unknown.index.call_args
+        self.assertIn("skip_log.jsonl 里没有这一场设跳过的记录", row["detail"])
+        self.assertIsNone(row["skip_change"])
+        set_at = datetime(2026, 8, 7, 23, 59, 30, tzinfo=BEIJING)
+        maa_common.record_skip_change("am", True, at=set_at.replace(day=8, hour=7, minute=41), entry="gui")
+        maa_common.record_skip_change("pm", True, at=set_at.replace(day=8, hour=7, minute=42), entry="ios")
+        maa_common.record_skip_change("am", True, at=set_at, entry="ios")  # 前一天的不算
+        skipped = self._execute("am")
+        (_dir, row), _ = skipped.index.call_args
+        self.assertEqual(row["detail"], "08-08 07:41:30 设为跳过本场，入口：Mac App")
+        self.assertEqual(row["skip_change"], {"at": "2026-08-08T07:41:30+08:00", "entry": "gui"})
+        self.assertIsNone(row["log"])  # 没开游戏就没有日志
 
     def test_each_phase_snapshots_its_own_stage(self) -> None:
         morning = self._execute("am")

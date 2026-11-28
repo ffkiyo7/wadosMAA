@@ -403,6 +403,7 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
   plan.json       今日覆盖（按场次）：{date, sessions: {am: {stage, stage_source, skip, fight, source, updated_at, farming_drops, farming_fallback_stage}, pm: {…}}, updated_at}
   manual_run.json 手动场请求（单文件）：{token, status ∈ pending/dispatched/expired/superseded, stage, choices, recommendation, recommended_stage, message_id, created_at, expires_at(+10min), …}； 手动关只经它传给 `maa_daily.py now <token>`；`run local` 另带 tasks / annihilation / source / forced
   last_run.json   最近一次运行状态 + threads[] + 资源更新时间戳
+  skip_log.jsonl  「跳过本场」操作记录：每次 `plan skip-today on` / `off` 追加一行 {schema_version, date, phase, skip, at, entry ∈ gui/ios/discord/terminal, pid, ppid}，只留最近 300 行；只有 `maa_action.skip_today()` 经 `maa_common.record_skip_change()` 写（#75）
   upstream.json   上游更新分步结果（§12.3）
   plan_card.json  最新一张计划卡 {phase, message_id, date, update_summary}；`plan refresh-card <场次>` 按它 PATCH（K3）
   activity_watch.json 当前活动 + 本轮 token + stage_state + prefight_failures + 状态
@@ -598,6 +599,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 54 | **保留核心**：手动关不进 `plan.json`、不带 drops 和后备关；距开着的场次不足 `manual_run_blackout_minutes` 不发卡不派发（除非显式 `--force`）；`maa_daily.py now <token>` 核验 `manual_run.json`。**切线后退役**：`hermes:btn:maa-now:` 选关卡按钮链路 | `run_now()` / `run_local()` / `run_start()` / `manual_run_blackout_reason()` + `manual_run_stage()` + `ManualRunCardTests` | — |
 | 71 | `plan set-stage` 手动选关清掉 `farming_drops`、留着当天自动算出的 `farming_fallback_stage`（和新关相同就清掉），手动选的关一次没打成时照样改刷后备关；没有上限就不渲染第二个刷理智块（#44）。`plan today` 只对 `stage_source == "auto"` 的那一场给出 `fallback_stage`，两个 App 的展示不变 | `set_stage()` / `_save_override()` / `plan_today()` + `test_picking_a_stage_by_hand_keeps_the_spare_stage_but_never_a_second_block` / `test_plan_today_only_shows_the_spare_stage_for_auto_sessions` | — |
 | 74 | 每个开着的定时场（早 / 晚场日常）在场次索引里有且只有一行，没开跑的也算（`status = failed`，`failure` 见 §12.3）。开跑了由 `maa_daily.py` 写：没拿到 `run.lock` 记 `lock_conflict`（占着锁的就是同一场定时场时不记，那一场自己会写）；`_execute()` 抛出来的异常在 `execute()` 里补一行 `crashed`（带异常原文）再原样抛；已经写过一行的场（`marks["indexed"]`）不再补。没开跑的由守护进程补记，写之前都按「日期 + 场次」查索引，已有就不写，`run.lock` 正被同一场占着（终端在跑）也不写：当天判 `missed` 时按挡住它的原因记 `lock_conflict`（一直等 `run.lock`）/ `plan_card`（一直等同场计划卡）/ `missed`（守护进程没在跑、没走拍、进了保护窗）；过了当天才发现的最多回看 7 天补 `missed`，起点是 `last_slot` 和 `accounted_through` 里较晚的那天，那天关着的、现在关着的、停机前关着的、从没派发过的都不补；日常进程非零退出（或被硬超时停掉）却没留下这一场的行，补 `crashed` / `timeout`。计划卡错过不单记行；早晚场的每一行都带 `plan_card`（当天同场计划卡的结果），守护进程收到任务退出就先落盘 `scheduler.json`，同一拍拉起的日常读得到 | `report_lock_conflict()` / `same_session_running()` / `execute()` / `index_crash()` / `plan_card_result()` / `_tick_one_shot()` / `_index_unrun_session()` / `_backfill_unrun_sessions()` / `_index_exit_without_row()` / `has_session_row()` / `unstarted_run_row()` + `UnstartedSessionIndexTests` / `UnrunSessionIndexTests` | 2026-11-27 健康报告：索引不记错过、锁冲突，成功率偏高 |
+| 75 | 「跳过本场」（`plan skip-today on` / `off`）每次都追加一条操作记录 `state/maa/skip_log.jsonl`（日期、场次、值、时刻、入口、pid），只有 `skip_today()` 经 `record_skip_change()` 写，写不进去只打一行 stderr、不挡跳过；入口按 `MAA_ACTION_SOURCE` 原样记（没带的是 `terminal`）。计划里跳过的场，索引行 `detail` 写明最后一次设跳过的时刻和入口、`skip_change` 指向那条记录，找不到就写明找不到、`skip_change = null`，不猜；没开游戏的场没有日志，`log` 是 null | `record_skip_change()` / `skip_detail()` / `skip_today()` / `report_plan_skip()` / `record_daily_run()` + `SkipLogTests` / `test_a_skipped_row_points_at_who_set_the_skip` / `test_a_run_that_left_no_log_writes_null_instead_of_a_dead_path` | 2026-11-21～23 晚场被跳过，查不到谁在什么时候设的 |
 
 ### 8.3 Discord 与按钮（及解耦后通知出口）
 | # | 不变量 | 落点 | 来由 |
@@ -928,6 +930,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `plan_card` | 早晚场日常才有：守护进程在 `daemon/scheduler.json` 里记下的当天同场计划卡结果 `ok` / `failed` / `missed`，读不到（开发副本、终端直接跑、当天没有记录）是 `null`。计划卡出错时日常照跑，靠它分辨「跑法异常」是不是计划卡带来的（没算自动定关、没跟上游更新）。手动场和旧行没有这个键 |
 | `recorded_at` | 只在守护进程补记的行有：补记的时刻。这种行的 `started_at` 是计划时刻（错过）或派发时刻（进程退出却没留行），从没开跑的 `finished_at` / `duration_seconds` 是 `null`，`stage` 是空串，计数都是 `null` |
 | `skip_reason` | 只在 `skipped` 时有值：`plan`（计划里跳过）/ `game_busy`（你在玩） |
+| `skip_change` | 只在 `skip_reason = plan` 的行有：本场最后一次「设为跳过」的操作记录 `{at, entry}`（`entry` 是 `gui` Mac App / `ios` iOS App 经 HTTPS API / `terminal` 终端 / `discord`），在 `state/maa/skip_log.jsonl` 里按「日期 + 场次」找；找不到（记录上线前设的、记录没写成）是 `null`（#75） |
 | `retries` / `restarts` / `window_fixes` | 日常：拿不到画面重开 maa run 的次数 / 没登录上重启游戏的次数 / 画面丢了把窗口摆回来的次数；停在主流程外的那种停下、没开跑的场是 `null`。抄作业没有这些计数，都是 `null` |
 | `game_exits` | 日常：游戏中途退出、被停掉 maa run 的次数（#68）；跳过的场和抄作业是 `null`，旧行没有这个字段 |
 | `rescue` | 日常：`salvage`（代理失误后补跑基建等；熔断后又改刷了后备关也记这个）/ `fallback`（只改刷了后备关）/ `null` |
