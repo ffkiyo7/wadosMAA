@@ -67,7 +67,7 @@
 | 要求 | 现状 |
 |---|---|
 | 每个定时场都在 `runs/index.jsonl` 留一行，含错过、锁冲突、计划卡失败、跳过 | 待办：错过、锁冲突等现在不进索引 |
-| 失败分类只有一套判据，战报、索引、熔断、补跑共用 | 代理失误已做到（#69）；其他失败类型待查 |
+| 失败分类只有一套判据，战报、索引、熔断、补跑共用 | 代理失误已做到（#69）；掉落记账只有真异常才算 `inventory`，认不出的掉落只记下来（#73）；其他失败类型待查 |
 | 按场次 id 能找到全部证据：索引行、日志、战报、截图、当时的计划 | 待办：产物都以 `run_id` 命名，但没有一键打包命令 |
 | 写原始结构化数据，优先于事后用正则还原 | maa-cli 输出是有损翻译；以后可评估让 maa-cli 直接输出回调 JSONL |
 
@@ -275,7 +275,7 @@ maa activity Official ── activity_snapshot() ── activity_target() ──
    **停下（`run cancel`，#64）**：`execute()` 外面套 `interrupt_once()`，只有第一次 SIGINT 变成 `KeyboardInterrupt`，之后的忽略（不打断收尾）。落在 `maa run` 里 → 130；落在开游戏 / 等游戏 / 重开前等待 / 截图 → 主流程的 `except KeyboardInterrupt` 记 130。两种都不补跑、不截图，照常关游戏（开游戏半路上也关）、还原台前调度、发「⏹️ 已停止」战报，`last_run.status = cancelled`，返回 130。落在主流程之外（拿锁之后、开游戏之前，或收尾时）由外层补写 `cancelled`。
 9. **截图 + 主页校验**（`capture_home_screenshot()`）— 等 `home_screenshot_delay` 秒 → `maa_playcover.capture_screenshot()` → chmod 600 → `ocrbox`核对 `HOME_MARKERS`（终端/编队/采购中心/公开招募/基建/好友/档案/SANITY）命中 ≥ `HOME_MARKER_MIN`（4），不在就重截，最多 `home_screenshot_attempts`（3）次。截图失败不阻断；判定 False 让整场判红并在备注写命中数；无法判定（ocrbox 没部署 / 崩了）记 `None`、不改结论，写 `last_run.home_verify_detail`。这条闸门只挂日常链，抄作业直接 `capture_screenshot()`（#5b）。
 10. **`close_game()`**（在 `finally` 里，只要 `launch_game()` 被调过）：`TERM` → 等退出 → `pkill -f <完整路径>` 兜底 → 首字符加方括号的同一模式 `pgrep -f` 复核。
-11. **判定与上报** — `ok = (return_code == 0 and not cleanup_errors and home_verified is not False)`。有子区就最后编辑一次子区消息。战报两个出口：**一定**写 `runs/<date>-<phase>-report.json`（战报 Embed 原文，路径记进 `last_run.report`）；开始干活之后（启动失败已直报）再往频道发战报 Embed + `attachment://shot.png`，多段上传失败降级成「无图 Embed + `hermes send MEDIA:`」，整个发送失败只记日志。最后写 `last_run.json`（#63）。
+11. **判定与上报** — 先把两块刷理智的掉落回写库存估算（`record_farming_drops()`）：item_index 里查不到的掉落只跳过、写进战报备注和索引 `unindexed_drops`，记账真出错才是 `inventory_error`（#73）。`ok = (return_code == 0 and not cleanup_errors and home_verified is not False and 没有代理失误打空 and not inventory_error)`。有子区就最后编辑一次子区消息。战报两个出口：**一定**写 `runs/<date>-<phase>-report.json`（战报 Embed 原文，路径记进 `last_run.report`）；开始干活之后（启动失败已直报）再往频道发战报 Embed + `attachment://shot.png`，多段上传失败降级成「无图 Embed + `hermes send MEDIA:`」，整个发送失败只记日志。最后写 `last_run.json`（#63）。
 
 ### 恢复策略
 新增任何重试 / 救援前，先过 [§0.6 原则二](#06-设计原则)的门槛。
@@ -649,6 +649,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 26 | 刷理智与剿灭是两个独立开关；理智让路只摘刷理智、永远保留剿灭；估算失败照常刷 | `render_daily_toml` 的两个 `if` + `attach_sanity_yield()` + `SanityYieldTests` | — |
 | 27 | 理智让路的判据只有「估算理智 < 默认关 `apCost`」；任何读不出 → `farming = True`；让路必须写明理由 | `attach_sanity_yield()` + `test_an_unreadable_estimate_farms_as_usual` / `test_a_throwing_probe_never_takes_the_farming_block_away` | — |
 | 53 | 练度后备快照读不到的字段一律按「不满足」（`source == "operbox"` 时技能与模组记硬缺口）；落单独文件、取 `fetched_at` 新的一份；OperBox 失败不影响 Depot | `load_roster()` / `check_op_requirements()` / `skland_unavailable()` / `run_operbox()` + `OperBoxFallbackTests` / `OperBoxRosterTests` | — |
+| 73 | 日常掉落记账（`record_farming_drops()` → `maa_depot.record_drops()`）只有真异常算 `inventory` 判红：掉落格式错误（空名、数量 ≤ 0）、没有 item_index、读写 `depot.json` 失败。item_index 里查不到的名字（MaaCore 的 `Unknown`、还没进索引的新物品）只跳过这一项、其余照记、**不判红**，名字和数量写进战报备注和索引行 `unindexed_drops`（没有就不写这个键）；家具 `NON_DEPOT_DROP_ITEMS` 静默跳过、不算在内 | `record_drops()` / `record_farming_drops()` / `inventory_notes()` / `record_daily_run()` + `UnindexedDropTests` / `test_drops_missing_from_the_item_index_are_skipped_and_returned` | 2026-11-28 早场 `Unknown × 1` 把打完的一场判成 `inventory` |
 
 ### 8.8 抄作业
 | # | 不变量 | 落点 | 来由 |
@@ -927,6 +928,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `game_exits` | 日常：游戏中途退出、被停掉 maa run 的次数（#68）；跳过的场和抄作业是 `null`，旧行没有这个字段 |
 | `rescue` | 日常：`salvage`（代理失误后补跑基建等；熔断后又改刷了后备关也记这个）/ `fallback`（只改刷了后备关）/ `null` |
 | `fights` | 日常：每块跑过的刷理智 `[{stage, times, wiped}]`，顺序同任务链（`刷理智`、`刷理智·续` / 后备关补跑）；`times` 是真打成的次数，`wiped` = 代理指挥失误、一次没打成。没开打的场是 `[]`，抄作业和旧行没有这个字段。「代理失误暂停自动选」只认它（#70） |
+| `unindexed_drops` | 日常：item_index 里查不到、没记进库存估算的掉落 `{名字: 数量}`，例如 `{"Unknown": 1}`；不算失败（#73）。只在有的时候写，没有这个键就是全记上了（或没掉落） |
 | `won` / `total` | 只有抄作业：通过几项 / 一共几项 |
 | `report` / `progress` / `log` | 战报文件、进度文件、maa-cli 日志的路径（没有就是 `null`；抄作业另有 `snapshot`） |
 

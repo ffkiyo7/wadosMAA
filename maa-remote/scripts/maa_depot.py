@@ -472,8 +472,14 @@ def record_drops(
     *,
     at: datetime | None = None,
     path: Path = DEPOT_PATH,
-) -> dict[str, Any]:
-    """Apply maa_daily._drop_pairs() output to the local inventory estimate."""
+) -> dict[str, int]:
+    """Apply maa_daily._drop_pairs() output to the local inventory estimate.
+
+    返回 item_index 里查不到、所以没记账的掉落 `{名字: 数量}`（MaaCore 认不出的 `Unknown`，
+    或者新物品还没进索引）：跳过这几项，其余照记，由调用方写进战报和场次索引。
+    家具（`NON_DEPOT_DROP_ITEMS`）本来就不在仓库模型里，静默跳过、不算在内。
+    格式错误、没有 item_index、写不进文件仍然抛。
+    """
     additions: dict[str, int] = {}
     for raw_name, raw_quantity in pairs:
         name = str(raw_name).strip()
@@ -482,19 +488,20 @@ def record_drops(
             raise RuntimeError(f"掉落增量格式错误：{raw_name!r}={raw_quantity!r}")
         additions[name] = additions.get(name, 0) + quantity
     if not additions:
-        return _state(path)
+        return {}
 
     state = _state(path)
     names = _item_names(config)
     name_to_id = {name: item_id for item_id, name in names.items()}
     items = dict(state.get("items") or {})
     pending = dict(state.get("drops_since_snapshot") or {})
+    unindexed: dict[str, int] = {}
     for name, quantity in additions.items():
         item_id = name_to_id.get(name)
-        if item_id is None and name in NON_DEPOT_DROP_ITEMS:
-            continue
         if item_id is None:
-            raise RuntimeError(f"item_index.json 找不到战报掉落：{name}")
+            if name not in NON_DEPOT_DROP_ITEMS:
+                unindexed[name] = quantity
+            continue
         current = dict(items.get(item_id) or {"name": name, "quantity": 0})
         current["name"] = name
         current["quantity"] = int(current.get("quantity", 0)) + quantity
@@ -514,7 +521,7 @@ def record_drops(
     state.setdefault("consumption_history", [])
     state.setdefault("consumption_rates", {})
     atomic_write_json(path, state)
-    return state
+    return unindexed
 
 
 def run_depot(config: Config, *, at: datetime | None = None) -> dict[str, Any]:

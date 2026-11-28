@@ -1960,17 +1960,83 @@ SALVAGED_LOG = [
 ]
 
 
-class ProxyWipeFallbackTests(unittest.TestCase):
-    """不变量 #69：刷理智代理失误、一次没打成 → 同场改刷后备关；判据只按那一块自己的输出。"""
-
-    def setUp(self) -> None:
-        isolate_stage_index(self)
+class DailyExecuteHarness:
+    """跑一整场 `maa_daily.execute()`：设备、锁、通知全桩掉，`run_maa_resilient()` 等直接给输出。"""
 
     def _plan(self, **extra: Any) -> maa_common.Plan:
         return cast(maa_common.Plan, {
             **maa_common.normalize_plan({"stage": "OS-7", "stage_source": "auto"}),
             "farming_fallback_stage": "OS-9", "annihilation": True, **extra,
         })
+
+    def _execute(
+        self,
+        run_result: Any,
+        *,
+        salvage: Any = (0, SALVAGED_LOG, ["代理指挥失误熔断，已补跑剩余任务（不含刷理智）。"]),
+        fallback: Any = (0, SPARE_WON_LOG, ["刷理智 OS-7 失败且未消耗理智，已改刷后备关 OS-9（其余任务链不重跑）。"]),
+        plan: maa_common.Plan | None = None,
+        record_drops: Any = None,
+    ) -> SimpleNamespace:
+        """`record_drops` 是 `maa_depot.record_drops` 的 side_effect；不给就当全记上了。"""
+        at = datetime(2026, 11, 27, 8, 0, tzinfo=BEIJING)
+        # `_execute()` 往返回的列表上 `+=`：给它副本，别把模块级的日志常量改掉。
+        run_result = (run_result[0], list(run_result[1]), list(run_result[2]), *run_result[3:])
+        salvage = (salvage[0], list(salvage[1]), list(salvage[2]))
+        fallback = (fallback[0], list(fallback[1]), list(fallback[2]))
+        lock = unittest.mock.MagicMock()
+        lock.__enter__.return_value = True
+        lock.__exit__.return_value = False
+        order = unittest.mock.MagicMock()
+        with tempfile.TemporaryDirectory() as raw, contextlib.ExitStack() as stack:
+            def stub(target: Any, name: str, **kwargs: Any) -> unittest.mock.MagicMock:
+                return stack.enter_context(patch.object(target, name, **kwargs))
+
+            stub(maa_daily, "RUNS_DIR", new=Path(raw))
+            stub(maa_daily, "now_beijing", return_value=at)
+            stub(maa_daily, "load_config", return_value={
+                "maa_config_dir": raw, "activity_stages": ["OS-9", "OS-8", "OS-7"],
+            })
+            stub(maa_daily, "load_json", return_value={})
+            stub(maa_daily, "effective_plan", return_value=plan or self._plan())
+            stub(maa_daily, "attach_annihilation", side_effect=lambda p, *_a, **_k: p)
+            stub(maa_daily, "attach_sanity_yield", side_effect=lambda p, *_a, **_k: p)
+            stub(maa_daily, "run_lock", return_value=lock)
+            stub(maa_daily, "cleanup_run_files")
+            stub(maa_daily, "atomic_write_text")
+            stub(maa_daily, "should_skip", return_value=False)
+            stub(maa_daily, "upstream_hard_block", return_value="")
+            stub(maa_playcover, "game_is_online", return_value=(False, ""))
+            merge = stub(maa_daily, "merge_last_run")
+            stub(maa_daily, "require_executable")
+            stub(maa_playcover, "verify_game_installed")
+            stub(maa_playcover, "launch_game")
+            stub(maa_playcover, "wait_for_game")
+            stub(maa_playcover, "settle_game_window", return_value="")
+            stub(maa_daily, "run_maa_resilient", return_value=run_result)
+            order.attach_mock(stub(maa_daily, "_salvage_run", return_value=salvage), "salvage")
+            order.attach_mock(stub(maa_daily, "_fallback_fight_run", return_value=fallback), "fallback")
+            stub(maa_daily, "capture_home_screenshot", return_value=(True, "", True, ""))
+            stub(maa_playcover, "close_game", return_value=[])
+            stub(maa_daily.maa_depot, "record_drops", return_value={}, side_effect=record_drops)
+            bark = stub(maa_daily.maa_notify, "notify")
+            code = maa_daily.execute("am")
+            report = json.loads((Path(raw) / "2026-11-27-am-080000-report.json").read_text("utf-8"))
+            index = maa_common.read_run_index(Path(raw))
+        notes = next(
+            (f["value"] for f in report["embeds"][0]["fields"] if f["name"] == "备注"), ""
+        )
+        return SimpleNamespace(
+            code=code, finished=merge.call_args_list[-1].args[0], notes=notes, index=index,
+            calls=[call[0] for call in order.mock_calls], bark=bark.call_args_list[-1],
+        )
+
+
+class ProxyWipeFallbackTests(DailyExecuteHarness, unittest.TestCase):
+    """不变量 #69：刷理智代理失误、一次没打成 → 同场改刷后备关；判据只按那一块自己的输出。"""
+
+    def setUp(self) -> None:
+        isolate_stage_index(self)
 
     # --- 判据 -----------------------------------------------------------------
     def test_the_real_1124_morning_reads_as_a_wipe_of_os7(self) -> None:
@@ -2028,66 +2094,6 @@ class ProxyWipeFallbackTests(unittest.TestCase):
         self.assertIn("理智留着没花", maa_daily.proxy_wipe_note(outcomes[:1], ["OS-7"]))
 
     # --- 一整场 ---------------------------------------------------------------
-    def _execute(
-        self,
-        run_result: Any,
-        *,
-        salvage: Any = (0, SALVAGED_LOG, ["代理指挥失误熔断，已补跑剩余任务（不含刷理智）。"]),
-        fallback: Any = (0, SPARE_WON_LOG, ["刷理智 OS-7 失败且未消耗理智，已改刷后备关 OS-9（其余任务链不重跑）。"]),
-        plan: maa_common.Plan | None = None,
-    ) -> SimpleNamespace:
-        at = datetime(2026, 11, 27, 8, 0, tzinfo=BEIJING)
-        # `_execute()` 往返回的列表上 `+=`：给它副本，别把模块级的日志常量改掉。
-        run_result = (run_result[0], list(run_result[1]), list(run_result[2]), *run_result[3:])
-        salvage = (salvage[0], list(salvage[1]), list(salvage[2]))
-        fallback = (fallback[0], list(fallback[1]), list(fallback[2]))
-        lock = unittest.mock.MagicMock()
-        lock.__enter__.return_value = True
-        lock.__exit__.return_value = False
-        order = unittest.mock.MagicMock()
-        with tempfile.TemporaryDirectory() as raw, contextlib.ExitStack() as stack:
-            def stub(target: Any, name: str, **kwargs: Any) -> unittest.mock.MagicMock:
-                return stack.enter_context(patch.object(target, name, **kwargs))
-
-            stub(maa_daily, "RUNS_DIR", new=Path(raw))
-            stub(maa_daily, "now_beijing", return_value=at)
-            stub(maa_daily, "load_config", return_value={
-                "maa_config_dir": raw, "activity_stages": ["OS-9", "OS-8", "OS-7"],
-            })
-            stub(maa_daily, "load_json", return_value={})
-            stub(maa_daily, "effective_plan", return_value=plan or self._plan())
-            stub(maa_daily, "attach_annihilation", side_effect=lambda p, *_a, **_k: p)
-            stub(maa_daily, "attach_sanity_yield", side_effect=lambda p, *_a, **_k: p)
-            stub(maa_daily, "run_lock", return_value=lock)
-            stub(maa_daily, "cleanup_run_files")
-            stub(maa_daily, "atomic_write_text")
-            stub(maa_daily, "should_skip", return_value=False)
-            stub(maa_daily, "upstream_hard_block", return_value="")
-            stub(maa_playcover, "game_is_online", return_value=(False, ""))
-            merge = stub(maa_daily, "merge_last_run")
-            stub(maa_daily, "require_executable")
-            stub(maa_playcover, "verify_game_installed")
-            stub(maa_playcover, "launch_game")
-            stub(maa_playcover, "wait_for_game")
-            stub(maa_playcover, "settle_game_window", return_value="")
-            stub(maa_daily, "run_maa_resilient", return_value=run_result)
-            order.attach_mock(stub(maa_daily, "_salvage_run", return_value=salvage), "salvage")
-            order.attach_mock(stub(maa_daily, "_fallback_fight_run", return_value=fallback), "fallback")
-            stub(maa_daily, "capture_home_screenshot", return_value=(True, "", True, ""))
-            stub(maa_playcover, "close_game", return_value=[])
-            stub(maa_daily.maa_depot, "record_drops")
-            bark = stub(maa_daily.maa_notify, "notify")
-            code = maa_daily.execute("am")
-            report = json.loads((Path(raw) / "2026-11-27-am-080000-report.json").read_text("utf-8"))
-            index = maa_common.read_run_index(Path(raw))
-        notes = next(
-            (f["value"] for f in report["embeds"][0]["fields"] if f["name"] == "备注"), ""
-        )
-        return SimpleNamespace(
-            code=code, finished=merge.call_args_list[-1].args[0], notes=notes, index=index,
-            calls=[call[0] for call in order.mock_calls], bark=bark.call_args_list[-1],
-        )
-
     def test_a_tripped_wipe_salvages_first_then_farms_the_spare_stage(self) -> None:
         result = self._execute(
             (maa_daily.PROXY_BREAK_CODE, REAL_1124_AM_LOG, ["连续 2 批代理指挥失误"], 0, 0)
@@ -2147,6 +2153,100 @@ class ProxyWipeFallbackTests(unittest.TestCase):
         )
         self.assertEqual(result.calls, ["salvage"])
         self.assertEqual(result.code, maa_daily.CANCEL_EXIT_CODE)
+
+
+# 2026-11-28 08:00 早场的真实日志（节选 Summary 段，一字不改）：游戏里全做完了，掉落里有 MaaCore
+# 认不出的 `Unknown × 1` 和家具 `furni × 1`。旧代码查不到 `Unknown` 就抛，整场记成
+# `failed / inventory`，化合切削液 ×27 等其余掉落也一件没记账。
+REAL_1128_AM_LOG = [
+    "AllTasksCompleted",
+    "Summary",
+    "----------------------------------------",
+    "[启动国服] 08:00:11 - 08:00:42 (31s) Completed",
+    "----------------------------------------",
+    "[刷理智] 08:00:43 - 08:17:58 (17m 14s) Completed",
+    "Fight OS-9 43 times, used 9 medicine (9 expiring), drops:",
+    "1. 化合切削液 × 7, 声望 × 2268, 雪地用多功能探测器 × 189, 龙门币 × 2268",
+    "2. 化合切削液 × 5, 声望 × 2016, 雪地用多功能探测器 × 168, 龙门币 × 2016",
+    "3. 化合切削液 × 3, 声望 × 1764, 雪地用多功能探测器 × 147, 龙门币 × 1764",
+    "4. furni × 1, 化合切削液 × 4, 声望 × 2016, 雪地用多功能探测器 × 168, 龙门币 × 2016",
+    "5. Unknown × 1, 化合切削液 × 4, 声望 × 1512, 雪地用多功能探测器 × 1, 龙门币 × 1512",
+    "6. 化合切削液 × 4, 声望 × 1260, 雪地用多功能探测器 × 1, 龙门币 × 1260",
+    "total drops: Unknown × 1, furni × 1, 化合切削液 × 27, 声望 × 10836, 雪地用多功能探测器 × 674, 龙门币 × 10836",
+    "----------------------------------------",
+    "[基建换班] 08:17:58 - 08:27:24 (9m 25s) Completed",
+    "----------------------------------------",
+    "[公开招募] 08:27:24 - 08:27:51 (26s) Completed",
+    "----------------------------------------",
+    "[信用商店] 08:27:52 - 08:28:44 (52s) Completed",
+    "----------------------------------------",
+    "[领取奖励] 08:28:45 - 08:29:14 (29s) Completed",
+    "----------------------------------------",
+    "[返回主界面] 08:29:15 - 08:29:15 (0s) Completed",
+]
+
+# 真实 item_index.json 里这几样的 id；`Unknown` / `furni` 本来就不在里面。
+REAL_1128_ITEM_INDEX = {
+    "31053": {"name": "化合切削液"},
+    "4001": {"name": "龙门币"},
+    "5001": {"name": "声望"},
+    "act46side_token_detector": {"name": "雪地用多功能探测器"},
+}
+
+
+class UnindexedDropTests(DailyExecuteHarness, unittest.TestCase):
+    """不变量 #73：item_index 查不到的掉落只跳过、照记其余，不判红；名字和数量进战报和索引。"""
+
+    def setUp(self) -> None:
+        isolate_stage_index(self)
+
+    def _run(self, record_drops: Any = None) -> SimpleNamespace:
+        return self._execute(
+            (0, REAL_1128_AM_LOG, [], 0, 0),
+            plan=self._plan(stage="OS-9", farming_fallback_stage="", annihilation=False),
+            record_drops=record_drops,
+        )
+
+    def test_the_real_1128_morning_succeeds_and_keeps_the_unknown_drop_as_evidence(self) -> None:
+        real_record_drops = maa_depot.record_drops
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            maa_common.atomic_write_json(root / "item_index.json", REAL_1128_ITEM_INDEX)
+            depot_path = root / "depot.json"
+            result = self._run(
+                lambda pairs, _config, *, at: real_record_drops(
+                    pairs, {"maa_resource_dir": str(root)}, at=at, path=depot_path
+                )
+            )
+            depot = json.loads(depot_path.read_text("utf-8"))
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.finished["status"], "success")
+        self.assertIsNone(result.finished["inventory_error"])
+        row = result.index[-1]
+        self.assertEqual((row["status"], row["failure"]), ("success", None))
+        self.assertEqual(row["unindexed_drops"], {"Unknown": 1})
+        self.assertIn("物品表里查不到这些掉落，没记进库存估算：Unknown ×1", result.notes)
+        self.assertNotIn("furni", result.notes)
+        self.assertNotIn("库存增量记录失败", result.notes)
+        # 其余掉落照常记账。
+        self.assertEqual(depot["drops_since_snapshot"]["31053"], {"name": "化合切削液", "quantity": 27})
+        self.assertEqual(depot["items"]["act46side_token_detector"]["quantity"], 674)
+        self.assertEqual(set(depot["items"]), {"31053", "4001", "5001", "act46side_token_detector"})
+
+    def test_nothing_skipped_writes_no_field_and_no_note(self) -> None:
+        result = self._run()
+        row = result.index[-1]
+        self.assertEqual(row["status"], "success")
+        self.assertNotIn("unindexed_drops", row)
+        self.assertNotIn("物品表里查不到", result.notes)
+
+    def test_a_real_bookkeeping_error_still_fails_the_run_as_inventory(self) -> None:
+        result = self._run(OSError("No space left on device"))
+        self.assertEqual(result.code, 1)
+        row = result.index[-1]
+        self.assertEqual((row["status"], row["failure"]), ("failed", "inventory"))
+        self.assertNotIn("unindexed_drops", row)
+        self.assertIn("库存增量记录失败：OSError: No space left on device", result.notes)
 
 
 # Text columns copied verbatim from ocrbox output on real 1920x1080 captures.

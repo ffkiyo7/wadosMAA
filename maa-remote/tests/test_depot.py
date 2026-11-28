@@ -113,12 +113,15 @@ class DepotTests(unittest.TestCase):
             parsed_drops = maa_daily._drop_pairs(
                 ["total drops: 固源岩组 ×30, 糖组 ×5, furni ×1"]
             )
-            after_drop = maa_depot.record_drops(
+            unindexed = maa_depot.record_drops(
                 parsed_drops,
                 config,
                 at=first_at + timedelta(days=1),
                 path=path,
             )
+            # 家具本来就不在仓库模型里：静默跳过，不算「查不到」。
+            self.assertEqual(unindexed, {})
+            after_drop = json.loads(path.read_text("utf-8"))
             self.assertEqual(after_drop["items"]["30012"]["quantity"], 130)
             self.assertEqual(after_drop["drops_since_snapshot"]["30012"]["quantity"], 30)
             self.assertNotIn("furni", after_drop["drops_since_snapshot"])
@@ -141,6 +144,43 @@ class DepotTests(unittest.TestCase):
             result["consumption_rates"]["30012"]["per_day"], 40 / 7, places=6
         )
         self.assertEqual(result["drops_since_snapshot"], {})
+
+    def test_drops_missing_from_the_item_index_are_skipped_and_returned(self) -> None:
+        """#73：2026-11-28 早场的真实掉落组合；`Unknown` 和还没进索引的新物品跳过、照记其余。"""
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "depot.json"
+            # 故意不放雪地用多功能探测器：模拟新活动物品还没进 item_index。
+            maa_common.atomic_write_json(
+                root / "item_index.json",
+                {"31053": {"name": "化合切削液"}, "4001": {"name": "龙门币"}, "5001": {"name": "声望"}},
+            )
+            config: maa_common.Config = {"maa_resource_dir": str(root)}
+            pairs = maa_daily._drop_pairs([
+                "total drops: Unknown × 1, furni × 1, 化合切削液 × 27, 声望 × 10836, "
+                "雪地用多功能探测器 × 674, 龙门币 × 10836"
+            ])
+            unindexed = maa_depot.record_drops(pairs, config, path=path)
+            state = json.loads(path.read_text("utf-8"))
+            self.assertEqual(unindexed, {"Unknown": 1, "雪地用多功能探测器": 674})
+            self.assertEqual(set(state["drops_since_snapshot"]), {"31053", "4001", "5001"})
+            self.assertEqual(state["items"]["31053"], {"name": "化合切削液", "quantity": 27})
+
+            # 全是认不出的也不抛，库存里什么都不添。
+            self.assertEqual(
+                maa_depot.record_drops([("Unknown", 2)], config, path=path), {"Unknown": 2}
+            )
+            self.assertEqual(json.loads(path.read_text("utf-8"))["items"], state["items"])
+
+            # 真异常照旧抛：格式错误、根本没有 item_index。
+            with self.assertRaisesRegex(RuntimeError, "掉落增量格式错误"):
+                maa_depot.record_drops([("Unknown", 0)], config, path=path)
+            with self.assertRaisesRegex(RuntimeError, "掉落增量格式错误"):
+                maa_depot.record_drops([(" ", 3)], config, path=path)
+            with self.assertRaisesRegex(RuntimeError, "找不到 MaaCore item_index.json"):
+                maa_depot.record_drops(
+                    [("化合切削液", 1)], {"maa_resource_dir": str(root / "missing")}, path=path
+                )
 
     def test_failed_real_scan_never_calls_the_snapshot_writer(self) -> None:
         context = unittest.mock.MagicMock()

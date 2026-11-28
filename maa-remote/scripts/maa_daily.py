@@ -2495,6 +2495,34 @@ def _salvage_run(
     return code, out, ["代理指挥失误熔断，已补跑剩余任务（不含刷理智）。", *err]
 
 
+def record_farming_drops(lines: list[str], config: Config) -> tuple[str, dict[str, int]]:
+    """两个刷理智块的掉落一起回写库存估算（四期步骤 3b），返回 `(inventory_error, unindexed_drops)`。
+
+    item_index 里查不到的掉落（`Unknown`、还没进索引的新物品）只跳过、照记其余，进
+    `unindexed_drops`，不算失败（#73）；格式错误、没有 item_index、写不进文件才是
+    `inventory_error`，整场判红。
+    """
+    fight_lines = farming_sections(lines)
+    drops = _drop_pairs(fight_lines) if fight_lines else []
+    if not drops:
+        return "", {}
+    try:
+        return "", maa_depot.record_drops(drops, config, at=now_beijing())
+    except Exception as exc:  # noqa: BLE001 — (c) 掉落记账失败只进战报 inventory_error
+        return f"{type(exc).__name__}: {exc}", {}
+
+
+def inventory_notes(inventory_error: str, unindexed_drops: dict[str, int] | None) -> list[str]:
+    """战报备注里掉落记账的那几行：记账失败（判红），或者跳过了哪些认不出的掉落（不判红，#73）。"""
+    notes: list[str] = []
+    if inventory_error:
+        notes.append(f"库存增量记录失败：{inventory_error}")
+    if unindexed_drops:
+        listed = "、".join(f"{name} ×{count}" for name, count in unindexed_drops.items())
+        notes.append(f"物品表里查不到这些掉落，没记进库存估算：{listed}；其余掉落照常记账。")
+    return notes
+
+
 def report_payload(
     *,
     ok: bool,
@@ -2511,6 +2539,7 @@ def report_payload(
     proxy_refunded: int = 0,
     connect_retries: int = 0,
     inventory_error: str = "",
+    unindexed_drops: dict[str, int] | None = None,
     offline_retries: int = 0,
     offline_gave_up: bool = False,
     cancelled: bool = False,
@@ -2556,8 +2585,7 @@ def report_payload(
         notes.append(f"截图不是游戏主页：{home_verify_detail}")
     if cleanup_errors:
         notes.append("清理异常：" + "；".join(cleanup_errors))
-    if inventory_error:
-        notes.append(f"库存增量记录失败：{inventory_error}")
+    notes.extend(inventory_notes(inventory_error, unindexed_drops))
     embed: dict[str, Any] = {
         "title": (
             f"⏹️ MAA 日常·{label}已停止"
@@ -2862,6 +2890,15 @@ def daily_failure(
     return "unknown"
 
 
+def _rescue_kind(counts: dict[str, int] | None) -> str | None:
+    """场次索引的 `rescue`：熔断后补跑过算 `salvage`，只改刷了后备关算 `fallback`。"""
+    if counts and counts.get("salvage"):
+        return "salvage"
+    if counts and counts.get("fallback"):
+        return "fallback"
+    return None
+
+
 def record_daily_run(
     *,
     phase: str,
@@ -2877,22 +2914,19 @@ def record_daily_run(
     restarts: int | None = None,
     game_exits: int | None = None,
     fights: list[dict[str, Any]] | None = None,
+    unindexed_drops: dict[str, int] | None = None,
 ) -> None:
     """一场日常结束，往 `runs/index.jsonl` 追加一行（#66）。永不抛。
 
     `fights` 是每块跑过的刷理智 `{stage, times, wiped}`（`fight_outcomes()`），没开打的场是
-    空表；它是「代理失误暂停自动选」唯一的证据（#70）。
+    空表；它是「代理失误暂停自动选」唯一的证据（#70）。`unindexed_drops` 是没记进库存的
+    认不出的掉落 `{名字: 数量}`，只在有的时候写这个键（#73）。
 
     `retries` / `restarts` / `game_exits` 拿不到就是 None；`window_fixes` / `rescue` 来自进度文件的说明计数。
     """
     try:
         finished = now_beijing()
         counts = progress.counts if progress is not None else None
-        rescue = None
-        if counts and counts.get("salvage"):
-            rescue = "salvage"
-        elif counts and counts.get("fallback"):
-            rescue = "fallback"
         fight_on = bool((plan.get("tasks") or {}).get("fight", True))
         row: dict[str, Any] = {
             "id": progress.run_id if progress is not None else make_run_id(phase, started),
@@ -2910,11 +2944,13 @@ def record_daily_run(
             "game_exits": game_exits,
             "fights": list(fights or []),
             "window_fixes": counts.get("screen_lost", 0) if counts is not None else None,
-            "rescue": rescue,
+            "rescue": _rescue_kind(counts),
             "report": report,
             "progress": str(progress.path) if progress is not None else None,
             "log": str(log_path) if log_path is not None else None,
         }
+        if unindexed_drops:
+            row["unindexed_drops"] = dict(unindexed_drops)
     except Exception as exc:  # noqa: BLE001 — (c) 索引只是统计，拼不出来不能拖垮跑场（#66）
         print(f"场次索引没写成：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return
@@ -3124,7 +3160,6 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         home_verified: bool | None = None
         home_verify_detail = ""
         cleanup_errors: list[str] = []
-        inventory_error = ""
         salvage_log_path: Path | None = None
         connect_retries = 0
         offline_retries = 0
@@ -3337,15 +3372,8 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
             if stage_manager_paused:
                 maa_playcover.restore_stage_manager()
 
-        # 两个刷理智块的掉落一起回写库存估算（四期步骤 3b）。
-        fight_lines = farming_sections(stdout_lines + stderr_lines)
-        drops = _drop_pairs(fight_lines) if fight_lines else []
-        if drops:
-            try:
-                maa_depot.record_drops(drops, config, at=now_beijing())
-            except Exception as exc:  # noqa: BLE001 — (c) 掉落记账失败只进战报 inventory_error
-                inventory_error = f"{type(exc).__name__}: {exc}"
-
+        # 掉落回写库存估算；认不出的掉落只记下来、不判红（#73）。
+        inventory_error, unindexed_drops = record_farming_drops(stdout_lines + stderr_lines, config)
         duration = (now_beijing() - started).total_seconds()
         # 代理指挥失误到一关没打成，就算后面的链条都补回来了也不算成功——得让人
         # 看见红色去修作战录像，否则理智白挂在那儿谁也不知道。
@@ -3417,6 +3445,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
             proxy_refunded=proxy_refunded,
             connect_retries=connect_retries,
             inventory_error=inventory_error,
+            unindexed_drops=unindexed_drops,
             offline_retries=offline_retries,
             offline_gave_up=any(OFFLINE_GAVE_UP in line for line in stderr_lines),
             cancelled=cancelled,
@@ -3502,6 +3531,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
                 {"stage": item["stage"], "times": item["times"], "wiped": item["wiped"]}
                 for item in fights
             ],
+            unindexed_drops=unindexed_drops,
         )
         merge_last_run(finished)
         marks["finished"] = True
