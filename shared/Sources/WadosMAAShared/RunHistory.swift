@@ -135,6 +135,11 @@ public enum RunHistory {
         "prefight": "开打前出了问题",
         "stopped": "中途停下了",
         "stage_failed": "有的关没打过",
+        // 没开跑的定时场（maa-remote 不变量 #74），旧版 App 认不出时原因显示为空。
+        "missed": "到点没有开始",
+        "lock_conflict": "游戏被别的任务占着，没有开始",
+        "plan_card": "开始前的准备一直没做完",
+        "crashed": "程序出错退出了",
     ]
 
     public static let skipText: [String: String] = [

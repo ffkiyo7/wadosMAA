@@ -219,6 +219,24 @@ import Testing
         #expect(try row(#"{"stage":"TL-9"}"#).stageCategory == "normal")
     }
 
+    @Test func unstartedSessionRowsReadWithReasons() throws {
+        // 守护进程补记的行：没有 finished_at / duration_seconds，多了 detail / recorded_at。
+        let line = #"""
+            {"schema_version":1,"id":"2026-11-28-pm-220000","kind":"daily","phase":"pm","stage":"","started_at":"2026-11-28T22:00:00+08:00","finished_at":null,"duration_seconds":null,"status":"failed","failure":"missed","detail":"到点时守护进程没在运行","plan_card":"missed","recorded_at":"2026-11-29T00:00:05+08:00"}
+            {"schema_version":1,"id":"2026-11-28-am-080000","phase":"am","status":"failed","failure":"以后才有的原因"}
+            """#
+        let rows = RunHistory.parse(Data(line.utf8))
+        #expect(rows.map(\.id) == ["2026-11-28-am-080000", "2026-11-28-pm-220000"])
+        let missed = try #require(rows.last)
+        #expect(missed.reason == "到点没有开始")
+        #expect(missed.endedAt == nil)
+        #expect(missed.startedAt != nil)
+        #expect(rows.first?.reason == "")
+        for failure in ["missed", "lock_conflict", "plan_card", "crashed"] {
+            #expect(RunHistory.failureText[failure]?.isEmpty == false)
+        }
+    }
+
     @Test func copilotRecordKeepsWonAndTotal() throws {
         let record = try #require(
             RunRecord(row: [
