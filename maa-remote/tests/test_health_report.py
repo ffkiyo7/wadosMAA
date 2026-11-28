@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 # 必须先于任何 scripts/ 模块：把 HOME 换成临时目录，碰真实 home / 外网当场炸。
 import _isolation  # noqa: E402
 import health_report  # noqa: E402
+import maa_common  # noqa: E402
 
 NOW = datetime(2026, 11, 27, 12, 0, tzinfo=health_report.BEIJING)
 
@@ -108,6 +109,28 @@ class RunIndexTests(unittest.TestCase):
         self.assertAlmostEqual(stats["total"]["success_rate"], 2 / 6)
         self.assertEqual(stats["failures"], {"proxy": 2, "task_failed": 1})
 
+    def test_unstarted_sessions_count_as_failures_and_are_listed_apart(self) -> None:
+        rows = [
+            _row(26, "success", plan_card="ok"),
+            _row(26, "success", phase="pm", plan_card="failed"),
+            _row(25, "failed", failure="missed", plan_card="missed"),
+            _row(25, "failed", phase="pm", failure="lock_conflict"),
+            _row(24, "failed", failure="task_failed", plan_card="missed"),
+            _row(24, "skipped", phase="pm", plan_card="failed"),
+        ]
+        stats = health_report.run_stats(rows)
+        self.assertAlmostEqual(stats["total"]["success_rate"], 2 / 5)  # 错过、锁冲突都在分母里
+        self.assertEqual(stats["unstarted"], {"missed": 1, "lock_conflict": 1})
+        self.assertEqual(stats["plan_card_bad"], 3)  # 照跑了的才算，没开跑的已经单列
+        text = "\n".join(health_report.render_runs({**stats, "index": "x", "exists": True, "since": NOW.isoformat(),
+                                                    "rows_read": 6, "in_window": 6, "bad_lines": 0, "newer_lines": 0,
+                                                    "out_of_window": 0, "untimed": 0, "limits": health_report.LIMITS}))
+        self.assertIn("没开跑的定时场（错过 / 锁冲突 / 计划卡 / 崩溃）：missed 1、lock_conflict 1", text)
+        self.assertIn("计划卡没跑成、日常照跑的场：3", text)
+
+    def test_unstarted_failures_match_the_runtime(self) -> None:
+        self.assertEqual(health_report.UNSTARTED_FAILURES, maa_common.UNSTARTED_FAILURES)
+
     def test_groups_by_kind_and_phase(self) -> None:
         rows = [
             _row(26, "success"),
@@ -150,7 +173,7 @@ class RunIndexTests(unittest.TestCase):
         self.assertEqual((section["in_window"], section["out_of_window"]), (2, 1))
         self.assertEqual((section["bad_lines"], section["newer_lines"]), (1, 1))
         self.assertEqual(section["failures"], {"proxy": 1})
-        self.assertIn("不进索引", section["limits"])
+        self.assertIn("#74 上线起才进索引", section["limits"])
 
 
 class HomeTests(unittest.TestCase):

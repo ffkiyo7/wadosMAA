@@ -268,7 +268,9 @@ PHASE_LABELS = {"am": "早场", "pm": "晚场", "now": "手动", "batch": "一�
 STATUS_COLUMNS = ("success", "failed", "cancelled", "skipped")
 STATUS_LABELS = {"success": "成功", "failed": "失败", "cancelled": "取消", "skipped": "跳过", "running": "没结束"}
 FLAG_FIELDS = ("retries", "restarts", "game_exits", "rescue")
-LIMITS = "错过、锁冲突、计划卡失败现在不进索引（证据批第一条），成功率偏高。"
+# 没开跑的定时场记成失败（不变量 #74），同 maa_common.UNSTARTED_FAILURES。
+UNSTARTED_FAILURES = ("missed", "lock_conflict", "plan_card", "crashed")
+LIMITS = "错过、锁冲突、计划卡失败从 #74 上线起才进索引（记成失败、计入分母），之前的场不补，那段成功率偏高。"
 
 
 def read_run_index(path: Path) -> Dict[str, Any]:
@@ -356,14 +358,21 @@ def run_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     groups: Dict[Tuple[str, str], Counter] = {}
     total: Counter = Counter()
     failures: Counter = Counter()
+    unstarted: Counter = Counter()
+    plan_card_bad = 0
     flags = {field: 0 for field in FLAG_FIELDS}
     for row in rows:
         status = str(row.get("status") or "unknown")
         key = (str(row.get("kind") or "unknown"), phase_group(row))
         groups.setdefault(key, Counter())[status] += 1
         total[status] += 1
-        if status == "failed":
-            failures[str(row.get("failure") or "（没写）")] += 1
+        failure = str(row.get("failure") or "（没写）") if status == "failed" else ""
+        if failure:
+            failures[failure] += 1
+        if failure in UNSTARTED_FAILURES:
+            unstarted[failure] += 1
+        elif row.get("plan_card") in ("failed", "missed"):
+            plan_card_bad += 1
         for field in FLAG_FIELDS:
             flags[field] += 1 if _nonzero(row.get(field)) else 0
     kind_order = list(KIND_LABELS)
@@ -381,6 +390,8 @@ def run_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         ],
         "total": {"counts": dict(total), "success_rate": success_rate(total)},
         "failures": dict(failures.most_common()),
+        "unstarted": dict(unstarted.most_common()),
+        "plan_card_bad": plan_card_bad,
         "flags": flags,
         "wiped": _wiped_fights(rows),
     }
@@ -569,6 +580,8 @@ def render_runs(section: Mapping[str, Any]) -> List[str]:
     )
     out += ["", *_run_table(section), "", "成功率 = 成功 /（成功 + 失败 + 取消），跳过单列。", ""]
     out.append(f"- 失败原因：{_counts_text(section['failures'])}")
+    out.append(f"- 其中没开跑的定时场（错过 / 锁冲突 / 计划卡 / 崩溃）：{_counts_text(section['unstarted'])}")
+    out.append(f"- 计划卡没跑成、日常照跑的场：{section['plan_card_bad']}")
     out.append(f"- `retries` / `restarts` / `game_exits` / `rescue` 不为 0 的场数：{_counts_text(section['flags']) if any(section['flags'].values()) else '都是 0'}")
     wiped = "、".join(f"{w['stage']}（{w['run']}）" for w in section["wiped"]) or NONE_TEXT
     out.append(f"- 代理失误的关（`fights` 里 `wiped`）：{wiped}")

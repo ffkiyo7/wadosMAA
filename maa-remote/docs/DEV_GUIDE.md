@@ -748,7 +748,7 @@ python3 tools/structure.py --baseline                         # 打印按现状�
 python3 tools/health_report.py --home ~/.wados-maa [--days 30] [--json]
 ```
 
-健康报告只读（不写文件、不联网、不碰 `run.lock`）：四类白名单剩几条、最近一次缩小和层表 / 豁免表最近一次改动的提交、运维脚本写哪些文件；最近 N 天的场次成功率（成功 /（成功 + 失败 + 取消），跳过单列）、失败分布、代理失误的关；fix /（feat + fix + refactor）按目录分。默认 Markdown，可以直接贴进 HANDOFF。错过、锁冲突、计划卡失败还不进索引，成功率偏高。
+健康报告只读（不写文件、不联网、不碰 `run.lock`）：四类白名单剩几条、最近一次缩小和层表 / 豁免表最近一次改动的提交、运维脚本写哪些文件；最近 N 天的场次成功率（成功 /（成功 + 失败 + 取消），跳过单列）、失败分布、代理失误的关；fix /（feat + fix + refactor）按目录分。默认 Markdown，可以直接贴进 HANDOFF。没开跑的定时场（#74：错过、锁冲突、计划卡、崩溃）记成失败、计入分母，另列一行；计划卡没跑成、日常照跑的场单独计数。#74 上线前的场不补，那段成功率偏高。
 
 ### CI（GitHub Actions）
 仓库根 `.github/workflows/tests.yml`：push 到 `main` 和 PR、且动了 `maa-remote/**` 才跑，`runs-on: macos-latest`。**unittest**：Python 3.11 / 3.12，每个版本runner HOME 和 `HOME="$(mktemp -d)"` 各跑一遍；**lint**：ruff + pyright（`pip install uv==<版本>`）。action 钉 commit SHA（行尾注释写 tag）。CI 上没有 PyYAML、Hermes venv、PlayCover、maa-cli：`needs_yaml` 的用例 skip，新用例不许因缺本机资源而红。本地模拟 CI：干净 HOME + `TZ=UTC`，discover 前把`_isolation.yaml_python` 换成 `lambda: None`，应是 `OK (skipped=10)`。推 `.github/workflows/` 要 token 带 `workflow` scope。
