@@ -13,7 +13,7 @@
 
 - 分支：平时在 `dev` 上提交；`main` = 线上已部署的版本。部署用的 worktree `~/Developer/wados-maa-deploy` 固定在 `main`。
 - 远端：`origin` = `github.com/ffkiyo7/wadosMAA`；`upstream-gui` = 官方 MaaMacGui，只留作参考，**不再合并**。
-- 旧仓库 `~/Developer/personal/maa-remote`、`~/Developer/forks/MaaMacGui` 只读备查。合仓时自有提交被改写过，旧文档里的提交号在新仓库查不到时去旧仓库查。
+- 旧仓库 `~/Developer/forks/MaaMacGui` 只读备查；旧 maa-remote 的本地目录 2026-11-30 已删，要查去 `github.com/ffkiyo7/maa-remote`（`main` 只到 2026-11-05 的 dce5e97）。合仓时自有提交被改写过，旧文档里的提交号在新仓库查不到时去这两处查。
 
 开工前先读：
 
