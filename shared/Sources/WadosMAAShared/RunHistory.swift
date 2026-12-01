@@ -128,6 +128,7 @@ public enum RunHistory {
         "screen_lost": "游戏画面一直拿不到",
         "timeout": "超时了",
         "proxy": "代理指挥失误，一关没打成",
+        "hot_update": "联网更新没成，没有开始",
         "task_failed": "有的事没做完",
         "not_home": "最后没回到游戏主页",
         "cleanup": "关游戏时出了问题",

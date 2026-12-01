@@ -197,6 +197,15 @@ GAME_EXITED_NOTE = "游戏中途退出"
 # `run_maa_resilient()` 放弃「游戏中途退出」重开时说明里的固定词，调用方据此跳过补跑。
 GAME_EXIT_GAVE_UP = "不再重开"
 GAME_EXIT_SKIP_NOTE = "游戏中途退出、没能接着跑完，补跑跳过。"
+# maa-cli 每次 `maa run` 都先联网核对热更新文件，连不上就直接退出，不用本地缓存
+# （2026-12-01 晚场）。cli.toml 的 `[resource] auto_update = false` 管不到这一步。
+HOT_UPDATE_START = "Updating hot update files..."
+HOT_UPDATE_DONE = "Hot update completed successfully"
+# 我们写的重试说明的开头；`run_past_hot_update()` 放弃时的固定词，失败分类和通知都按它认。
+HOT_UPDATE_NOTE = "联网更新没成"
+HOT_UPDATE_GAVE_UP = "联网更新一直没成"
+# 通知正文第一行、战报备注。
+HOT_UPDATE_HEADLINE = "联网更新没成，没有开始"
 # 这几个返回码是本脚本自己写上去的，不是「没连上」——重开一趟只会重复同一件事。
 SELF_ASSIGNED_CODES = (124, PROXY_BREAK_CODE, GAME_EXITED_CODE, 130)
 # 进度消息的编辑节流，同时也是熔断的采样间隔——扫一遍全部日志行不便宜，
@@ -973,7 +982,11 @@ def never_saw_the_game(lines: list[str]) -> bool:
     """整份日志只有截图失败、任务起止和收尾汇总（`NO_FRAME_LINE_RES`），没有一行别的。"""
     for raw in lines:
         line = raw.strip()
-        if not line or line in CONNECT_FAILURE_MARKERS or line.startswith(SCREENCAP_SETTLE_NOTE):
+        if (
+            not line
+            or line in CONNECT_FAILURE_MARKERS
+            or line.startswith((SCREENCAP_SETTLE_NOTE, HOT_UPDATE_NOTE))
+        ):
             continue
         if not any(pattern.fullmatch(line) for pattern in NO_FRAME_LINE_RES):
             return False
@@ -1175,6 +1188,8 @@ PROGRESS_NOTES = {
     "screen_lost": "游戏画面丢了，已把游戏窗口摆回来",
     "connect_retry": "游戏画面没拿到，{wait}后摆好窗口再试（{n}/{limit}）",
     "connect_gave_up": "游戏画面一直拿不到，不再重试",
+    "hot_update_retry": "联网更新没成，{wait}后再试（{n}/{limit}）",
+    "hot_update_gave_up": "联网更新一直没成，不再重试",
     "offline_retry": "游戏没登录上，{wait}后重启（{n}/{limit}）",
     "offline_gave_up": "游戏一直没登录上，不再重启",
     "game_exited": "游戏中途退出了，重开后接着跑（{n}/{limit}）",
@@ -2111,6 +2126,97 @@ def run_maa(
     return return_code, stdout_lines, stderr_lines
 
 
+def hot_update_failed(lines: list[str], return_code: int) -> str:
+    """这一趟死在热更新这一步（游戏还没连）时返回 maa-cli 的报错，否则空串（不变量 #77）。
+
+    四条都满足才算：返回码非零且不是我们自己写的、打过 `HOT_UPDATE_START`、没打过
+    `HOT_UPDATE_DONE`、没有任何任务开始过（流式起止行、收尾汇总一行都没有）。报错写成
+    `Error: Network error（io: unexpected end of file）`，括号里是 `Caused by:` 下面的原因。
+    """
+    if return_code == 0 or return_code in SELF_ASSIGNED_CODES:
+        return ""
+    text = [line.strip() for line in lines if line.strip()]
+    if HOT_UPDATE_START not in text or HOT_UPDATE_DONE in text or _any_task_seen(text):
+        return ""
+    head = next((i for i, line in enumerate(text) if line.startswith("Error:")), None)
+    if head is None:
+        return f"maa-cli 没写报错，返回码 {return_code}"
+    causes = [line for line in text[head + 1:] if line != "Caused by:"]
+    return text[head] + (f"（{'；'.join(causes)}）" if causes else "")
+
+
+def _any_task_seen(lines: list[str]) -> bool:
+    return any(
+        _TASK_EVENT_RE.fullmatch(line) or _SUMMARY_HEAD_RE.match(line) or _SUMMARY_RESULT_RE.match(line)
+        for line in lines
+    )
+
+
+def run_past_hot_update(
+    config: Config,
+    log_path: Path,
+    *args: Any,
+    timeout: int,
+    append: bool = False,
+    progress: RunProgressFile | None = None,
+    **kwargs: Any,
+) -> tuple[int, list[str], list[str]]:
+    """`run_maa()`，死在热更新这一步时等 `hot_update_retry_delay` 秒再来一趟（不变量 #77）。
+
+    这时游戏还没连、一个键都没点过，重来是安全的。最多 `hot_update_retry_limit` 次，共用
+    `timeout` 这份预算。死掉那几趟的输出只留在日志文件里，交回去的是我们写的说明加最后一趟
+    的输出；到底没成时最后一行说明带 `HOT_UPDATE_GAVE_UP` 和 maa-cli 的报错。
+    """
+    limit = max(0, int(config.get("hot_update_retry_limit", 2)))
+    delay = max(0, int(config.get("hot_update_retry_delay", 60)))
+    started = time.monotonic()
+    notes: list[str] = []
+    retries = 0
+
+    def say(message: str, kind: str, **values: Any) -> None:
+        notes.append(message)
+        _append_log(log_path, message)
+        if progress is not None:
+            progress.note(kind, **values)
+
+    while True:
+        remaining = timeout - int(time.monotonic() - started)
+        code, out, err = run_maa(
+            config, log_path, *args, timeout=remaining, append=append, progress=progress, **kwargs
+        )
+        append = True
+        error = hot_update_failed(out + err, code)
+        if not error:
+            return code, out, notes + err
+        stamp = f"{now_beijing():%H:%M:%S}"
+        left = timeout - int(time.monotonic() - started)
+        if retries >= limit or left - delay < MIN_RUN_TIMEOUT_SECONDS:
+            say(f"{HOT_UPDATE_GAVE_UP}（{stamp}，重试 {retries} 次）：{error}", "hot_update_gave_up")
+            return code, out, err + notes
+        retries += 1
+        say(
+            f"{HOT_UPDATE_NOTE}（{stamp}）：{error}。没有任务开始，等 {delay}s 再试第 {retries} 次（最多 {limit} 次）。",
+            "hot_update_retry", wait=_wait_text(delay), n=retries, limit=limit,
+        )
+        time.sleep(delay)
+
+
+def hot_update_gave_up(lines: list[str]) -> str:
+    """整场死在热更新这一步时返回放弃那一行说明；有任何任务开始过就是别的原因，返回空串。"""
+    text = [line.strip() for line in lines if line.strip()]
+    if _any_task_seen(text):
+        return ""
+    return _line_with(text, HOT_UPDATE_GAVE_UP, prefix=HOT_UPDATE_GAVE_UP) or ""
+
+
+def headline_note(fights: list[dict[str, Any]], activity_stages: list[str], lines: list[str]) -> str:
+    """通知正文第一行、战报备注要先说的那句：刷理智打空（#70），或热更新没成、没有开始（#77）。"""
+    wiped = proxy_wipe_note(fights, activity_stages)
+    if wiped:
+        return wiped
+    return HOT_UPDATE_HEADLINE if hot_update_gave_up(lines) else ""
+
+
 def run_maa_resilient(
     config: Config,
     log_path: Path,
@@ -2174,7 +2280,7 @@ def run_maa_resilient(
         remaining = budget - int(time.monotonic() - started)
         # 游戏中途退出过时，前几趟真跑完的任务链要留给战报（掉线重开只丢这一趟的输出）。
         kept_out, kept_err = list(stdout_all), list(stderr_all)
-        code, out, err = run_maa(
+        code, out, err = run_past_hot_update(
             config,
             log_path,
             token,
@@ -2458,7 +2564,7 @@ def _fallback_fight_run(
     atomic_write_text(task_path, render_daily_toml(retry_plan, config))
     if progress is not None:
         progress.note("fallback", stage=plan_stage_label(plan), spare=retry_plan.get("stage"))
-    code, out, err = run_maa(
+    code, out, err = run_past_hot_update(
         config,
         log_path,
         token,
@@ -2506,7 +2612,7 @@ def _salvage_run(
     atomic_write_text(task_path, render_daily_toml(retry_plan, config))
     if progress is not None:
         progress.note("salvage")
-    code, out, err = run_maa(
+    code, out, err = run_past_hot_update(
         config,
         log_path,
         token,
@@ -2571,7 +2677,7 @@ def report_payload(
     cancelled: bool = False,
     game_exits: int = 0,
     game_exit_gave_up: bool = False,
-    proxy_note: str = "",
+    headline: str = "",
 ) -> dict[str, Any]:
     label = PHASE_LABELS[phase]
     notes: list[str] = []
@@ -2596,9 +2702,9 @@ def report_payload(
             f"游戏连接失败（MaaTools 没连上或截图为空），已重开 {connect_retries} 趟 maa run。"
             "偶发可以不管；每天都撞上就检查游戏窗口是否独占 MAA-Game 虚拟屏。"
         )
-    if proxy_note:
-        # 打空的关、改刷了哪关、这关之后还会不会自动选（`proxy_wipe_note()`，#70）。
-        notes.append(proxy_note)
+    if headline:
+        # 打空的关、改刷了哪关、这关之后还会不会自动选（#70），或联网更新没成（#77）：`headline_note()`。
+        notes.append(headline)
     elif proxy_batches:
         notes.append(
             f"代理指挥失误 {proxy_batches} 批，理智已返还 ×{proxy_refunded}，实际一关没打成。"
@@ -2960,6 +3066,7 @@ FAILURE_DETAIL = {
     "screen_lost": "游戏画面一直拿不到",
     "timeout": "maa run 超时被停掉",
     "proxy": "代理指挥失误，一次没打成",
+    "hot_update": "联网更新没成，没有开始",
     "task_failed": "任务块没做完",
     "not_home": "截图不在主页",
     "cleanup": "关游戏出错",
@@ -3101,6 +3208,9 @@ def daily_verdict(
         ("timeout", timed_out, lambda: (running.get("block"), _line_with(text, "maa run 超时"))),
         ("proxy", bool(proxy_batches), lambda: (wiped.get("block"), wiped.get("line"))),
         ("task_failed", bool(blocks), lambda: (first["block"], first["line"])),
+        ("hot_update", return_code != 0 and bool(hot_update_gave_up(text)), lambda: (
+            None, hot_update_gave_up(text),
+        )),
         ("unknown", return_code != 0, lambda: (None, last)),
         ("not_home", home_verified is False, lambda: (None, home_verify_detail or None)),
         ("cleanup", bool(cleanup_errors), lambda: (None, "；".join(cleanup_errors)[:EVIDENCE_LINE_LIMIT])),
@@ -3695,8 +3805,8 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         fights = fight_outcomes(stdout_lines + stderr_lines, plan)
         proxy_batches, proxy_refunded = wiped_out_totals(fights)
         activity_stages = {str(stage).strip() for stage in (config.get("activity_stages") or [])}
-        proxy_note = proxy_wipe_note(
-            fights, [item["stage"] for item in fights if item["stage"] in activity_stages]
+        headline = headline_note(
+            fights, [item["stage"] for item in fights if item["stage"] in activity_stages], stdout_lines + stderr_lines
         )
         game_exits = game_exit_count(stderr_lines)
         game_exit_gave_up = return_code == GAME_EXITED_CODE or any(
@@ -3762,7 +3872,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
             cancelled=cancelled,
             game_exits=game_exits,
             game_exit_gave_up=game_exit_gave_up and not cancelled,
-            proxy_note=proxy_note,
+            headline=headline,
         )
         report_error = write_report_file(report_path, payload)
         if (session_open or cancelled) and token and channel_id:
@@ -3781,8 +3891,8 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         notify_body = (
             startup_error[:300]
             if (not ok and not cancelled and startup_error)
-            # 打空了就先说改刷了哪关、这关之后怎么办，再接逐项结果（#70）。
-            else ("\n".join(part for part in (proxy_note, summary) if part))[:400]
+            # 打空了先说改刷了哪关、这关之后怎么办（#70），联网更新没成先说这个（#77），再接逐项结果。
+            else ("\n".join(part for part in (headline, summary) if part))[:400]
             or f"总耗时 {_format_duration(duration)}"
         )
         maa_notify.notify(

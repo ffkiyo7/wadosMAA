@@ -248,6 +248,8 @@ class Config(TypedDict, total=False):
     maa_disable_proxy: bool
     connect_retry_limit: int
     connect_retry_delay: int
+    hot_update_retry_limit: int
+    hot_update_retry_delay: int
     offline_retry_limit: int
     offline_retry_delays: list[int]
     maa_run_timeout: int

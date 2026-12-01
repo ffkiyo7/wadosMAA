@@ -2374,6 +2374,154 @@ class FailureEvidenceTests(DailyExecuteHarness, unittest.TestCase):
         self.assertIn("任务块「启动国服」", row["detail"])
 
 
+# 2026-12-01 22:00 晚场的真实日志（去掉开头的摆窗行，一字不改）：`api.maa.plus` 连不上，maa-cli
+# 在热更新这一步就退出，任务一个没跑。旧代码不重试，索引记成 `task_failed`。
+REAL_1201_PM_LOG = [
+    "Updating hot update files...",
+    "Error: Network error",
+    "",
+    "Caused by:",
+    "    io: unexpected end of file",
+]
+HOT_UPDATE_OK_LOG = [
+    "Updating hot update files...", "Hot update completed successfully",
+    "Detected connection with PlayTools", "StartUp Start", "StartUp Completed", "Custom Completed",
+]
+
+
+class HotUpdateRetryTests(DailyExecuteHarness, unittest.TestCase):
+    """不变量 #77：死在热更新这一步（一个任务都没开始）才重试，放弃时写清原因、单独归类。"""
+
+    def setUp(self) -> None:
+        isolate_stage_index(self)
+
+    def _run(
+        self, attempts: list[Any], config: dict[str, Any] | None = None, *, clock: list[float] | None = None,
+    ) -> tuple[int, list[str], list[str]]:
+        self.progress = unittest.mock.MagicMock()
+        with tempfile.TemporaryDirectory() as raw, contextlib.ExitStack() as stack:
+            log_path = Path(raw) / "run.log"
+            self.runner = stack.enter_context(patch.object(maa_daily, "run_maa", side_effect=attempts))
+            self.sleep = stack.enter_context(patch.object(maa_daily.time, "sleep"))
+            if clock is not None:
+                stack.enter_context(patch.object(maa_daily.time, "monotonic", side_effect=clock))
+            result = maa_daily.run_past_hot_update(
+                cast(maa_common.Config, config or {}), log_path, "token", "1", "2",
+                maa_common.normalize_plan({"stage": "OS-9"}), timeout=3000, progress=self.progress,
+            )
+            self.log_text = log_path.read_text("utf-8") if log_path.exists() else ""
+        return result
+
+    # --- 判据 -----------------------------------------------------------------
+    def test_the_real_1201_evening_is_recognised_with_its_cause(self) -> None:
+        self.assertEqual(
+            maa_daily.hot_update_failed(REAL_1201_PM_LOG, 1), "Error: Network error（io: unexpected end of file）"
+        )
+
+    def test_anything_past_the_hot_update_is_not_retried(self) -> None:
+        cases = {
+            "热更新已完成": (HOT_UPDATE_OK_LOG[:2] + ["Error: Network error"], 1),
+            "任务开始过": (REAL_1201_PM_LOG + ["StartUp Start"], 1),
+            "有收尾汇总": (REAL_1201_PM_LOG + ["[启动国服] 22:00:14 - Unfinished"], 1),
+            "没到热更新": (["Error: Failed to load config"], 1),
+            "返回码是 0": (REAL_1201_PM_LOG, 0),
+            **{f"自己写的 {code}": (REAL_1201_PM_LOG, code) for code in maa_daily.SELF_ASSIGNED_CODES},
+        }
+        for name, (lines, code) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(maa_daily.hot_update_failed(lines, code), "")
+
+    # --- 重试 -----------------------------------------------------------------
+    def test_it_waits_a_minute_and_the_next_attempt_stands(self) -> None:
+        code, out, err = self._run([(1, [], REAL_1201_PM_LOG), (0, HOT_UPDATE_OK_LOG, [])])
+        self.assertEqual((code, out), (0, HOT_UPDATE_OK_LOG))
+        self.sleep.assert_called_once_with(60)
+        self.assertEqual([call.kwargs["append"] for call in self.runner.call_args_list], [False, True])
+        # 死掉那一趟的输出不交回去，只留说明；说明也写进日志。
+        self.assertEqual(len(err), 1)
+        self.assertIn("Error: Network error（io: unexpected end of file）", err[0])
+        self.assertIn("等 60s 再试第 1 次（最多 2 次）", self.log_text)
+        self.progress.note.assert_called_once_with("hot_update_retry", wait="1 分钟", n=1, limit=2)
+        self.assertEqual(maa_daily.hot_update_gave_up(out + err), "")
+
+    def test_it_gives_up_after_two_retries_and_says_why(self) -> None:
+        code, out, err = self._run([(1, [], REAL_1201_PM_LOG)] * 3)
+        self.assertEqual((code, self.runner.call_count, self.sleep.call_count), (1, 3, 2))
+        self.assertTrue(err[-1].startswith(maa_daily.HOT_UPDATE_GAVE_UP))
+        self.assertIn("重试 2 次）：Error: Network error（io: unexpected end of file）", err[-1])
+        self.assertEqual(self.log_text.splitlines()[-1], err[-1])
+        self.assertEqual(
+            [call.args[0] for call in self.progress.note.call_args_list],
+            ["hot_update_retry", "hot_update_retry", "hot_update_gave_up"],
+        )
+        self.assertEqual(maa_daily.hot_update_gave_up(out + err), err[-1])
+
+    def test_retrying_can_be_turned_off_but_still_says_why(self) -> None:
+        _code, _out, err = self._run([(1, [], REAL_1201_PM_LOG)], {"hot_update_retry_limit": 0})
+        self.assertEqual(self.runner.call_count, 1)
+        self.assertIn("重试 0 次", err[-1])
+
+    def test_the_wait_comes_out_of_the_same_budget(self) -> None:
+        self._run(
+            [(1, [], REAL_1201_PM_LOG), (0, HOT_UPDATE_OK_LOG, [])], clock=[0.0, 0.0, 5.0, 65.0, 900.0]
+        )
+        self.assertEqual([call.kwargs["timeout"] for call in self.runner.call_args_list], [3000, 2935])
+
+    def test_no_retry_when_the_budget_is_nearly_gone(self) -> None:
+        self._run([(1, [], REAL_1201_PM_LOG)], clock=[0.0, 0.0, 2881.0])
+        self.assertEqual(self.runner.call_count, 1)
+        self.sleep.assert_not_called()
+
+    def test_a_game_failure_is_passed_straight_through(self) -> None:
+        self.assertEqual(self._run([(1, CONNECT_CRASH_LOG, [])]), (1, CONNECT_CRASH_LOG, []))
+        self.sleep.assert_not_called()
+
+    def test_stopping_during_the_wait_is_not_swallowed(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as raw,
+            patch.object(maa_daily, "run_maa", return_value=(1, [], REAL_1201_PM_LOG)) as runner,
+            patch.object(maa_daily.time, "sleep", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            maa_daily.run_past_hot_update({}, Path(raw) / "run.log", "token", "1", "2", timeout=3000)
+        self.assertEqual(runner.call_count, 1)
+
+    def test_a_no_frame_run_after_a_retry_still_reopens(self) -> None:
+        note = "联网更新没成（22:00:18）：Error: Network error。没有任务开始，等 60s 再试第 1 次（最多 2 次）。"
+        self.assertTrue(maa_daily.never_saw_the_game([note, *NO_FRAME_LOG]))
+
+    def test_every_maa_run_in_the_daily_chain_goes_through_it(self) -> None:
+        import inspect
+
+        for func in (maa_daily.run_maa_resilient, maa_daily._salvage_run, maa_daily._fallback_fight_run):
+            with self.subTest(func=func.__name__):
+                source = inspect.getsource(func)
+                self.assertIn("run_past_hot_update(\n", source)
+                self.assertNotIn("= run_maa(", source)
+
+    # --- 归类和展示 -------------------------------------------------------------
+    def test_a_whole_run_that_never_started_says_so_everywhere(self) -> None:
+        gave_up = "联网更新一直没成（22:02:20，重试 2 次）：Error: Network error（io: unexpected end of file）"
+        result = self._execute((1, [], [*REAL_1201_PM_LOG, gave_up], 0, 0))
+        row = result.index[-1]
+        self.assertEqual((row["status"], row["failure"]), ("failed", "hot_update"))
+        self.assertEqual(row["evidence"], {"block": None, "line": gave_up, "return_code": 1})
+        self.assertEqual(row["detail"], f"联网更新没成，没有开始；{gave_up}；返回码 1")
+        self.assertEqual(result.calls, [])  # 不补跑、不换关
+        self.assertTrue(result.bark.args[1].startswith("联网更新没成，没有开始\n"))
+        self.assertTrue(result.notes.startswith("联网更新没成，没有开始"))
+
+    def test_a_task_that_failed_first_keeps_the_blame(self) -> None:
+        # 主关空跑 Error，改刷后备关那一趟才死在热更新：主因还是主关那一块。
+        gave_up = "联网更新一直没成（22:20:00，重试 2 次）：Error: Network error"
+        lines = ["[刷理智] 22:02:13 - 22:02:17 (4s) Error", *REAL_1201_PM_LOG, gave_up]
+        self.assertEqual(maa_daily.hot_update_gave_up(lines), "")
+        self.assertEqual(maa_daily.daily_failure(
+            startup_error="", offline_gave_up=False, connect_gave_up=False, timed_out=False, proxy_batches=0,
+            return_code=1, home_verified=True, cleanup_errors=[], inventory_error="", lines=lines,
+        ), "task_failed")
+
+
 # 2026-11-28 08:00 早场的真实日志（节选 Summary 段，一字不改）：游戏里全做完了，掉落里有 MaaCore
 # 认不出的 `Unknown × 1` 和家具 `furni × 1`。旧代码查不到 `Unknown` 就抛，整场记成
 # `failed / inventory`，化合切削液 ×27 等其余掉落也一件没记账。
