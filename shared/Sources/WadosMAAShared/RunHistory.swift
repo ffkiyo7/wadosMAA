@@ -123,6 +123,7 @@ public enum RunHistory {
     public static let failureText: [String: String] = [
         "startup": "游戏没打开",
         "upstream": "游戏资源状态不对，没有开始",
+        "client_outdated": "游戏客户端要更新，没有开始",
         "offline": "游戏一直没登录上",
         "game_exited": "游戏中途退出了，没能接着跑完",
         "screen_lost": "游戏画面一直拿不到",

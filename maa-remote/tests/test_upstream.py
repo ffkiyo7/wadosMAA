@@ -106,6 +106,9 @@ class UpstreamTestCase(unittest.TestCase):
         (git / "refs" / "heads" / "main").write_text(sha + "\n", encoding="utf-8")
 
     def fake_run(self, argv, **kwargs):
+        if argv[:2] == ["git", "-C"] and argv[3] == "status":
+            # MaaResource 的 git 残局检查（`repair_resource_repo()`）：工作区干净。本地 git，不带代理环境。
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         self.calls.append(list(argv))
         self.envs.append(kwargs.get("env") or {})
         if argv[:2] == ["/maa", "version"]:

@@ -1627,12 +1627,14 @@ class CopilotCardTests(unittest.TestCase):
                                      watch={"activity_key": SR_KEY})
         self.assertEqual([stage for _l, stage, _d in options], ["SR-1", "SR-5", "SR-8"])
 
-    def test_stages_without_upstream_navigation_are_listed_but_never_offered(self) -> None:
+    def test_stages_without_upstream_navigation_are_neither_listed_nor_offered(self) -> None:
+        """2026-12-02 用户定：上游还没适配的活动关不进列表（原来列出来标 ⛔）。"""
         embed, options = self._view({}, watch={"activity_key": SR_KEY})
         listing = embed["fields"][0]["value"]
-        self.assertIn("SR-2", listing)
-        self.assertIn("⛔", listing)
+        self.assertNotIn("SR-2", listing)
+        self.assertNotIn("⛔", listing)
         self.assertNotIn("SR-2", [stage for _l, stage, _d in options])
+        self.assertIn("SR-1", [stage for _l, stage, _d in options])
 
     def test_each_stage_shows_its_own_progress(self) -> None:
         maa_common.atomic_write_json(

@@ -591,9 +591,12 @@ class SettleTests(unittest.TestCase):
         for source in (
             inspect.getsource(maa_playcover.settle_game_window),
             inspect.getsource(maa_daily.run_maa_resilient),
+            inspect.getsource(maa_daily._restart_and_settle),
         ):
             self.assertNotIn("close_game(", source)
-        self.assertIn("restart_game(config)", inspect.getsource(maa_daily.run_maa_resilient))
+        # 掉线没登录上、游戏中途退出都经 `_restart_and_settle()` 重启（2026-12-02 抽出来）。
+        self.assertIn("restart_game(config)", inspect.getsource(maa_daily._restart_and_settle))
+        self.assertEqual(inspect.getsource(maa_daily.run_maa_resilient).count("_restart_and_settle("), 2)
 
     def test_a_usable_window_needs_no_trail_beyond_the_first_look(self) -> None:
         trail: list[str] = []

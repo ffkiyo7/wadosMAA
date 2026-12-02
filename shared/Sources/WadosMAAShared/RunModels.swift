@@ -25,14 +25,17 @@ public struct RunChoices: Decodable, Sendable {
     public let activity: Activity?
 
     /// `run choices` 的 `activity`（DEV_GUIDE §12）：名字、起止（北京时间 ISO）、首页前置的活动关。
+    /// `endAt` 是关卡截止，`rewardEndAt` 是商店截止（旧版 maa-remote 没有）。
     public struct Activity: Decodable, Sendable, Hashable {
         public let name: String
         public let startAt: String
         public let endAt: String
+        public let rewardEndAt: String?
         public let stages: [String]
 
         public var start: Date? { Self.parse(startAt) }
         public var end: Date? { Self.parse(endAt) }
+        public var rewardEnd: Date? { rewardEndAt.flatMap(Self.parse) }
 
         private static func parse(_ text: String) -> Date? {
             let formatter = ISO8601DateFormatter()
@@ -44,6 +47,7 @@ public struct RunChoices: Decodable, Sendable {
             case name, stages
             case startAt = "start_at"
             case endAt = "end_at"
+            case rewardEndAt = "reward_end_at"
         }
     }
 
@@ -137,11 +141,14 @@ public struct CopilotStageRow: Decodable, Sendable, Identifiable, Hashable {
 }
 
 public struct CopilotStages: Decodable, Sendable {
+    /// 当期活动只列 MAA 已能导航的关。
     public let stages: [CopilotStageRow]
     public let inActivity: Bool
+    /// 当期还没适配、没列出来的关数；旧版 maa-remote 没有这个键。
+    public let unadapted: Int?
 
     enum CodingKeys: String, CodingKey {
-        case stages
+        case stages, unadapted
         case inActivity = "in_activity"
     }
 }

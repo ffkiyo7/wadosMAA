@@ -253,7 +253,8 @@ extension AppStore {
     }
 
     var copilotTally: CopilotTally? {
-        guard let stages = copilotStages, stages.inActivity else { return nil }
+        // 活动开了、MAA 一关都还没适配时列表是空的，按「没适配」显示，不画进度环。
+        guard let stages = copilotStages, stages.inActivity, !stages.stages.isEmpty else { return nil }
         return CopilotTally(stages: stages.stages)
     }
 }

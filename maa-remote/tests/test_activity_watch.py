@@ -218,7 +218,7 @@ class ActivityWatchTickTests(unittest.TestCase):
                 patch.object(maa_copilot, "SEARCHES_DIR", searches),
                 patch.object(maa_copilot, "AUTO_PAUSE_PATH", pause_path),
                 patch.object(watch, "_supersede_round",
-                             side_effect=lambda token, cfg: maa_copilot.supersede_search(token)),
+                             side_effect=lambda token, cfg: maa_copilot.supersede_search(token)[0]),
                 patch.object(maa_copilot, "state_lock",
                              return_value=contextlib.nullcontext()),
                 patch.object(maa_copilot, "BUTTONS_PATH", root / "buttons.json"),
@@ -457,7 +457,24 @@ class ActivityWatchTickTests(unittest.TestCase):
         )
         self.assertEqual(second.state["status"], "idle")
         self.assertEqual(second.state["activity_key"], "")
-        self.assertTrue(any("活动已结束" in title for title in notices))
+        # 2026-12-02 起不再推「活动已结束」：事后通知没用，截止前的提醒才有用。
+        self.assertEqual(notices, [])
+
+    def test_retiring_an_unfinished_round_at_the_end_still_says_so(self) -> None:
+        """不变量 #20：收掉没打完的一轮必须说一声（静默推送）。"""
+        empty = {"stages": [], "events": [], "all_supply_stages_open": False}
+        notices: list[tuple[str, int]] = []
+        with patch.object(maa_copilot, "supersede_search", return_value=(True, None)):
+            result = self._tick(
+                {"activity_key": SR_KEY, "empty_observations": 1, "batch_token": "t1",
+                 "activity_title": "SideStory「月行水上」"},
+                snapshot=empty,
+                notify=lambda config, title, body, color: notices.append((title, color)),
+            )
+        self.assertEqual(result.state["status"], "idle")
+        self.assertEqual(len(notices), 1)
+        self.assertIn("没打完的一轮已收起", notices[0][0])
+        self.assertEqual(notices[0][1], 0x99AAB5)
 
     def test_notify_without_discord_config_routes_to_maa_notify_without_raising(self) -> None:
         import maa_activity_watch

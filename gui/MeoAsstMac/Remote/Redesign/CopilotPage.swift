@@ -74,10 +74,11 @@ struct CopilotPage: View {
         return all.filter { $0.status != "cleared" } + all.filter { $0.status == "cleared" }
     }
 
-    /// 未通的关数边栏角标已经有了，这里只说活动。
+    /// 未通的关数边栏角标已经有了，这里只说活动；MAA 还没适配的关不列出来，只报个数。
     private var caption: String? {
+        let unadapted = data.copilot?.unadapted ?? 0
         let parts = [
-            data.copilot?.inActivity == true ? "活动进行中" : nil,
+            data.copilot?.inActivity == true ? (unadapted > 0 ? "\(unadapted) 关待 MAA 适配" : "活动进行中") : nil,
             store.copilotAutoPaused ? "自动已暂停" : nil,
         ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")

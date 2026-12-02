@@ -1056,6 +1056,7 @@ class CurrentActivityKeyTests(unittest.TestCase):
             "name": "「时间啊，向前！」",
             "start_at": "2026-11-01T12:00:00+08:00",
             "end_at": "2026-11-22T03:59:59+08:00",
+            "reward_end_at": None,
             "stages": ["TL-9", "TL-8", "TL-7"],
         })
 

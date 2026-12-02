@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,6 @@ import maa_copilot
 import maa_farming
 import maa_notify
 import maa_upstream
-from maa_upstream import format_update_summary
 from maa_common import (
     BEIJING,
     BUTTONS_PATH,
@@ -38,18 +38,18 @@ from maa_common import (
     effective_plan,
     is_plan_phase,
     load_config,
-    session_label,
-    session_schedule,
-    session_time,
     load_json,
     maa_subprocess_env,
     medicine_label,
     now_beijing,
     plan_sessions,
     plan_stage_label,
+    session_label,
+    session_schedule,
+    session_time,
     state_lock,
 )
-
+from maa_upstream import format_update_summary
 
 BUTTON_PREFIX = "hermes:btn:maa:"
 CARD_TITLE_PREFIX = "🌱 MAA 今日计划"
@@ -216,13 +216,36 @@ def cached_activity_key(
     return f"{found[0]['title']}|{found[0]['family']}" if found else ""
 
 
-def current_activity(config: Config, at: datetime | None = None) -> dict[str, Any] | None:
-    """首页「当期活动」：名字、起止（北京时间 ISO）、前置的几个活动关。没有开放的活动 → `None`。
+def gamedata_activity(at: datetime | None = None) -> dict[str, Any] | None:
+    """游戏数据里此刻开放的活动（`maa_gamedata.activity_entry()`）；没有 → `None`。只读缓存。
 
-    和 `cached_activity_key()` 认同一期活动；名字去掉缓存 Tip 里的「SideStory」前缀。
+    MAA 上游的活动列表要等人工收录，游戏数据随客户端更新就有：活动一开就认得出来，
+    截止时间也从这里拿（2026-12-02 「星星不愿入睡」上线半天，MAA 列表里还没有它）。
+    """
+    import maa_gamedata
+
+    found = maa_gamedata.open_activities(maa_gamedata.load_layout(), at)
+    return found[0] if found else None
+
+
+def current_activity(config: Config, at: datetime | None = None) -> dict[str, Any] | None:
+    """首页「当期活动」：名字、起止和商店截止（北京时间 ISO）、前置的几个活动关。没有 → `None`。
+
+    和 `current_activity_key()` 认同一期活动：游戏数据优先，读不到才看 MaaCore 缓存。
+    前置关只有 MaaCore 缓存给（按掉落挑的那几张图），它还没收录这期就是空表。
     """
     configured = str(config.get("maa_activity_cache") or "").strip()
-    found = _open_side_stories(Path(configured) if configured else None, at)
+    found = _open_side_stories(Path(configured) if configured else None, at) or []
+    entry = gamedata_activity(at)
+    if entry is not None:
+        front = next((item["stages"] for item in found if item["family"] == entry["family"]), [])
+        return {
+            "name": entry["name"],
+            "start_at": entry["start"].isoformat(timespec="seconds"),
+            "end_at": entry["end"].isoformat(timespec="seconds"),
+            "reward_end_at": entry["reward_end"].isoformat(timespec="seconds"),
+            "stages": front[:ACTIVITY_FRONT_STAGES],
+        }
     if not found:
         return None
     best = found[0]
@@ -231,14 +254,21 @@ def current_activity(config: Config, at: datetime | None = None) -> dict[str, An
         "name": name,
         "start_at": best["start"].isoformat(timespec="seconds"),
         "end_at": best["expire"].isoformat(timespec="seconds"),
+        "reward_end_at": None,
         "stages": best["stages"][:ACTIVITY_FRONT_STAGES],
     }
 
 
 def current_activity_key(config: Config, at: datetime | None = None) -> str:
-    """抄作业认的「当期活动」：先看 MaaCore 活动缓存（跟着游戏实际开放的活动走），
-    缓存读不出来才退回 `activity_watch.json`（那份只有活动监控 cron 在跑时才会更新）。
+    """抄作业认的「当期活动」，三级：游戏数据（活动一开就有）→ MaaCore 活动缓存 →
+    `activity_watch.json`（那份只有活动监控在跑时才会更新）。
+
+    游戏数据拼出来的 key 和 MaaCore 那份格式相同（`maa_gamedata.activity_entry()`），
+    同一期活动换来源 key 不变。
     """
+    entry = gamedata_activity(at)
+    if entry is not None:
+        return str(entry["key"])
     configured = str(config.get("maa_activity_cache") or "").strip()
     live = cached_activity_key(Path(configured) if configured else None, at)
     if live is not None:
@@ -251,12 +281,15 @@ def activity_deadline_text(
     config: Config, at: datetime | None = None
 ) -> str:
     """计划卡 / 抄作业卡的「活动截止」一行；读不出来就是空串（调用方不显示这行）。"""
-    configured = str(config.get("maa_activity_cache") or "").strip()
     moment = at or now_beijing()
+    entry = gamedata_activity(moment)
+    if entry is not None:
+        deadlines = [(entry["title"], entry["end"])]
+    else:
+        configured = str(config.get("maa_activity_cache") or "").strip()
+        deadlines = activity_deadlines(Path(configured) if configured else None)
     lines: list[str] = []
-    for title, expire in activity_deadlines(
-        Path(configured) if configured else None
-    ):
+    for title, expire in deadlines:
         if expire <= moment:
             continue
         left = (expire - moment).total_seconds() / 86400
@@ -990,6 +1023,118 @@ def _scheduled_stages() -> dict[str, str]:
     }
 
 
+def _cleared_text(stage: str, modes: Sequence[str], prefix: str) -> str:
+    """突袭功能关掉时，活动关的「已通」只覆盖普通难度——卡上必须写明白，
+    否则看到 ✅ 会以为突袭也打过了（`copilot_raid_switch_task` 为空）。"""
+    import maa_clearing
+
+    raid_off = (
+        "raid" not in modes
+        and bool(prefix)
+        and maa_clearing.stage_nav_prefix(stage) == prefix
+    )
+    return "✅ 已通（突袭功能未启用）" if raid_off else "✅ 已通"
+
+
+def _pending_status(
+    stage: str, stage_id: str, modes: Sequence[str], pending: list[str], ctx: dict[str, Any]
+) -> tuple[str, str]:
+    """已适配的关此刻的状态：已通 / 排程 / 今日上限 / 突袭待补 / 练度不够 / 锁着 / 待抄。"""
+    failure = ctx["stage_state"].get(stage)
+    gaps = list(failure.get("gaps") or []) if isinstance(failure, dict) else []
+    capped = maa_copilot.daily_capped_modes(ctx["ledger"], stage, pending, ctx["config"], ctx["at"])
+    if not pending:
+        return "cleared", _cleared_text(stage, modes, ctx["prefix"])
+    if stage in ctx["scheduled"]:
+        return "scheduled", f"⏳ 排程 {ctx['scheduled'][stage]}"
+    if capped:
+        # 当日上限只挡**自动**排轮；这一关照旧留在下拉里，手动想重打就重打（D14）。
+        return "daily_cap", f"🚫 今日已尝试 {max(used for _mode, used in capped)} 次"
+    if pending == ["raid"]:
+        return "raid_pending", "🔁 普通已通、突袭待补"
+    if gaps:
+        return "gap", f"🚫 练度不满足（缺：{'；'.join(gaps[:2])}）"
+    if isinstance(failure, dict) and failure.get("last_error"):
+        return "gap", f"🚫 {str(failure['last_error'])[:60]}"
+    # 单向启发：只在**能证明**这关锁着时开口，沉默不代表已解锁，
+    # 所以它只是显示，永远不当闸门用（不变量 #29 的精神）。
+    locked = maa_copilot.zone_progress_warning(stage, stage_id, ctx["roster"])
+    return ("locked", f"🔒 {locked[:80]}") if locked else ("todo", "🕐 待抄")
+
+
+def _stage_row(stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
+    """抄作业一览的一行（`copilot_card_stages()` 逐关调）。`ctx` 是那一次读好的本地状态。"""
+    import maa_clearing
+    import maa_gamedata
+
+    ledger, roster, skland_done = ctx["ledger"], ctx["roster"], ctx["skland_done"]
+    resolved = maa_copilot.resolve_copilot_stage(stage, ctx["index"])
+    supported, detail = ctx["nav_of"](stage)
+    marked = False
+    if not supported:
+        # 上游没写导航定义的关不自动进、也不给下拉（D8 / 不变量 #37）。
+        status, text = "no_nav", f"⛔ {detail or '上游无导航'}"
+    elif resolved is None:
+        # 有导航键但本地 Tile-Pos 索引里没有 → `copilot find` 那步会直接拒，
+        # 与其发一个点了必失败的选项，不如在一览里说清楚。
+        status, text = "not_indexed", "⛔ 不在本地关卡索引里"
+    else:
+        modes = maa_clearing.required_modes(stage, ctx["prefix"], ctx["config"])
+        pending = maa_copilot.ledger_pending_modes(ledger, roster, stage, resolved[0], modes)
+        # 和 watcher 同一把尺子（`collect_targets()`）：森空岛区域进度能精确到
+        # 「链上前 N 关」时，手打过的关普通难度算过了。森空岛不分突袭，突袭仍看记账。
+        act_id = maa_gamedata.act_id_of(resolved[0])
+        if act_id not in skland_done:
+            skland_done[act_id] = maa_gamedata.skland_cleared(ctx["layout"], roster, act_id)
+        if resolved[0] in skland_done[act_id]:
+            pending = [mode for mode in pending if mode != "normal"]
+        entry = (ledger.get("stages") or {}).get(stage)
+        marked = isinstance(entry, dict) and any(entry.get(mode) for mode in ("normal", "raid"))
+        status, text = _pending_status(stage, resolved[0], modes, pending, ctx)
+    return {
+        "stage": stage,
+        "code": resolved[1] if resolved else "",
+        "category": maa_copilot.stage_category(stage),
+        "materials": (ctx["drops"].get(stage) or {}).get("materials") or [],
+        "nav": status not in {"no_nav", "not_indexed"},
+        "reason": text if status in {"no_nav", "not_indexed"} else "",
+        "status": status,
+        "status_text": text,
+        # 本地记账里有通关记录（MAA 打赢的或手动标的）：GUI 据此给「撤销通关记录」。
+        "ledger_cleared": marked,
+    }
+
+
+def _stage_row_context(config: Config, at: datetime | None) -> dict[str, Any]:
+    """`_stage_row()` 要的本地状态，一次读齐。"""
+    import maa_gamedata
+
+    index = maa_copilot.load_stage_index(config)
+    watch = load_json(WATCH_PATH, {})
+    activity_key = current_activity_key(config, at)
+    prefix = maa_copilot._activity_prefix(activity_key)
+    # 监控停着时它存的还是上一期活动：那份逐关失败记录不能套到这一期上。
+    stage_state = (
+        watch.get("stage_state")
+        if isinstance(watch, dict) and watch.get("activity_key") == activity_key
+        else {}
+    )
+    return {
+        "config": config,
+        "at": at,
+        "index": index,
+        "prefix": prefix,
+        "nav_of": maa_copilot.copilot_nav_checker(config, prefix, index),
+        "drops": stage_drops(config),
+        "stage_state": stage_state if isinstance(stage_state, dict) else {},
+        "ledger": ledger if isinstance(ledger := maa_copilot.load_ledger(), dict) else {},
+        "roster": maa_copilot.load_roster(),
+        "scheduled": _scheduled_stages(),
+        "layout": maa_gamedata.load_layout(),
+        "skland_done": {},
+    }
+
+
 def copilot_card_stages(
     config: Config, at: datetime | None = None
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -999,116 +1144,48 @@ def copilot_card_stages(
     全部关**（不只是 `maa activity` 推荐的那 4 关），外加已通关的关——手动路径
     允许重打（D14）。没有活动时退化成**当天开放的资源本 + `1-7`**。
 
+    活动期只列**上游已适配**（有导航、在本地索引里）的关（2026-12-02 用户定）：
+    新活动刚上线、MAA 还没适配时列表是空的，页面只显示活动名和截止时间；
+    还差几关见 `activity_adaptation()`。
+
     **只读本地**：关卡索引、上游 `tasks/Stages/*.json` 的导航键、`stages.json`
-    的主掉落、`copilot/ledger.json`、`copilot/roster.json`、MaaCore 活动缓存、
-    `activity_watch.json`。
+    的主掉落、`copilot/ledger.json`、`copilot/roster.json`、游戏数据缓存、
+    MaaCore 活动缓存、`activity_watch.json`。
     零网络、零子进程，整条按钮路径必须 < 20s（不变量 #6）。
     """
-    import maa_clearing
-    import maa_gamedata
+    ctx = _stage_row_context(config, at)
+    prefix = ctx["prefix"]
+    if prefix:
+        rows = [_stage_row(stage, ctx) for stage in maa_copilot.activity_stage_codes(ctx["index"], prefix)]
+        return [row for row in rows if row["nav"]], True
+    candidates = [stage for _label, stage, _desc in current_supply_choices(config, at)] + ["1-7"]
+    return [_stage_row(stage, ctx) for stage in candidates], False
 
-    index = maa_copilot.load_stage_index(config)
-    drops = stage_drops(config)
-    watch = load_json(WATCH_PATH, {})
-    activity_key = current_activity_key(config, at)
-    prefix = maa_copilot._activity_prefix(activity_key)
-    nav_of = maa_copilot.copilot_nav_checker(config, prefix, index)
-    # 监控停着时它存的还是上一期活动：那份逐关失败记录不能套到这一期上。
-    stage_state = (
-        watch.get("stage_state")
-        if isinstance(watch, dict) and watch.get("activity_key") == activity_key
-        else {}
-    )
-    if not isinstance(stage_state, dict):
-        stage_state = {}
-    ledger = maa_copilot.load_ledger() or {}
-    roster = maa_copilot.load_roster()
-    scheduled = _scheduled_stages()
-    layout = maa_gamedata.load_layout()
-    skland_done: dict[str, set[str]] = {}
 
-    candidates = maa_copilot.activity_stage_codes(index, prefix) if prefix else []
-    in_activity = bool(candidates)
-    if not candidates:
-        candidates = [
-            stage for _label, stage, _desc in current_supply_choices(config, at)
-        ] + ["1-7"]
+def activity_adaptation(
+    config: Config, at: datetime | None = None, *, index: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """游戏数据里当期活动的战斗关，按「上游适配了没有」分两份；没有当期活动 → `None`。
 
-    rows: list[dict[str, Any]] = []
-    for stage in candidates:
-        resolved = maa_copilot.resolve_copilot_stage(stage, index)
-        supported, detail = nav_of(stage)
-        marked = False
-        if not supported:
-            # 上游没写导航定义的关不自动进、也不给下拉（D8 / 不变量 #37）。
-            status, text = "no_nav", f"⛔ {detail or '上游无导航'}"
-        elif resolved is None:
-            # 有导航键但本地 Tile-Pos 索引里没有 → `copilot find` 那步会直接拒，
-            # 与其发一个点了必失败的选项，不如在一览里说清楚。
-            status, text = "not_indexed", "⛔ 不在本地关卡索引里"
-        else:
-            modes = maa_clearing.required_modes(stage, prefix, config)
-            pending = maa_copilot.ledger_pending_modes(
-                ledger, roster, stage, resolved[0], modes
-            )
-            # 和 watcher 同一把尺子（`collect_targets()`）：森空岛区域进度能精确到
-            # 「链上前 N 关」时，手打过的关普通难度算过了。森空岛不分突袭，突袭仍看记账。
-            act_id = maa_gamedata.act_id_of(resolved[0])
-            if act_id not in skland_done:
-                skland_done[act_id] = maa_gamedata.skland_cleared(layout, roster, act_id)
-            if resolved[0] in skland_done[act_id]:
-                pending = [mode for mode in pending if mode != "normal"]
-            entry = (ledger.get("stages") or {}).get(stage) if isinstance(ledger, dict) else None
-            marked = isinstance(entry, dict) and any(entry.get(mode) for mode in ("normal", "raid"))
-            failure = stage_state.get(stage) if isinstance(stage_state, dict) else None
-            gaps = list((failure or {}).get("gaps") or []) if isinstance(failure, dict) else []
-            capped = maa_copilot.daily_capped_modes(ledger, stage, pending, config, at)
-            if not pending:
-                # 突袭功能关掉时，活动关的「已通」只覆盖普通难度——卡上必须写明白，
-                # 否则看到 ✅ 会以为突袭也打过了（`copilot_raid_switch_task` 为空）。
-                raid_off = (
-                    "raid" not in modes
-                    and bool(prefix)
-                    and maa_clearing.stage_nav_prefix(stage) == prefix
-                )
-                status = "cleared"
-                text = "✅ 已通（突袭功能未启用）" if raid_off else "✅ 已通"
-            elif stage in scheduled:
-                status, text = "scheduled", f"⏳ 排程 {scheduled[stage]}"
-            elif capped:
-                # 当日上限只挡**自动**排轮；这一关照旧留在下拉里，手动想重打就重打（D14）。
-                status, text = (
-                    "daily_cap",
-                    f"🚫 今日已尝试 {max(used for _mode, used in capped)} 次",
-                )
-            elif pending == ["raid"]:
-                status, text = "raid_pending", "🔁 普通已通、突袭待补"
-            elif gaps:
-                status, text = "gap", f"🚫 练度不满足（缺：{'；'.join(gaps[:2])}）"
-            elif isinstance(failure, dict) and failure.get("last_error"):
-                status, text = "gap", f"🚫 {str(failure['last_error'])[:60]}"
-            else:
-                # 单向启发：只在**能证明**这关锁着时开口，沉默不代表已解锁，
-                # 所以它只是显示，永远不当闸门用（不变量 #29 的精神）。
-                locked = maa_copilot.zone_progress_warning(stage, resolved[0], roster)
-                status, text = (
-                    ("locked", f"🔒 {locked[:80]}") if locked else ("todo", "🕐 待抄")
-                )
-        rows.append(
-            {
-                "stage": stage,
-                "code": resolved[1] if resolved else "",
-                "category": maa_copilot.stage_category(stage),
-                "materials": (drops.get(stage) or {}).get("materials") or [],
-                "nav": status not in {"no_nav", "not_indexed"},
-                "reason": text if status in {"no_nav", "not_indexed"} else "",
-                "status": status,
-                "status_text": text,
-                # 本地记账里有通关记录（MAA 打赢的或手动标的）：GUI 据此给「撤销通关记录」。
-                "ledger_cleared": marked,
-            }
-        )
-    return rows, in_activity
+    适配 = 能导航过去（`copilot_nav_checker()`）且在本地 Tile-Pos 索引里，和
+    `copilot_card_stages()` 列进一览的条件相同。只读本地。
+    """
+    entry = gamedata_activity(at)
+    if entry is None:
+        return None
+    index = index if index is not None else maa_copilot.load_stage_index(config)
+    nav_of = maa_copilot.copilot_nav_checker(config, entry["family"], index)
+    codes = maa_copilot.activity_stage_codes({"codes": entry["codes"]}, entry["family"])
+    supported = [
+        code for code in codes
+        if nav_of(code)[0] and maa_copilot.resolve_copilot_stage(code, index) is not None
+    ]
+    return {
+        **entry,
+        "codes": codes,
+        "supported": supported,
+        "unadapted": [code for code in codes if code not in supported],
+    }
 
 
 def copilot_card_footer(config: Config) -> str:
@@ -1212,9 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
     has_discord = bool(token and channel_id)
     # D1：只有早场卡跟随上游更新。晚场卡跑 brew / `maa update` 既没有意义
     # （早上刚跟过），又会在 21:50 引入一次几分钟的网络等待。
-    update = (
-        check_and_update_upstream(token, channel_id, config) if phase == "am" else None
-    )
+    update = check_and_update_upstream(token, channel_id, config) if phase == "am" else None
     # Availability changes daily at the game reset and independently of the
     # MaaCore package update, so probe it for every plan card.
     activity_ok, activity_detail = refresh_activity_stages(config)
@@ -1302,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 不变量 #56：森空岛每日体检必须无条件执行，不受 Discord 是否配置影响。
     _skland_health_notice(token, channel_id)
+    _client_version_notice(config)
     if update is not None and not update.get("ok"):
         raise RuntimeError("maa 上游更新失败；已发送红色告警")
     return 0
@@ -1374,6 +1450,31 @@ def refresh_card(phase: PlanPhase, at: datetime | None = None) -> str:
         {"embeds": [embed], "components": components, "allowed_mentions": {"parse": []}},
     )
     return f"已刷新 Discord 上的{phase_title(phase)}计划卡"
+
+
+def _client_version_notice(config: Config) -> None:
+    """查一次 App Store：本机的游戏客户端落后就提醒去更新（2026-12-02 早场就是没更新客户端）。
+
+    只提醒、不挡开打：商店可能先于服务器放出新版，旧客户端还能登录。挡开打的只有游戏
+    真弹出「已过时」（日常记的那一笔），那时日常自己会发加急通知，这里就不重复。
+    查不到、出错都不能拖垮计划卡。
+    """
+    import maa_upstream
+
+    try:
+        result = maa_upstream.check_client_version(config)
+        if not result["behind"] or maa_upstream.client_outdated_reason(config):
+            return
+        maa_notify.notify(
+            "📲 游戏客户端有新版本",
+            f"App Store 上是 {result['store']}，本机是 {result['installed']}。"
+            "去 PlayCover 装新版本；在那之前照常开打，游戏真弹出「已过时」才会停。",
+            level="active",
+            notification_id="client-version",
+            url="wadosmaa://today",
+        )
+    except Exception as exc:  # noqa: BLE001 — (c) 版本提醒不许拖垮计划卡
+        print(f"客户端版本检查失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 def _skland_health_notice(token: str, channel_id: str) -> None:

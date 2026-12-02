@@ -802,14 +802,17 @@ def _recheck_before_stage(
     活动只按 **key** 复核（不看具体关卡）：目标集合是整个活动的关，而
     `maa activity` 只列上游推荐的那 4 关，按关卡复核会把 `SR-1` 判成过期。
     非活动关（资源本 / 主线）没有 `activity_key`，整段跳过。
+
+    当期活动和排轮、抄作业卡认的是同一份（`current_activity_key()`：游戏数据优先，
+    按活动起止判，活动一结束就对不上）。原来现查 `maa activity`：MAA 上游还没收录
+    新活动时，这一步会把新活动的关全判成「活动已切换」。
     """
     stage = str(entry.get("stage") or "")
     activity_key = str(state.get("activity_key") or "")
     if activity_key:
-        from maa_plan_card import activity_target, query_activity_snapshot
+        from maa_plan_card import current_activity_key
 
-        target = activity_target(query_activity_snapshot(config))
-        if target is None or target["key"] != activity_key:
+        if current_activity_key(config) != activity_key:
             raise maa_copilot.StaleActivityError(
                 f"活动已切换，{stage} 不再属于当前目标，本轮停止"
             )

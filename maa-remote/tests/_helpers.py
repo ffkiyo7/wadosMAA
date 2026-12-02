@@ -73,6 +73,22 @@ def start_module_patches() -> list:
     # 开跑前的上游硬拒会读真机的 `~/.config/maa-cli/cli.toml`：默认放行，
     # 要测拦截的用例（`test_upstream`）自己 patch 回来。
     patches.append(patch.object(maa_daily, "upstream_hard_block", return_value=""))
+    # 客户端版本（2026-12-02）：没登录上时截图 OCR 认「已过时」要连真游戏，默认「不是」；
+    # 计划卡查 App Store 要联网、会写 `client.json`，默认不查；仓库提交号不许问。
+    # 要测这几样的用例自己 patch 回来。
+    import maa_plan_card
+    import maa_upstream
+
+    patches += [
+        patch.object(maa_daily, "client_outdated_on_screen", return_value=False),
+        patch.object(maa_plan_card, "_client_version_notice", return_value=None),
+        patch.object(maa_upstream, "appstore_client_version",
+                     side_effect=AssertionError("单测不许查 App Store：自行打桩")),
+        patch.object(maa_upstream, "resource_remote_head",
+                     side_effect=AssertionError("单测不许问 MaaResource 提交号：自行打桩")),
+        patch.object(maa_gamedata, "_remote_head",
+                     side_effect=AssertionError("单测不许问游戏数据提交号：自行打桩")),
+    ]
     for item in patches:
         item.start()
     return patches

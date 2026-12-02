@@ -77,6 +77,7 @@
 |---|---|---|---|---|
 | `startup` | 索引 | 开游戏前（`session_open` 为假）抛的异常原文 | 无（结构化） | 不改判据，原文进 `evidence` |
 | `upstream` | 索引 | `hard_block()` 的原因 | 无 | 不改，原因进 `evidence` |
+| `client_outdated` | 索引、Bark、战报备注 | 游戏弹出「客户端版本已过时」（截图 OCR），或开跑前 `client_outdated_reason()` 挡住 | 原来当成 `offline` 重启三趟 | **新增**（#78） |
 | `offline` | 索引、补跑跳过 | 放弃说明里的 `OFFLINE_GAVE_UP`；重启只在 `never_logged_in()`（StartUp 段 + 下一段）时做 | 说明行是自家中文，maa-cli 不会打；`_made_progress()` 看整趟，是「有一点进展就不重启」的安全闸门，方向保守 | 不改，放弃那行进 `evidence`、块记「启动国服」 |
 | 登录后掉线 | 战报逐项、整场成败 | `offline_tasks()` 按流式段配汇总名 | 战报那项 ❌，整场和索引却按返回码记成功 | **改**：`run_ok()` 一并判红，记 `task_failed`，证据是那块和 `GameOffline` 那行 |
 | `game_exited` | 索引、补跑跳过 | 返回码 126 / 以 `GAME_EXITED_NOTE（` 开头的说明行（`probe_game_pids()` 看门狗） | 无 | 不改，退出那行和当时没收尾的块进 `evidence` |
@@ -183,7 +184,7 @@
 6. **写按钮登记**：在 `state_lock()` 里**先删所有 `hermes:btn:maa:` 前缀的 key，再 merge 写回** `~/.hermes/state/agent-book/buttons.json`（全局共享，**绝不能整体覆盖**）。21:50 那趟顺手废掉早场卡的控件是预期行为。
 7. `cleanup_old_threads()` 删 >24h 的子区；`cleanup_run_files()` 删 >14 天的 `runs/` 产物。
 8. `retire_old_plan_cards()`：扫最近 100 条消息，标题以 `🌱 MAA 今日计划` 开头且仍带 components 的旧卡 `PATCH components: []`。
-9. 发新卡；之后跑森空岛每日体检（#56）。
+9. 发新卡；之后跑森空岛每日体检（#56），再查一次游戏客户端版本（`_client_version_notice()`：App Store 比本机新、又还没被确认过时，发一条普通 Bark「游戏客户端有新版本」，不挡场次，#78）。
 
 **卡片字段**：刷什么（本场的关 + 归属 `（按材料缺口自动选）` / `（你手动选的）`，来自 `today_stage_source(phase)`）、为什么（缺口理由或降级说明）、本场跳过（并写明另一场与手动开跑不受影响）、当前活动关、活动截止（`activity_deadline_text()`，读不出来整行不显示）、理智规则 / 每日剿灭（固定文案）、上游更新（**只有早场卡有**）。
 
@@ -192,7 +193,7 @@
 ### 抄作业卡（`copilot card`）
 渲染在 `copilot_card_view()`，派发在 `maa_action.copilot_card()`（聊天「抄作业」→ `copilot card`，只读本地 + 一次 Discord POST，同步做完）：`copilot_card_stages()` 取当期活动 `current_activity_key()` 的整个前缀（无活动 → 当天资源本 + 1-7）× `stage_drops()` 主掉落 × `copilot_nav_checker()` × 本地关卡索引；一览列全部候选（✅已通 / 🔁突袭待补 / ⏳排程 / 🚫练度不满足 / ⛔无导航）；收旧卡（`retire_discord_components(上一张 message_id)` → 删旧登记）→ `state_lock()` 下 merge 写 `hermes:btn:maa-copilot:card:stage-select` → 发卡 → 新 message_id 写进 `copilot/card.json`（0600）。选中一关 → `select_args` → `["copilot","find",<关卡>]` → 搜索 worker → 选中即执行（§5.5）。
 
-**「当期活动」以 MaaCore 活动缓存为准**（`maa_plan_card.current_activity_key()`）：读 `StageActivityV2.json` 里**此刻开放**的 SideStory，key 拼法与 watcher 的 `activity_target()` 一致（`Tip|前缀`；复刻 `SSReopen` 的前缀从它的关卡里取；同时开放几期取开始最晚的）；缓存读不出来才退回 `activity_watch.json` 的 `activity_key`。抄作业卡、`copilot stages`、`copilot find` / `preview` / `mark-cleared` / `unmark`都走它；watch 的逐关失败记录（`stage_state`）只在 watch 的 key 与当期一致时才用。watcher 与 worker 开打前仍按 `maa activity` 认活动。来由见 [incidents/2026-11-07-paused-watch-stale-activity.md](./incidents/2026-11-07-paused-watch-stale-activity.md)。
+**「当期活动」先认游戏数据**（`maa_plan_card.current_activity_key()`，#80）：ArknightsGameData `activity_table.json` 里此刻开放、有关卡的活动（`maa_gamedata.open_activities()`，key 和 MAA 拼法一字不差；同时开放几期取开始最晚的）；游戏数据读不出来才退回 MaaCore 活动缓存 `StageActivityV2.json`（`Tip|前缀`；复刻 `SSReopen` 的前缀从它的关卡里取），再退回 `activity_watch.json` 的 `activity_key`。MAA 上游没收录新活动时，抄作业页也能马上认出活动开了，只是选关列表空着（没适配的关不列）。抄作业卡、`copilot stages`、`copilot find` / `preview` / `mark-cleared` / `unmark`都走它；watch 的逐关失败记录（`stage_state`）只在 watch 的 key 与当期一致时才用。watcher 认活动也是游戏数据优先（`current_target()`）；worker 每关开打前复核同一个 `current_activity_key()`。来由见 [incidents/2026-11-07-paused-watch-stale-activity.md](./incidents/2026-11-07-paused-watch-stale-activity.md)。
 
 按钮前缀 `hermes:btn:maa-copilot:card:` 躲开计划卡清扫和 `prune_expired_searches()`，所以 **`card.json` 绝不能放进 `searches/`**（#14b）。
 
@@ -228,10 +229,14 @@ adapter 补丁只做精确查表，未知值、多值一律拒（#8，`test_adap
 **静默执行 + 事后汇报**（D6 / D11）。每 15 分钟一 tick，`activity_watch.lock` 防重叠。
 
 ```
-maa activity Official ── activity_snapshot() ── activity_target() ── key = "标题|前缀"
-   ├─ 没活动 → 连续 2 次空快照才 idle（#20），作废未打完的一轮并发通知
-   ├─ key 变了 → 归档旧记账 → 新开账本 → 清 stage_state → 发「🆕 已上线」
-   ├─ _refresh_gamedata()（一天一次；缺当期关时一小时一次），和自动作业解耦：暂停 / 停排 / 一轮在打都照刷
+_refresh_gamedata()（按上游提交，每小时最多问一次，#80），和自动作业解耦：暂停 / 停排 / 一轮在打都照刷
+_deadline_reminders()  20:00 截止提醒（关卡剩 3 天 / 最后一晚、商店开始倒数 / 最后一晚，#81），idle 也发
+游戏数据 open_activities() ─┬─ current_target() ── key = "SideStory「名字」[复刻]|前缀"
+maa activity Official ─────┘  （游戏数据读不出来才用 activity_snapshot() / activity_target()）
+   ├─ 没活动 → 连续 2 次空快照才 idle（#20），收掉了没打完的一轮才发一条静默通知
+   ├─ key 变了 → 归档旧记账 → 新开账本 → 清 stage_state → 发「🆕 已上线」（带关卡 / 商店截止、MAA 已适配几关）
+   ├─ _upstream_tick()   有关没适配：每小时 ls-remote MaaResource，新了才拉（不含 maa-cli，#82）；
+   │                     每新增一批可导航的关推一次「✅ MAA 新支持」
    ├─ 已有 batch_token
    │    executing → 记 running；queued → 20 分钟失联则放回 scheduled；
    │    scheduled → 查派发闸门，通过就 `run-batch`；终态 → 清 token，按最新记账重排
@@ -277,7 +282,7 @@ maa activity Official ── activity_snapshot() ── activity_target() ──
 3. 清理 >14 天产物；把**本场实际使用的计划**快照到 `runs/<date>-<phase>.json`（之后改 `plan.json` 不影响本场，#10）；`last_run.json` 用 `merge_last_run(..., new_run=True)` 置 `status=running` 并清掉上一场的字段（§6）。
 4. `plan.skip` 为真**且 `phase != "now"`** → 灰色「已跳过」Embed，`status=skipped`，不开游戏。skip 按场次（D2，#5d）；手动场照跑。
 4.5. **探游戏（只对 `am`/`pm`）** — `maa_playcover.game_is_online()` 命中即「用户正在玩」，`report_game_busy()` 发灰卡、写`status=skipped` / `skip_reason=game_busy`，不开游戏（任何失败路径都会 `close_game()`，等于把用户踢出游戏）。探测预算 5s、失败按离线照常执行（#24）。实现只有一份，日常、抄作业 `run-batch`、Depot 共用（D18）。别和开游戏**之后**的 `settle_game_window()` 混淆。
-5. **预检 → 开游戏** — `require_executable` → `verify_game_installed()` → `launch_game()` → `wait_for_game()`（120s）。任一步失败（`session_open` 还是 False）记 `startup_error`，`send_direct_failure()` 尽力在频道发红色告警。开跑前还过 `maa_upstream.hard_block()`（#60）。
+5. **预检 → 开游戏** — `require_executable` → `verify_game_installed()` → `launch_game()` → `wait_for_game()`（120s）。任一步失败（`session_open` 还是 False）记 `startup_error`，`send_direct_failure()` 尽力在频道发红色告警。开跑前还过 `upstream_hard_block()`：先看客户端是否已被确认过时（#78），再自愈上次被打断的更新（#79），最后是 `maa_upstream.hard_block()`（#60）。没登录上时先截图 OCR 看是不是「客户端版本已过时」，是就不再重启（`_stop_for_outdated_client()`）。
 6. **发开跑消息 → 建子区 → 发进度占位消息**（`open_thread()`，永不抛），建成了才把 thread_id 记进 `last_run.threads`。任何一步失败 `thread_id` / 进度消息 id 就是空串：之后的进度 PATCH 全部跳过，战报照样往频道发（发得出去的话），`last_run.thread_id` 保持 `null`（#63）。
 7. **渲染 `daily.toml`** — `render_daily_toml(plan, config)` 渲染本场快照，`atomic_write_text` 覆盖 `~/.config/maa-cli/tasks/daily.toml`。任务链固定：
 
@@ -430,8 +435,9 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
   last_run.json   最近一次运行状态 + threads[] + 资源更新时间戳
   skip_log.jsonl  「跳过本场」操作记录：每次 `plan skip-today on` / `off` 追加一行 {schema_version, date, phase, skip, at, entry ∈ gui/ios/discord/terminal, pid, ppid}，只留最近 300 行；只有 `maa_action.skip_today()` 经 `maa_common.record_skip_change()` 写（#75）
   upstream.json   上游更新分步结果（§12.3）
+  client.json     游戏客户端版本：本机、App Store、确认过时时的本机版本（#78，只有 maa_upstream 写）
   plan_card.json  最新一张计划卡 {phase, message_id, date, update_summary}；`plan refresh-card <场次>` 按它 PATCH（K3）
-  activity_watch.json 当前活动 + 本轮 token + stage_state + prefight_failures + 状态
+  activity_watch.json 当前活动 + 本轮 token + stage_state + prefight_failures + 状态 + adapted（已推过的适配关）+ reminders（每期已发的截止提醒）+ resource_check（每小时资源检查）
   depot.json      最近完整 Depot 真值 + 掉落增量 + 历次消耗与日均消耗率
   farming/{matrix,stage_info,item_value,store_activity}.json  一图流缓存 {fetched_at, etag, payload}，0600； 只有 maa_plan_card 写，`cost_lookup()` 只读
   copilot/ledger.json / ledger-<活动>.json / ledger-standalone.json   记账 / 归档 / 非活动关（0600）
@@ -650,6 +656,8 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 60 | 上游更新只有一份（`maa_upstream.run_update()`），全库只有它调 `maa update` / `hot-update` / `brew upgrade`，期间持 `run.lock`。开跑前 `hard_block()` 只在钉住项被改、或上次更新不自洽时拒跑；开发副本只检查不更新 | `run_update()` / `hard_block()` / `update_gate()` + `tests/test_upstream.py` | [2026-08-26](./incidents/2026-08-26-maaresource-out-of-sync.md)、[2026-09-07](./incidents/2026-09-07-hot-update-libgit2-proxy.md) |
 | 62 | 动游戏的流程（日常 `execute()`、抄作业 `_batch_run_locked()`）在拿到 `run.lock` 之后、`launch_game()` 之前 `pause_stage_manager()`，在 `finally` 里**关完游戏之后** `restore_stage_manager()`；成功、失败、`KeyboardInterrupt` 都要还原。关之前必须先把原状态落盘（`state/maa/stage_manager.json`），落盘失败就不关；原本关着就不动也不还原；遗留文件以它为准、不得被覆盖。两个函数永不抛。单测不许真的读写 `com.apple.WindowManager`（`_isolation` 审计钩子拦 `subprocess.Popen`，`guard_devices()` 默认把两个函数桩成空操作） | `pause_stage_manager()` / `restore_stage_manager()` + `StageManagerTests` / `StageManagerExecuteTests` / `test_stage_manager_is_paused_before_launch_and_restored` | [2026-11-08](./incidents/2026-11-08-am-window-shelved.md) |
 | 64 | **扩展保留（补充 `--run-id` 校验）**：`run cancel [--run-id <run_id>]` 只给核对过的进程发 SIGINT：持有者必须是 `daily` / `copilot`，传入 `--run-id` 时必须严格匹配 `run.lock.run_id`（不一致返回 `run_changed` 拒绝），pid 的命令行必须真有 `maa_daily.py` / `maa_copilot_worker.py run-batch`（按文件名比，不按子串），否则 `ok=false` 什么都不发。被停的一方只让第一次 SIGINT 打断（`interrupt_once()`），不补跑、不截主页，照常关游戏、还原台前调度（#62）、发战报，终态 `last_run.status = cancelled`（抄作业的轮记 `canceled`、不记开打前失败），返回 130；放锁随进程收尾 | `run_cancel()` / `_is_run_process()` + `maa_common.interrupt_once()` / `CANCEL_EXIT_CODE` + `execute()` / `_batch_run_locked()` + `RunCancelTests` / `CancelledRunTests` / `test_run_cancel_checks_expected_run_id` | REVIEW_2026-11-09 §2.2 |
+| 78 | 游戏客户端过时只在**游戏真弹出**「客户端版本已过时」时挡：日常没登录上时先截图 OCR（同时认出「客户端」「过时」），认出来就不再重启、整场判 `client_outdated`（排在 `offline` 前），补跑按 `OFFLINE_GAVE_UP` 跳过，并由 `mark_client_outdated()` 在 `state/maa/client.json` 记下当时本机版本；之后日常开跑前（`upstream_hard_block()`）和抄作业派发（`dispatch_blocker()`）都被 `client_outdated_reason()` 挡住，直到 PlayCover 里的本机版本号变了自动失效——没有手动开关。计划卡查到 App Store 版本更新只发一条普通 Bark，**永不挡场次**；查不到商店版本保留上次的值。`client.json` 只有 `maa_upstream` 写；更新完不补错过的场 | `check_client_version()` / `mark_client_outdated()` / `client_outdated_reason()` / `_stop_for_outdated_client()` / `daily_verdict()` / `dispatch_blocker()` + `ClientVersionTests` / `DailyOutdatedClientTests` | 2026-12-02 早场客户端 2.7.91 落后商店 2.8.01，MAA 当成没登录上重启了三趟 |
+| 79 | 日常开跑前自愈（只在线上根目录）：先修 MaaResource 的 git 残留（删 `.git/index.lock`，工作区和 HEAD 不一致就 `reset --hard HEAD` 回到本地最近的完整版本），上游记录显示上次更新没收尾（`inconsistency()`）就在调用方已持有的 `run.lock` 里按 `self_heal` 重跑一次（不含 maa-cli）；重跑也救不回来交给 `hard_block()` 挡场并发时效性提醒 | `repair_resource_repo()` / `heal_interrupted_update()` / `upstream_hard_block()` + `SelfHealTests` | 每小时拉资源后被打断的概率变大 |
 
 ### 8.5 部署与状态文件
 | # | 不变量 | 落点 | 来由 |
@@ -687,8 +695,8 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 15 | 三个降级开关（忽略练度 / 理智药 / 助战）一个都不许出现，连字面量都不许进脚本；只接受 `ratio == 1.0` 且无软硬缺口的作业 | `_fight_one()` + `pick_perfect_candidate()` + `CopilotDowngradeGuardTests` | — |
 | 16 | 森空岛 / 鹰角 token 永不经 Discord、argv、agent；`copilot/` 下文件 0600 | `maa_skland.py` | — |
 | 17 | 抄作业关卡只接受本地 `stage_index` 精确查表，不猜别名 | `valid_copilot_stage()` | — |
-| 18 | 自动与手动都只接受完全满足的作业，搜索绕过 12h 缓存；每关开打前复核活动 key 与实时理智 | `pick_perfect_candidate()` + `_recheck_before_stage()` + `ManualCopilotPathTests` | — |
-| 20 | 收掉未打完的一轮必须连续 2 次空快照，且必发通知 | `EMPTY_OBSERVATIONS_BEFORE_IDLE` + `test_the_activity_ending_needs_two_empty_snapshots` | — |
+| 18 | 自动与手动都只接受完全满足的作业，搜索绕过 12h 缓存；每关开打前复核活动 key（`current_activity_key()`，和排轮同一来源，见 #80）与实时理智 | `pick_perfect_candidate()` + `_recheck_before_stage()` + `ManualCopilotPathTests` | — |
+| 20 | 收掉未打完的一轮必须连续 2 次空快照，收掉了才发一条静默通知；活动结束本身不发（截止提醒见 #81） | `EMPTY_OBSERVATIONS_BEFORE_IDLE` + `test_the_activity_ending_needs_two_empty_snapshots` / `test_retiring_an_unfinished_round_at_the_end_still_says_so` | — |
 | 21 | 森空岛失败文案必须带原始错误 | `fetch_roster()` 的 `detail` + `test_link_guidance_keeps_the_original_failure_cause` | — |
 | 28 | 排轮前先扣剿灭那份理智；理智未知一律 0；理智成本为 `None` 的条目不入轮 | `sanity_budget()` / `plan_round()` + `CopilotRoundPlanningTests` | — |
 | 29 | 「已通关」两条独立判据（记账或 zone 全清）；`zone_fully_cleared()` 与 `zone_progress_warning()` 共用 `stage_zone()` 定位但绝不合并结论，后者永不当闸门 | `stage_zone()` / `zone_fully_cleared()` / `ledger_pending_modes()` + `test_zone_helpers_stay_two_separate_rules` | — |
@@ -701,6 +709,9 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 55 | **保留核心**：森空岛读不到不自动排轮；开打前环境故障写 `prefight_error`，按北京日计数达 `auto_copilot_max_prefight_failures_per_day` 当天停排只发一条（理智不够不计）；暂停开关 `copilot/auto_pause.json` 只管 watcher 的轮、不中断正在打的那关；`copilot auto on` 清掉当天停排。**切线后退役**：固定 Discord 按钮 id | `run_once()` / `_count_prefight_failure()` / `_prefight_blocked()` + `PrefightError` + `copilot_auto()` + `ActivityWatchTickTests` / `CopilotAutoPauseCommandTests` | [2026-10-11](./incidents/2026-10-11-yw4-prefight-loop.md) |
 | 56 | **完整保留**：森空岛每日体检挂在计划卡后（含无 Discord 独立模式）：每北京日探一次，失败一天最多一条、恢复前天天发，经 `maa_notify.py` 推送；发送失败不记「已查」；体检异常不许拖垮计划卡；`refresh_roster()` 成功就清 `last_error` | `daily_health_check()` / `_skland_health_notice()` + `SklandDailyHealthTests` / `PlanCardNoDiscordTests` | — |
 | 57 | 当期活动关的导航只有三小步自写、都只写进 `_isolated_config()` 临时目录：借锚点进活动停在地图上；剧情关挡路点开跳过；EX / S 按 `zoneNameSecond` 找入口（相似度严格高于同活动其它区域名才点）。每步后要认出目标区域关卡代号（`CopilotZoneReady`）才算到位；够不着的关整轮截断（`plan_segments()` / `trim_unreachable()`） | `ActivityNavigator` / `_run_activity_round()` / `plan_segments()` / `zone_button()` + `CopilotListPlanTests` / `CopilotZoneEntryTests` / `CopilotListRoundTests` / `CopilotReachableTargetTests` | — |
+| 80 | 当期活动先认游戏数据（ArknightsGameData `activity_table.json`），再退回 MAA 活动缓存、`activity_watch.json`；key 写法和 MAA 的写法（`SideStory「名字」[复刻]`、竖线、关卡前缀）一字不差，换来源不归档账本。游戏数据按上游提交刷新：每小时最多 `git ls-remote` 一次，提交变了才拉；连不上或配了自定义 `gamedata_base_url` 退回 24 小时。选关列表只列 MAA 已能导航的当期关（`copilot_nav_checker()` 放行且在关卡索引里），没适配的一关都不列、也不拿补给关凑数，接口另给 `unadapted` 个数 | `open_activities()` / `activity_entry()` / `_fetch_base()` / `current_activity_key()` / `copilot_card_stages()` / `activity_adaptation()` + `GamedataActivityTests` / `CurrentActivityTests` | 2026-12-02「星星不愿入睡」07:00 开了，MAA 上游半天没收录，抄作业页一直「没有活动」 |
+| 81 | 活动截止提醒只按游戏数据里的截止时刻、北京时间 20:00 发：关卡剩 3 天、关卡最后一晚（时效性）、关卡关闭那天（商店开始倒数）、商店最后一晚（时效性）；每期每条只发一次（记在 `activity_watch.json` 的 `reminders`），监控停过几天回来同类只补最近那条；正文列没打完的关，最多 5 个，再多只报个数。活动结束后不再发「活动已结束」，只有真收掉没打完的一轮才发一条静默通知 | `reminder_plan()` / `due_reminder()` / `_deadline_reminders()` / `_go_idle()` + `DeadlineReminderTests` / `test_retiring_an_unfinished_round_at_the_end_still_says_so` | 原来凌晨四点才推「活动已结束」，事后再补没意义 |
+| 82 | 当期活动还有关没适配时，活动监控每小时先 `git ls-remote` 看 MaaResource，远端比本地新才拉，只拉 MaaCore + 资源（`run_update(include_cli=False)`，照样持 `run.lock`）；有场次要开（`update_gate()`）、游戏在跑、锁被占就不拉。单次失败不吭声，连续失败满 6 小时同一原因只发一条静默推送。上游每新增一批可导航的关推一次（全部适配说「全部支持」），活动开始时 / 部署时已有的只记基线不推 | `_resource_check()` / `_upstream_tick()` / `_adaptation_push()` + `ResourceCheckTests` / `AdaptationPushTests` | 用户要在自己打完一遍后知道 MAA 什么时候能接手 |
 
 `46–50`：原肉鸽的五条，2026-11-06 移除（K16），编号不复用。
 
@@ -888,8 +899,8 @@ Mac App（同仓库 `gui/`）**只通过下面这些东西**和 maa-remote 打�
 | `config set <键> <JSON>` / `config patch <JSON 对象>` | 改配置。按 `maa_settings.FIELDS` 白名单校验；`patch` 要么全改、要么全不改 | 同 `config get` |
 | `defaults show` / `defaults set stage <关>` / `defaults set task <名> on\|off` | 持久默认值 | `defaults.json` 的内容 |
 | `schedule show` / `set <am\|pm> <HH:MM>` / `enable <am\|pm\|depot>` / `disable <am\|pm\|depot>` / `depot on\|off` / `sync` | 早晚场时间、仓库对表开关与内置调度器热重载（不再调 `hermes cron`） | `maa_schedule.schedule_report()` |
-| `run choices` | 一键长草页的选项：关卡（和选关卡同源 `_stage_choices()`）、环节开关、锁 / 定时场优先的现状 | `choices`、`switches`、`task_names`、`busy`、`blackout`；`activity`：此刻开放的活动（`maa_plan_card.current_activity()`，和抄作业认同一期，读 MaaCore 活动缓存）`{name, start_at, end_at, stages}`，时间是北京时间 ISO，`stages` 是缓存里排前三的活动关（首页前置用），没有活动是 `null` |
-| `copilot stages` | 自动抄作业的关卡列表（和抄作业卡同源 `copilot_card_stages()`），只读本地。「已通」和 watcher 同一把尺子：记账，或森空岛区域进度按游戏数据的区域链精确到关（`maa_gamedata.skland_cleared()`，只算普通，森空岛不分突袭） | `stages`（每行 `stage` / `code` / `nav` / `reason` / `status` / `status_text` / `ledger_cleared`：本地记账里有通关记录，可撤销）、`in_activity` |
+| `run choices` | 一键长草页的选项：关卡（和选关卡同源 `_stage_choices()`）、环节开关、锁 / 定时场优先的现状 | `choices`、`switches`、`task_names`、`busy`、`blackout`；`activity`：此刻开放的活动（`maa_plan_card.current_activity()`，和抄作业认同一期，游戏数据优先）`{name, start_at, end_at, reward_end_at, stages}`，时间是北京时间 ISO，`end_at` 是关卡截止、`reward_end_at` 是商店截止（只有 MaaCore 缓存时为 `null`），`stages` 是 MaaCore 缓存里同一期排前三的活动关（首页前置用，MAA 没收录时为空），没有活动是 `null` |
+| `copilot stages` | 自动抄作业的关卡列表（和抄作业卡同源 `copilot_card_stages()`），只读本地。「已通」和 watcher 同一把尺子：记账，或森空岛区域进度按游戏数据的区域链精确到关（`maa_gamedata.skland_cleared()`，只算普通，森空岛不分突袭） | `stages`（每行 `stage` / `code` / `nav` / `reason` / `status` / `status_text` / `ledger_cleared`：本地记账里有通关记录，可撤销）、`in_activity`；当期活动只列 MAA 已能导航的关（#80），`unadapted` 是当期还没适配的关数（不在活动里是 0）。`in_activity` 为 true、`stages` 为空 = 活动开了但 MAA 一关都还没适配 |
 | `run local <关> <开关 JSON> [--force]` | 本机手动场：`--force` 只解除「定时场优先」，不解锁 | `token` 等 |
 | `plan today` | 今天早场、晚场各打算做什么。只读本地（不联网、不重算自动定关、不写盘），首页场卡用 | `date`；`sessions[]`（按 am、pm）：`phase` / `name` / `time` / `enabled`（`session_schedule`）、`stage`、`stage_source`（`auto` / `discord` / 空 = 默认关）、`skip`、`tasks`（`effective_plan()` 的环节开关，`plan fight off` 后 `fight` 为假）、`drops`（`[{item_id, name, count}]`，自动定关的刷够即停上限，物品名读不出来就是 itemId）、`fallback_stage`、`source` / `updated_at`（这场覆盖最后是谁改的）、`choices`（可换的关，和计划卡下拉同源 `_stage_choices()`）；`task_names` |
 | `plan refresh-card <场>` | 让 Discord 上的计划卡跟着刷新 | — |
@@ -957,7 +968,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `stage` | 日常：本场要刷的关（不刷理智是空串）；抄作业：这一轮的第一关 |
 | `started_at` / `finished_at` / `duration_seconds` | 起止时间（ISO）和整场耗时（秒） |
 | `status` | `success` / `failed` / `cancelled` / `skipped`。成功率只算 `success` 和 `failed` |
-| `failure` | 只在 `failed` 时有值，按先后取第一条（`daily_verdict()`，#76）：日常 `startup`（游戏没打开）/ `upstream`（上游状态不对，没开游戏）/ `offline` / `game_exited`（游戏中途退出，重开后没能跑完）/ `screen_lost` / `timeout` / `proxy` / `task_failed`（定位得到没做完的任务块）/ `hot_update`（热更新服务器连不上，一个任务都没开始，#77）/ `unknown`（返回码非零却没有一个任务块报错，或别的都不沾）/ `not_home` / `cleanup` / `inventory`；抄作业 `prefight` / `stopped` / `cleanup` / `stage_failed`。没开跑的定时场（#74）：`missed`（到点没触发：守护进程没在跑、机器睡眠、进了下一场保护窗）/ `lock_conflict`（`run.lock` 被别的任务占着）/ `plan_card`（同场计划卡一直没跑完）/ `crashed`（日常进程出错退出）；守护进程硬超时强杀、没留下行的也记 `timeout` |
+| `failure` | 只在 `failed` 时有值，按先后取第一条（`daily_verdict()`，#76）：日常 `startup`（游戏没打开）/ `upstream`（上游状态不对，没开游戏）/ `client_outdated`（游戏弹出客户端版本已过时，或开跑前被确认过时挡住，#78）/ `offline` / `game_exited`（游戏中途退出，重开后没能跑完）/ `screen_lost` / `timeout` / `proxy` / `task_failed`（定位得到没做完的任务块）/ `hot_update`（热更新服务器连不上，一个任务都没开始，#77）/ `unknown`（返回码非零却没有一个任务块报错，或别的都不沾）/ `not_home` / `cleanup` / `inventory`；抄作业 `prefight` / `stopped` / `cleanup` / `stage_failed`。没开跑的定时场（#74）：`missed`（到点没触发：守护进程没在跑、机器睡眠、进了下一场保护窗）/ `lock_conflict`（`run.lock` 被别的任务占着）/ `plan_card`（同场计划卡一直没跑完）/ `crashed`（日常进程出错退出）；守护进程硬超时强杀、没留下行的也记 `timeout` |
 | `detail` | 给人看的一句原因，只在有的时候写：没开跑的行（上面五种），例如「抄作业·OS-EX-1（自 21:40）一直占着游戏，本场没有开跑；已错过超过 2 小时，不补跑」、异常原文；开跑后失败的日常行，由 `evidence` 拼成，例如「任务块没做完；任务块「启动国服」；[启动国服] 22:00:53 - 22:02:12 (1m 18s) Error；没做完的还有：刷理智、基建换班…；返回码 1」；计划里跳过的行写何时由哪个入口设的（#75）；你在玩跳过的行写探测结果 |
 | `evidence` | 只在开跑后失败的日常行（含 `upstream`）有：判成这个 `failure` 所依据的证据 `{block, line, return_code}`（#76）。`block` 是任务块名（maa-cli 收尾汇总的 `[名字]`，如「刷理智」；没有汇总时是 MaaCore 任务类型如 `Fight`；整场性质的判据如 `startup` / `screen_lost` / `not_home` 是 `null`），`line` 是判它的那一行原文（汇总结果行、返还理智的掉落行、我们写的放弃 / 超时说明、异常原文、主页 OCR 结果；≤300 字），`return_code` 是本场返回码（`upstream` 是 `null`）。`task_failed` 另带 `blocks`：所有没做完（Error / Stopped / Unfinished）的块，顺序同任务链；同一块重开、接着跑、补跑时哪一趟做完就不算 |
 | `plan_card` | 早晚场日常才有：守护进程在 `daemon/scheduler.json` 里记下的当天同场计划卡结果 `ok` / `failed` / `missed`，读不到（开发副本、终端直接跑、当天没有记录）是 `null`。计划卡出错时日常照跑，靠它分辨「跑法异常」是不是计划卡带来的（没算自动定关、没跟上游更新）。手动场和旧行没有这个键 |

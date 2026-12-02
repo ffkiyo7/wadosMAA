@@ -1067,6 +1067,8 @@ def dispatch_blocker(
         _copilot_blackout_reason(config),
         depot_window_reason(moment),
         min_lead_reason(config, moment),
+        # 游戏已确认弹过「客户端版本已过时」：开了游戏也进不去（装了新版本自动放行）。
+        maa_upstream.client_outdated_reason(config),
     ):
         if reason:
             return reason
@@ -2013,12 +2015,16 @@ def copilot_auto(value: str) -> tuple[bool, str]:
 
 def copilot_stages() -> tuple[bool, str, dict[str, Any]]:
     """GUI「自动抄作业」的关卡列表：和 Discord 抄作业卡同源（`copilot_card_stages()`，K13）。只读本地。"""
-    from maa_plan_card import copilot_card_stages
+    from maa_plan_card import activity_adaptation, copilot_card_stages
 
-    stages, in_activity = copilot_card_stages(load_config())
+    config = load_config()
+    stages, in_activity = copilot_card_stages(config)
+    adaptation = activity_adaptation(config) if in_activity else None
     return done("copilot_stages", f"可选 {len(stages)} 关。", {
         "stages": json.loads(json.dumps(stages, ensure_ascii=False, default=str)),
         "in_activity": in_activity,
+        # 当期活动里上游还没适配、所以不在列表里的关数（游戏数据认不出当期活动时是 0）。
+        "unadapted": len(adaptation["unadapted"]) if adaptation else 0,
     })
 
 

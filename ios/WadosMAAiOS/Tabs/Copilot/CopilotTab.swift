@@ -97,10 +97,22 @@ struct CopilotTab: View {
         ScrollView {
             VStack(spacing: 12) {
                 ConnectionBanner()
-                if store.hasData, store.copilotStages != nil {
-                    ContentUnavailableView("现在没有活动", systemImage: "square.on.square")
-                        .frame(minHeight: 420)
-                        .dimmedWhenDisconnected()
+                if store.hasData, let stages = store.copilotStages {
+                    Group {
+                        if stages.inActivity {
+                            ContentUnavailableView {
+                                Label("MAA 还没适配", systemImage: "hourglass")
+                            } description: {
+                                if let end = store.choices?.activity?.end {
+                                    Text(BeijingDay.remaining(until: end))
+                                }
+                            }
+                        } else {
+                            ContentUnavailableView("现在没有活动", systemImage: "square.on.square")
+                        }
+                    }
+                    .frame(minHeight: 420)
+                    .dimmedWhenDisconnected()
                 } else {
                     SkeletonBlock(height: 216, isAnimated: !store.isDisconnected)
                     SkeletonBlock(height: 320, isAnimated: !store.isDisconnected)
@@ -231,7 +243,7 @@ struct CopilotTab: View {
                 }
             }
             HStack(alignment: .firstTextBaseline) {
-                Text(tally.remaining == 0 ? "全部通关" : "还差 \(tally.remaining) 关")
+                Text(headline(tally))
                     .scaledFont(size: 30, weight: .heavy)
                 Spacer()
                 if let end = store.choices?.activity?.end {
@@ -241,6 +253,13 @@ struct CopilotTab: View {
                 }
             }
         }
+    }
+
+    /// 列出来的都通了、还有关等 MAA 适配时，不说「全部通关」。
+    private func headline(_ tally: CopilotTally) -> String {
+        if tally.remaining > 0 { return "还差 \(tally.remaining) 关" }
+        let unadapted = store.copilotStages?.unadapted ?? 0
+        return unadapted > 0 ? "\(unadapted) 关待适配" : "全部通关"
     }
 
     private func filterButton(_ key: String, title: String, group: CopilotTally.Group, color: Color) -> some View {

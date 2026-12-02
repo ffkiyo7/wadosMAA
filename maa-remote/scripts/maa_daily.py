@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable, Mapping, TextIO, cast
 import maa_depot
 import maa_notify
 import maa_playcover
-from maa_upstream import hard_block as upstream_hard_block
+import maa_upstream
 from maa_common import (
     ACTION_SOURCES,
     BEIJING,
@@ -183,6 +183,11 @@ GAME_OFFLINE_MARKER = "GameOffline"
 # `run_maa_resilient()` 放弃「没登录上」重开时说明里的固定词，调用方据此跳过补跑。
 OFFLINE_GAVE_UP = "仍未登录上"
 OFFLINE_SKIP_NOTE = "游戏一直没登录上，补跑跳过。"
+# 游戏客户端整包过时（2026-12-02 早场）：登录页弹「当前客户端版本已过时，请下载最新客户端」，
+# MaaCore 只看到 GameOffline，原来当成「获取网络配置失败」重启重跑了三趟。没登录上时先截一张图
+# OCR，认出这两个词就记一笔「已确认过时」、整场停下（不重启、不补跑）。
+CLIENT_OUTDATED_WORDS = ("客户端", "过时")
+CLIENT_OUTDATED_NOTE = "游戏客户端版本已过时"
 # 重启游戏本身要的时间（TERM 退出约 30s + 拉起 + 等 MaaTools），算预算时一并扣掉。
 RESTART_ALLOWANCE_SECONDS = 90
 # 重启前的连通性探测：只说明「连得上」，连上了却拿不到配置（11-09 就是这样）照样显示通，
@@ -1086,8 +1091,12 @@ def _offline_keys(lines: list[str]) -> set[str]:
     return keys
 
 
-def _offline_reason(key: str) -> str:
-    return "没登录上，获取网络配置失败" if key == "StartUp" else "游戏掉线"
+def _offline_reason(key: str, lines: list[str]) -> str:
+    if key != "StartUp":
+        return "游戏掉线"
+    if any(CLIENT_OUTDATED_NOTE in line for line in lines):
+        return "游戏客户端版本过时，要先装新版本"
+    return "没登录上，获取网络配置失败"
 
 
 def never_logged_in(lines: list[str]) -> bool:
@@ -1136,7 +1145,7 @@ def progress_content(
     for key, emoji, label, running_text in TASK_STEPS:
         state = _task_state(clean, key, label)
         if key in offline and state != "running":
-            status_lines.append(f"❌ {emoji} {label}：未完成（{_offline_reason(key)}）")
+            status_lines.append(f"❌ {emoji} {label}：未完成（{_offline_reason(key, clean)}）")
         elif state == "completed":
             status_lines.append(f"✅ {emoji} {label}：完成")
         elif state == "failed":
@@ -1192,6 +1201,7 @@ PROGRESS_NOTES = {
     "hot_update_gave_up": "联网更新一直没成，不再重试",
     "offline_retry": "游戏没登录上，{wait}后重启（{n}/{limit}）",
     "offline_gave_up": "游戏一直没登录上，不再重启",
+    "client_outdated": "游戏客户端版本过时了，要先在 PlayCover 装新版本",
     "game_exited": "游戏中途退出了，重开后接着跑（{n}/{limit}）",
     "game_exit_gave_up": "游戏又退出了，不再重开",
     "proxy_break": "代理指挥连着失误 {n} 次，先停下刷理智",
@@ -1550,7 +1560,7 @@ def extract_summary(
             # MaaCore 撞上掉线弹窗就 Stop，被停的任务照样报 Completed（2026-11-09 早场
             # 信用商店 / 领取奖励都「✅」了，其实什么都没做）。
             status = "❌ 未完成"
-            details.append(_offline_reason(key))
+            details.append(_offline_reason(key, lines))
         if key == "StartUp" and state != "completed" and key not in offline:
             # 「启动游戏 ❌ 中断」看着像游戏那头的事，其实多半是 MaaTools 没连上或截图
             # 拿不到（窗口被台前调度收走）。把 MaaCore 的原始标记摊开，省得去翻 asst.log。
@@ -1825,20 +1835,43 @@ def report_game_busy(
     )
 
 
+def upstream_hard_block(config: Config) -> str:
+    """开跑前的硬拒（在 `run.lock` 里、开游戏之前调），空串 = 放行：
+
+    1. 游戏已确认弹过「客户端版本已过时」、本机还是那个版本（`client_outdated_reason()`）：
+       开了游戏也只会停在那个弹窗上；
+    2. 先自愈（`heal_interrupted_update()`：MaaResource 的 git 残局、断在半路的上游更新），
+       再看上游（`hard_block()`：钉住项被改、或仍不自洽）。
+    """
+    client = maa_upstream.client_outdated_reason(config)
+    if client:
+        return client
+    healed = maa_upstream.heal_interrupted_update(config)
+    if healed:
+        print(f"开跑前自愈：{healed}", file=sys.stderr, flush=True)
+    return maa_upstream.hard_block(config)
+
+
+def prestart_kind(reason: str) -> str:
+    """开跑前硬拒的失败归类（场次索引的 `failure`）：客户端过时单独一类。"""
+    return "client_outdated" if reason.startswith(maa_upstream.CLIENT_OUTDATED_PREFIX) else "upstream"
+
+
 def report_upstream_block(
     token: str, channel_id: str, phase: Phase, reason: str, at: datetime, *, run_id: str = ""
 ) -> None:
-    """上游状态不对，本场不开游戏。失败要说出来（护栏 4）。"""
+    """开跑前被硬拒，本场不开游戏。失败要说出来（护栏 4）。"""
+    what = "客户端要更新" if prestart_kind(reason) == "client_outdated" else "上游状态不对"
     merge_last_run({
         "status": "failed",
         "phase": phase,
         "startup_error": reason,
-        "summary": f"上游状态不对，本场没开跑：{reason}",
+        "summary": f"{what}，本场没开跑：{reason}",
         "finished_at": at.isoformat(),
     })
     maa_notify.notify(
         f"⛔ {PHASE_LABELS[phase]}场未开跑",
-        f"上游状态不对：{reason[:300]}",
+        f"{what}：{reason[:300]}",
         level="timeSensitive",
         notification_id=f"run-{run_id}" if run_id else f"run-upstream-{phase}-{at:%Y%m%d%H%M%S}",
         url=f"wadosmaa://run/{run_id}" if run_id else "wadosmaa://today",
@@ -1850,7 +1883,7 @@ def report_upstream_block(
         {
             "embeds": [
                 {
-                    "title": f"⛔ MAA 日常·{PHASE_LABELS[phase]}没开跑：上游状态不对",
+                    "title": f"⛔ MAA 日常·{PHASE_LABELS[phase]}没开跑：{what}",
                     "description": f"{reason[:1500]}\n\n未启动游戏。修好后可以「现在跑」补一场。",
                     "color": 0xED4245,
                     "timestamp": at.isoformat(),
@@ -1858,18 +1891,12 @@ def report_upstream_block(
             ],
             "allowed_mentions": {"parse": []},
         },
-        what="上游拒跑告警",
+        what="开跑前拒跑告警",
     )
 
 
-def verify_home_screenshot(path: Path) -> tuple[bool | None, str]:
-    """Check that a captured screenshot really shows the game home page.
-
-    Returns (True | False | None, detail).  ``None`` means "could not tell"
-    (ocrbox missing, OCR crashed) — that must never turn a good run red, so the
-    caller only treats an explicit ``False`` as a failure.  Daily runs only:
-    抄作业 keeps using capture_screenshot directly and is not gated by this.
-    """
+def ocr_text(path: Path) -> tuple[str | None, str]:
+    """本机 Vision OCR（ocrbox）读截图里的字：`(全文, 说明)`；读不了全文是 `None`。"""
     ocrbox = SCRIPTS_DIR / "ocrbox"
     if not path.is_file():
         return None, "没有截图可校验"
@@ -1888,7 +1915,20 @@ def verify_home_screenshot(path: Path) -> tuple[bool | None, str]:
     if result.returncode != 0:
         return None, f"OCR 失败：{result.stderr.strip()[:120]}"
     # ocrbox prints "文本\t[x,y,w,h]" per line; only the text column matters.
-    text = "\n".join(line.split("\t", 1)[0] for line in result.stdout.splitlines())
+    return "\n".join(line.split("\t", 1)[0] for line in result.stdout.splitlines()), ""
+
+
+def verify_home_screenshot(path: Path) -> tuple[bool | None, str]:
+    """Check that a captured screenshot really shows the game home page.
+
+    Returns (True | False | None, detail).  ``None`` means "could not tell"
+    (ocrbox missing, OCR crashed) — that must never turn a good run red, so the
+    caller only treats an explicit ``False`` as a failure.  Daily runs only:
+    抄作业 keeps using capture_screenshot directly and is not gated by this.
+    """
+    text, detail = ocr_text(path)
+    if text is None:
+        return None, detail
     upper = text.upper()
     hits = [group[0] for group in HOME_MARKERS if any(m in text or m in upper for m in group)]
     detail = (
@@ -1896,6 +1936,16 @@ def verify_home_screenshot(path: Path) -> tuple[bool | None, str]:
         + (f"（{'、'.join(hits)}）" if hits else "")
     )
     return len(hits) >= HOME_MARKER_MIN, detail
+
+
+def client_outdated_on_screen(config: Config, shot: Path) -> bool:
+    """游戏此刻停在「客户端版本已过时」弹窗上？截一张图 OCR，两个词都认到才算。
+
+    截图、OCR 任何一步不成都当「不是」，照旧走没登录上的重启。
+    """
+    ok, _error = maa_playcover.capture_screenshot(config, shot)
+    text, _detail = ocr_text(shot) if ok else (None, "")
+    return bool(text) and all(word in str(text) for word in CLIENT_OUTDATED_WORDS)
 
 
 def capture_home_screenshot(
@@ -2210,11 +2260,53 @@ def hot_update_gave_up(lines: list[str]) -> str:
 
 
 def headline_note(fights: list[dict[str, Any]], activity_stages: list[str], lines: list[str]) -> str:
-    """通知正文第一行、战报备注要先说的那句：刷理智打空（#70），或热更新没成、没有开始（#77）。"""
+    """通知正文第一行、战报备注要先说的那句：刷理智打空（#70）、客户端过时（#78），或热更新没成、没有开始（#77）。"""
     wiped = proxy_wipe_note(fights, activity_stages)
     if wiped:
         return wiped
+    if any(CLIENT_OUTDATED_NOTE in line for line in lines):
+        return "游戏客户端版本过时，先在 PlayCover 装新版本，之后的场次自动恢复"
     return HOT_UPDATE_HEADLINE if hot_update_gave_up(lines) else ""
+
+
+def _restart_and_settle(config: Config, log_path: Path, say: Callable[[str], None]) -> None:
+    """重启游戏、摆窗（掉线没登录上、游戏中途退出都走这里）；每一步留痕进运行日志。
+
+    尽力而为：出错只说一句，下一趟 maa run 自己会报连接失败。
+    """
+    trail: list[str] = []
+    try:
+        warnings = maa_playcover.restart_game(config)
+        settled = maa_playcover.settle_game_window(config, trail=trail)
+        warning = "；".join([*warnings, *([settled] if settled else [])])
+    except Exception as exc:  # noqa: BLE001 — (c) 重启尽力而为，下一趟 maa run 自己会报连接失败
+        warning = f"重启游戏失败：{exc}"
+    for step in trail:
+        _append_log(log_path, step)
+    if warning:
+        say(warning)
+
+
+def _stop_for_outdated_client(
+    config: Config, log_path: Path, progress: RunProgressFile | None, say: Callable[[str], None]
+) -> bool:
+    """没登录上时先看是不是客户端整包过时（`client_outdated_on_screen()`）：是就记一笔
+    「已确认过时」、写说明，返回 `True` 让调用方整场停下——重启多少次都过不去那个弹窗。
+    说明里带 `OFFLINE_GAVE_UP`，补跑照「一直没登录上」跳过；失败归类按 `CLIENT_OUTDATED_NOTE`
+    排在 `offline` 前面（`daily_verdict()`）。
+
+    截图落在本场的 `<run_id>.png`（收尾截图会覆盖它），排障现场在运行日志里。
+    """
+    if not client_outdated_on_screen(config, log_path.with_suffix(".png")):
+        return False
+    installed = maa_upstream.mark_client_outdated(config)
+    say(
+        f"{CLIENT_OUTDATED_NOTE}（本机 {installed or '版本未知'}）：游戏只会停在「请下载最新客户端」上，"
+        f"重启也{OFFLINE_GAVE_UP}，本场不再重启。先在 PlayCover 装新版本，之后的场次自动恢复。"
+    )
+    if progress is not None:
+        progress.note("client_outdated")
+    return True
 
 
 def run_maa_resilient(
@@ -2332,17 +2424,7 @@ def run_maa_resilient(
                 progress.note("game_exited", n=game_exits, limit=exit_limit)
             if task_path is not None:
                 atomic_write_text(task_path, render_daily_toml(attempt_plan, config))
-            exit_trail: list[str] = []
-            try:
-                warnings = maa_playcover.restart_game(config)
-                settled = maa_playcover.settle_game_window(config, trail=exit_trail)
-                warning = "；".join([*warnings, *([settled] if settled else [])])
-            except Exception as exc:  # noqa: BLE001 — (c) 重启尽力而为，下一趟 maa run 自己会报连接失败
-                warning = f"重启游戏失败：{exc}"
-            for step in exit_trail:
-                _append_log(log_path, step)
-            if warning:
-                say(warning)
+            _restart_and_settle(config, log_path, say)
             continue
         marker = connect_failed(out + err, code)
         if marker:
@@ -2371,6 +2453,8 @@ def run_maa_resilient(
                 say(warning)
             continue
         if code != 0 and code not in SELF_ASSIGNED_CODES and never_logged_in(out + err):
+            if _stop_for_outdated_client(config, log_path, progress, say):
+                return code, stdout_all, stderr_all, retries, offline_retries
             wait = offline_delays[min(offline_retries, len(offline_delays) - 1)]
             if (
                 offline_retries >= offline_limit
@@ -2389,17 +2473,7 @@ def run_maa_resilient(
                 progress.note("offline_retry", wait=_wait_text(wait), n=offline_retries, limit=offline_limit)
             time.sleep(wait)
             _append_log(log_path, conf_probe())
-            trail = []
-            try:
-                warnings = maa_playcover.restart_game(config)
-                settled = maa_playcover.settle_game_window(config, trail=trail)
-                warning = "；".join([*warnings, *([settled] if settled else [])])
-            except Exception as exc:  # noqa: BLE001 — (c) 重启尽力而为，下一趟 maa run 自己会报连接失败
-                warning = f"重启游戏失败：{exc}"
-            for step in trail:
-                _append_log(log_path, step)
-            if warning:
-                say(warning)
+            _restart_and_settle(config, log_path, say)
             # 死掉那一趟什么都没做成（never_logged_in 的第三条），它的输出只会让战报
             # 读到假 Completed；现场在日志文件里。游戏中途退出过时，退出前那几趟真跑完的
             # 任务链留着（#68），只丢这一趟。
@@ -3061,6 +3135,7 @@ FAILED_BLOCK_STATES = ("Error", "Stopped", "Unfinished")
 FAILURE_DETAIL = {
     "startup": "开游戏前出错",
     "upstream": "上游状态不对，没开游戏",
+    "client_outdated": "游戏客户端版本过时，要先装新版本",
     "offline": "游戏一直没登录上",
     "game_exited": "游戏中途退出，重开后没能跑完",
     "screen_lost": "游戏画面一直拿不到",
@@ -3200,6 +3275,9 @@ def daily_verdict(
     text, blocks, first, running, wiped, last = _verdict_context(lines, fights, return_code)
     rules: tuple[tuple[str, bool, Callable[[], tuple[str | None, str | None]]], ...] = (
         ("startup", bool(startup_error), lambda: (None, startup_error[:EVIDENCE_LINE_LIMIT])),
+        ("client_outdated", bool(_line_with(text, CLIENT_OUTDATED_NOTE)), lambda: (
+            "启动国服", _line_with(text, CLIENT_OUTDATED_NOTE),
+        )),
         ("offline", offline_gave_up, lambda: ("启动国服", _line_with(text, OFFLINE_GAVE_UP))),
         ("game_exited", game_exit_gave_up, lambda: (
             running.get("block"), _line_with(text, "", prefix=f"{GAME_EXITED_NOTE}（"),
@@ -3552,7 +3630,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         # 自动场和手动场都查；其余（不新鲜、上游有新版）只显示，不挡跑。
         blocked = upstream_hard_block(config)
         if blocked:
-            record("failed", retries=0, restarts=0, **unstarted_evidence("upstream", blocked))
+            record("failed", retries=0, restarts=0, **unstarted_evidence(prestart_kind(blocked), blocked))
             report_upstream_block(token, channel_id, phase, blocked, now_beijing(), run_id=run_id)
             progress.finish("failed")
             return 1

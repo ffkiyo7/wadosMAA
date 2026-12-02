@@ -10,6 +10,14 @@
 4. 到点、不在 blackout、`run.lock` 空闲、游戏没在跑时派 `run-batch`。
 
 **静默执行、事后汇报**（D11）：不等用户确认，跑完发一条多关战报。
+
+2026-12-02 起另有三件事，和自动作业是否暂停无关（`_upstream_tick()` / `_deadline_reminders()`）：
+
+- 当期活动按游戏数据认（活动一开就有），上线推送写明关卡截止和商店截止；
+- MAA 上游每适配一批活动关推一次；还有关没适配时，每小时看一次上游资源有没有新提交，
+  有才拉（只拉 MaaCore + 资源，不动 maa-cli）；
+- 截止提醒：关卡剩 3 天、最后一晚，商店开始倒数、最后一晚，各一次（北京时间 20:00）。
+  活动结束后不再推「已结束」，只有真收掉了一轮没打完的条目才说一声。
 """
 
 from __future__ import annotations
@@ -17,7 +25,7 @@ from __future__ import annotations
 import fcntl
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +36,10 @@ import maa_farming
 import maa_gamedata
 import maa_notify
 import maa_plan_card
+import maa_playcover
+import maa_upstream
 from maa_common import (
+    BEIJING,
     LAST_RUN_PATH,
     LAST_RUN_SCHEMA_VERSION,
     STATE_DIR,
@@ -58,8 +69,10 @@ def _search_path(token: str) -> Path:
     return maa_copilot.SEARCHES_DIR / f"{token}.json"
 
 
-def _notify(config: Config, title: str, description: str, color: int) -> None:
-    level = (
+def _notify(
+    config: Config, title: str, description: str, color: int, *, level: str = ""
+) -> None:
+    level = level or (
         "timeSensitive"
         if color == 0xED4245
         else "passive"
@@ -466,6 +479,287 @@ def _prefight_blocked(config: Config, state: dict[str, Any], at: datetime) -> st
 
 
 # ---------------------------------------------------------------------------
+# 上线、上游适配、截止提醒（2026-12-02）
+# ---------------------------------------------------------------------------
+
+# 提醒都发在北京时间 20:00：晚场 22:00 之前，人一般醒着、还来得及打。
+REMINDER_HOUR = 20
+# 一条提醒最多列几关，再多只写数量（Bark 显示不下）。
+CODES_SHOWN = 5
+RESOURCE_CHECK_INTERVAL = timedelta(hours=1)
+RESOURCE_FAIL_NOTIFY_AFTER = timedelta(hours=6)
+
+
+def _parse_iso(text: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _codes_text(codes: list[str]) -> str:
+    shown = "、".join(codes[:CODES_SHOWN])
+    return shown if len(codes) <= CODES_SHOWN else f"{shown}…（共 {len(codes)} 关）"
+
+
+def current_target(snapshot: dict[str, Any], at: datetime) -> dict[str, str] | None:
+    """当期活动：游戏数据优先（活动一开就有），读不到才用 MaaCore 的活动视图。
+
+    两边拼出来的 key 格式相同（`maa_gamedata.activity_entry()`），账本不会因为换来源被归档。
+    """
+    entry = maa_plan_card.gamedata_activity(at)
+    if entry is not None:
+        return {"title": entry["title"], "stage": "", "key": entry["key"]}
+    return maa_plan_card.activity_target(snapshot)
+
+
+def _launch_text(config: Config, key: str, at: datetime) -> tuple[str, list[str]]:
+    """上线推送的截止与适配那两句，和已适配的关（记进 `adapted`，免得下一 tick 再推一遍）。"""
+    adaptation = maa_plan_card.activity_adaptation(config, at)
+    if adaptation is None or adaptation["key"] != key:
+        return "", []
+    supported = list(adaptation["supported"])
+    lines = [
+        f"关卡开放到 {adaptation['end']:%m-%d %H:%M}，"
+        f"商店兑换到 {adaptation['reward_end']:%m-%d %H:%M}。",
+        f"MAA 已支持 {len(supported)}/{len(adaptation['codes'])} 关。"
+        if supported
+        else "MAA 还没适配这期的关，适配后再通知你。",
+    ]
+    return "\n".join(lines), supported
+
+
+def _start_activity(
+    config: Config, state: dict[str, Any], target: dict[str, str], at: datetime
+) -> dict[str, Any]:
+    """换了一期活动：收掉上一轮、归档账本、新开状态、发上线推送。返回新状态。"""
+    _supersede_round(str(state.get("batch_token") or ""), config)
+    _ledger, note = maa_copilot.ensure_ledger(target["key"])
+    launch, supported = _launch_text(config, target["key"], at)
+    fresh = {
+        "activity_key": target["key"],
+        "activity_title": target["title"],
+        "prefix": maa_copilot._activity_prefix(target["key"]),
+        "status": "searching",
+        "stage_state": {},
+        "notified": {},
+        "adapted": supported,
+        "reminders": state.get("reminders") if isinstance(state.get("reminders"), dict) else {},
+    }
+    # 先落状态再发消息：Discord 挂了不能让下一 tick 把「换活动」重放一遍
+    # （归档已经做过了，重放只会多发一条通知）。
+    _save(fresh, at)
+    intro = (
+        "自动作业已暂停，不会自动排轮；可以在 App 里手动选关。"
+        if maa_copilot.auto_pause_state()
+        else "开始自动匹配上游写了导航定义的关（普通 + 突袭），排到就静默执行、跑完发战报。"
+    )
+    body = "\n".join(part for part in (launch, intro, f"{note}。" if note else "") if part)
+    _notify(config, f"🆕 {target['title']} 已上线", body, 0x5865F2)
+    return fresh
+
+
+def _adaptation_push(
+    config: Config, state: dict[str, Any], adaptation: dict[str, Any] | None, at: datetime
+) -> None:
+    """MAA 上游每适配一批当期活动关，推一次（用户 2026-12-02 定：每新增一批推一次）。"""
+    if adaptation is None or adaptation["key"] != state.get("activity_key"):
+        return
+    supported = list(adaptation["supported"])
+    known = state.get("adapted")
+    state["adapted"] = supported
+    if not isinstance(known, list):
+        return  # 部署时这期已经开着：只记底，不补发
+    new = [code for code in supported if code not in known]
+    if not new:
+        return
+    left = list(adaptation["unadapted"])
+    _save(state, at)
+    title = (
+        f"✅ MAA 已支持「{adaptation['name']}」全部 {len(supported)} 关"
+        if not left
+        else f"✅ MAA 新支持「{adaptation['name']}」{len(new)} 关"
+    )
+    body = f"新支持：{_codes_text(new)}。" + (f"\n还没适配：{_codes_text(left)}。" if left else "")
+    _notify(config, title, body + "\n自己打完一遍后，剩下的可以交给 MAA 抄作业。", 0x57F287)
+
+
+def _resource_record(state: dict[str, Any]) -> dict[str, Any]:
+    record = state.get("resource_check")
+    if not isinstance(record, dict):
+        record = {}
+    state["resource_check"] = record
+    return record
+
+
+def _resource_ok(state: dict[str, Any], record: dict[str, Any]) -> None:
+    for key in ("failing_since", "last_error"):
+        record.pop(key, None)
+    maa_clearing.clear_notification(state, "resource_check")
+
+
+def _resource_failed(
+    config: Config, state: dict[str, Any], record: dict[str, Any], error: str, at: datetime
+) -> None:
+    """资源检查失败：单次不吭声，连续失败超过 6 小时才发一条静默推送（同一原因只发一次）。"""
+    record.setdefault("failing_since", at.isoformat())
+    record["last_error"] = error[:300]
+    since = _parse_iso(str(record["failing_since"])) or at
+    if at - since >= RESOURCE_FAIL_NOTIFY_AFTER and maa_clearing.should_notify(
+        state, "resource_check", error[:80]
+    ):
+        hours = int((at - since).total_seconds() // 3600)
+        _notify(
+            config,
+            f"⚠️ 游戏资源已连续 {hours} 小时没更新成",
+            f"{error[:300]}\n不影响早晚场：开打时 MAA 会自己再拉一次。",
+            0x99AAB5,
+        )
+
+
+def _resource_check(
+    config: Config, state: dict[str, Any], adaptation: dict[str, Any] | None, at: datetime
+) -> bool:
+    """当期活动还有关没适配时，每小时看一次 MaaResource 有没有新提交，有就拉。返回拉没拉到新的。
+
+    只在没有场次要开（`update_gate()`）、游戏没在跑时拉；`run.lock` 被占着就跳过下次再来。
+    只拉 MaaCore + 资源（`include_cli=False`）。
+    """
+    if adaptation is None or not adaptation["unadapted"]:
+        state.pop("resource_check", None)
+        return False
+    record = _resource_record(state)
+    last = _parse_iso(str(record.get("checked_at") or ""))
+    if last is not None and at - last < RESOURCE_CHECK_INTERVAL:
+        return False
+    if maa_upstream.update_gate(config, at) or maa_playcover.game_is_online(config)[0]:
+        return False
+    record["checked_at"] = at.isoformat()
+    remote, error = maa_upstream.resource_remote_head(config)
+    pulled = bool(remote) and remote != maa_upstream.resource_head()
+    if pulled:
+        result = maa_upstream.run_update(config, "activity_watch", at, include_cli=False)
+        if result.get("status") == "skipped":
+            record.pop("checked_at", None)
+            return False
+        error = "" if result.get("ok") else str(result.get("detail") or "资源更新失败")[-300:]
+    if error:
+        _resource_failed(config, state, record, error, at)
+        return False
+    _resource_ok(state, record)
+    return pulled
+
+
+def _upstream_tick(
+    config: Config, state: dict[str, Any], index: dict[str, Any], at: datetime
+) -> dict[str, Any]:
+    """每 tick：有关没适配就按小时查上游资源，再看有没有新适配的关要推。返回（可能刷新过的）关卡索引。"""
+    adaptation = maa_plan_card.activity_adaptation(config, at, index=index)
+    if _resource_check(config, state, adaptation, at):
+        index = maa_copilot.load_stage_index(config)
+        adaptation = maa_plan_card.activity_adaptation(config, at, index=index)
+    _adaptation_push(config, state, adaptation, at)
+    return index
+
+
+def reminder_plan(entry: dict[str, Any]) -> list[tuple[str, datetime, datetime]]:
+    """一期活动的截止提醒：`[(id, 发送时刻, 截止时刻)]`，id 以 `stage_` / `shop_` 开头。
+
+    游戏日 04:00 换日，「最后一晚」= 截止前那个游戏日的 20:00；「剩 3 天」= 再往前两天。
+    商店那两条：关卡关闭那天 20:00（商店开始倒数）和商店最后一晚。早于活动开始的不发。
+    """
+    def evening(day: Any) -> datetime:
+        return datetime.combine(day, time(REMINDER_HOUR), BEIJING)
+
+    stage_day = (entry["end"] - timedelta(hours=4)).date()
+    shop_day = (entry["reward_end"] - timedelta(hours=4)).date()
+    plan = [
+        ("stage_3d", evening(stage_day - timedelta(days=2)), entry["end"]),
+        ("stage_last", evening(stage_day), entry["end"]),
+    ]
+    if entry["reward_end"] > entry["end"]:
+        plan += [
+            ("shop_open", evening(stage_day + timedelta(days=1)), entry["reward_end"]),
+            ("shop_last", evening(shop_day), entry["reward_end"]),
+        ]
+    return [item for item in plan if item[1] >= entry["start"]]
+
+
+def due_reminder(
+    entry: dict[str, Any], sent: list[str], at: datetime
+) -> tuple[str | None, list[str]]:
+    """此刻该发哪一条（同一类只发最新到点的那条），以及要记成已发的 id。"""
+    due = [
+        (reminder_id, send_at)
+        for reminder_id, send_at, deadline in reminder_plan(entry)
+        if send_at <= at < deadline and reminder_id not in sent
+    ]
+    pick: str | None = None
+    for kind in ("stage_", "shop_"):
+        same = [item for item in due if item[0].startswith(kind)]
+        if same:
+            pick = max(same, key=lambda item: item[1])[0]
+            break
+    return pick, [reminder_id for reminder_id, _send_at in due if pick and reminder_id.split("_")[0] == pick.split("_")[0]]
+
+
+def unfinished_codes(config: Config, entry: dict[str, Any], at: datetime) -> list[str]:
+    """这期还没打完的关：已适配的按抄作业一览（含突袭），没适配的按森空岛区域进度（只有普通）。"""
+    rows, _in_activity = maa_plan_card.copilot_card_stages(config, at)
+    status = {row["stage"]: row["status"] for row in rows}
+    layout = maa_gamedata.load_layout()
+    roster = maa_copilot.load_roster()
+    acts = {maa_gamedata.act_id_of(stage_id) for stage_id in entry["codes"].values()}
+    skland = set().union(*(maa_gamedata.skland_cleared(layout, roster, act) for act in acts))
+    codes = maa_copilot.activity_stage_codes({"codes": entry["codes"]}, entry["family"])
+    return [
+        code for code in codes
+        if status.get(code) != "cleared" and (code in status or entry["codes"][code] not in skland)
+    ]
+
+
+def _reminder_message(
+    config: Config, entry: dict[str, Any], reminder_id: str, at: datetime
+) -> tuple[str, str, str]:
+    """`(标题, 正文, Bark 级别)`。最后一晚的两条是加急。"""
+    name, end, shop = entry["name"], entry["end"], entry["reward_end"]
+    if reminder_id.startswith("shop_"):
+        if reminder_id == "shop_last":
+            return f"⏰ 「{name}」商店今晚截止", f"商店兑换 {shop:%m-%d %H:%M} 截止，别忘了把代币换完。", "timeSensitive"
+        left = (shop - at).days + 1
+        return f"🛒 「{name}」关卡已关闭，商店还剩 {left} 天", f"商店兑换 {shop:%m-%d %H:%M} 截止。", "active"
+    unfinished = unfinished_codes(config, entry, at)
+    body = (f"还没打完：{_codes_text(unfinished)}。" if unfinished else "关卡都打完了。") + (
+        f"\n商店兑换到 {shop:%m-%d %H:%M}。" if shop > end else ""
+    )
+    if reminder_id == "stage_last":
+        return f"⏰ 「{name}」今晚是最后一晚", f"关卡 {end:%m-%d %H:%M} 关闭。{body}", "timeSensitive"
+    return f"⏳ 「{name}」还剩 3 天", f"关卡 {end:%m-%d %H:%M} 关闭。{body}", "active"
+
+
+def _deadline_reminders(config: Config, state: dict[str, Any], at: datetime) -> None:
+    """活动截止提醒（关卡和商店各两条），按游戏数据的起止算；监控停在空闲时也照发。
+
+    已发的记在 `reminders[活动 id]`，过了商店截止的活动从记录里删掉。先落状态再发。
+    """
+    entries = maa_gamedata.open_activities(maa_gamedata.load_layout(), at, until="reward_end")
+    record = state.get("reminders")
+    if not isinstance(record, dict):
+        record = {}
+    state["reminders"] = {act: sent for act, sent in record.items() if any(e["id"] == act for e in entries)}
+    for entry in entries:
+        sent = list(state["reminders"].get(entry["id"]) or [])
+        pick, mark = due_reminder(entry, sent, at)
+        if pick is None:
+            continue
+        state["reminders"][entry["id"]] = sent + mark
+        _save(state, at)
+        title, body, level = _reminder_message(config, entry, pick, at)
+        _notify(config, title, body, 0xFEE75C, level=level)
+
+
+# ---------------------------------------------------------------------------
 # 一 tick
 # ---------------------------------------------------------------------------
 
@@ -526,13 +820,18 @@ def _reachable_targets(
 
 def run_once() -> dict[str, Any]:
     config = load_config()
-    snapshot = maa_plan_card.query_activity_snapshot(config)
-    target = maa_plan_card.activity_target(snapshot)
     state = load_json(WATCH_PATH, {})
     if not isinstance(state, dict):
         raise RuntimeError("activity_watch.json 格式错误")
     state.pop("probe_error", None)
     now = now_beijing()
+    # 游戏数据先刷新再认活动：新活动随客户端更新进游戏数据，监控要靠它认出「上线了」。
+    # 也和自动作业解耦（2026-11-07）：它是抄作业页 / 手动抄作业判「能不能导航」的依据。
+    index = maa_copilot.load_stage_index(config)
+    _refresh_gamedata(config, state, index, str(state.get("prefix") or ""), now)
+    _deadline_reminders(config, state, now)
+    snapshot = maa_plan_card.query_activity_snapshot(config)
+    target = current_target(snapshot, now)
 
     if target is None:
         return _go_idle(config, state, snapshot, now)
@@ -541,37 +840,11 @@ def run_once() -> dict[str, Any]:
     state.pop("empty_observations", None)
 
     if state.get("activity_key") != target["key"]:
-        _supersede_round(str(state.get("batch_token") or ""), config)
-        _ledger, note = maa_copilot.ensure_ledger(target["key"])
-        state = {
-            "activity_key": target["key"],
-            "activity_title": target["title"],
-            "prefix": maa_copilot._activity_prefix(target["key"]),
-            "status": "searching",
-            "stage_state": {},
-            "notified": {},
-        }
-        # 先落状态再发消息：Discord 挂了不能让下一 tick 把「换活动」重放一遍
-        # （归档已经做过了，重放只会多发一条通知）。
-        _save(state, now)
-        intro = (
-            "自动作业已暂停，不会自动排轮；说「抄作业」可手动选关，说「恢复自动作业」再开始自动排。"
-            if maa_copilot.auto_pause_state()
-            else "开始自动匹配上游写了导航定义的关（普通 + 突袭），排到就静默执行、跑完发战报。"
-        )
-        _notify(
-            config,
-            f"🆕 {target['title']} 已上线",
-            intro + (f"\n{note}。" if note else ""),
-            0x5865F2,
-        )
+        state = _start_activity(config, state, target, now)
 
-    # 游戏数据跟着活动走，和自动作业解耦（2026-11-07）：它也是抄作业页 / 手动抄作业判
-    # 「能不能导航」的依据。原来刷新排在「暂停自动作业」「开打前停排」之后，自动作业
-    # 一暂停（线上 10-19 起），新活动 TL 上线一周了游戏数据里还没有它，整页 no_nav。
-    index = maa_copilot.load_stage_index(config)
     prefix = str(state.get("prefix") or maa_copilot._activity_prefix(target["key"]))
-    _refresh_gamedata(config, state, index, prefix, now)
+    # 上游适配推送、资源检查不看自动作业暂没暂停。
+    index = _upstream_tick(config, state, index, now)
 
     token = str(state.get("batch_token") or "")
     if token:
@@ -723,25 +996,29 @@ def _go_idle(
     snapshot: dict[str, Any],
     now: datetime,
 ) -> dict[str, Any]:
-    """活动结束：连续两次空快照才真的收摊（不变量 #20）。"""
-    retired_title = ""
+    """活动结束：连续两次空快照才真的收摊（不变量 #20）。
+
+    不再推「活动已结束」（用户 2026-12-02：事后通知没用，截止前的提醒才有用）；
+    只有真收掉了一轮还没打完的条目，才静默说一声。截止提醒的记录留着（商店还在倒数）。
+    """
+    retired = ""
     if state.get("activity_key"):
         empty_observations = int(state.get("empty_observations") or 0) + 1
         if empty_observations < EMPTY_OBSERVATIONS_BEFORE_IDLE:
             state["empty_observations"] = empty_observations
             return _save(state, now)
-        retired_title = str(state.get("activity_title") or "当前活动")
-        _supersede_round(str(state.get("batch_token") or ""), config)
+        if _supersede_round(str(state.get("batch_token") or ""), config):
+            retired = str(state.get("activity_title") or "当前活动")
     maa_plan_card.persist_activity_snapshot(config, snapshot)
-    idle = _save({"activity_key": "", "status": "idle"}, now)
+    reminders = state.get("reminders") if isinstance(state.get("reminders"), dict) else {}
+    idle = _save({"activity_key": "", "status": "idle", "reminders": reminders}, now)
     # 先落状态：Discord 失败不能让下一 tick 重放一次作废。
-    if retired_title:
+    if retired:
         _notify(
             config,
-            "🏁 活动已结束",
-            f"{retired_title} 已从 MAA 活动视图消失；未打完的一轮已收起，活动关清单已清空。"
-            "本地记账保留，下个活动上线时会归档。",
-            0x5865F2,
+            "🏁 活动结束，没打完的一轮已收起",
+            f"{retired} 已结束；排好还没开打的一轮已作废。本地记账保留，下个活动上线时会归档。",
+            0x99AAB5,
         )
     return idle
 
