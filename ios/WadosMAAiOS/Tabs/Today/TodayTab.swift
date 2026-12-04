@@ -91,6 +91,16 @@ struct TodayTab: View {
                         chipText(dot: Palette.orange, title: "理智", value: "\(sanity.current)/\(sanity.max)")
                     }
                 }
+                if let annihilation = store.annihilation {
+                    chipText(
+                        dot: Palette.stepAnnihilation, title: "剿灭",
+                        value: "\(annihilation.current)/\(annihilation.total)")
+                        .chipBackground(isOn: false)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(
+                            "本周剿灭 \(annihilation.current)/\(annihilation.total)"
+                                + (annihilation.doneToday ? "，今天已打" : ""))
+                }
                 if let tally = store.copilotTally {
                     Button {
                         store.openCopilotList()

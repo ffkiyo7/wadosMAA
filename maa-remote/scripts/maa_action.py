@@ -2205,10 +2205,14 @@ def plan_today() -> tuple[bool, str, dict[str, Any]]:
                 for label, stage, description in _stage_choices(plan, config)
             ],
         })
+    from maa_daily import annihilation_status
+
     return done("plan", "今天的计划。", {
         "date": now_beijing().date().isoformat(),
         "sessions": sessions,
         "task_names": TASK_NAMES,
+        # 本周剿灭合成玉进度（森空岛 + 自己打的帐）；读不到时 null。
+        "annihilation": annihilation_status(),
     })
 
 

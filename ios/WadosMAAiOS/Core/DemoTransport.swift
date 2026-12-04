@@ -536,6 +536,7 @@ actor DemoTransport: BackendTransport {
                 session("pm", "晚场", pmTime, stage: pmStage, source: pmSource, skip: pmSkip, enabled: pmEnabled, fight: pmFight),
             ],
             "task_names": ["fight": "刷理智", "infrast": "基建", "recruit": "公招", "mall": "商店", "award": "领奖"],
+            "annihilation": ["current": 740, "total": 1800, "synced_at": "", "done_today": true],
         ]
     }
 

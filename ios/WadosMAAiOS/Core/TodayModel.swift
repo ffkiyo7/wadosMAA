@@ -241,6 +241,9 @@ extension AppStore {
             current: sanity.current, max: sanity.max, measuredAt: snapshot?.progress?.updatedAt, estimatedNow: nil)
     }
 
+    /// 本周剿灭合成玉进度；读不到时 nil。
+    var annihilation: TodayPlan.Annihilation? { snapshot?.todayPlan?.annihilation }
+
     /// 下一场还没开跑的定时场。
     var nextPlannedSession: (session: TodayPlan.Session, date: Date)? {
         guard let day = snapshot?.todayPlan?.date else { return nil }

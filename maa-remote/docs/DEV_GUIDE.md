@@ -90,7 +90,7 @@
 | `cleanup` / `inventory` | 索引、战报 | `close_game()` 的错误 / 记账异常（#73） | 无 | 不改，原文进 `evidence` |
 | 主关空跑改刷后备关 | 补跑 | 返回码非零 + `fight_failed_dry()`（`[刷理智]` 段 Error 且一批没打） | 按块，但不看登录是否成功：11-20 晚场 StartUp 就 Error，后备关照样补跑、照样全 Error | 判据不改（不属于统一判据；记入待办） |
 | 熔断后补跑 / 游戏退出接着跑 | 补跑 | 返回码 125 + 刷理智块里真有失误；`game_exit_plan()` 只认汇总 Completed | 无 | 不改 |
-| 剿灭记账 | `annihilation_game_day` | `annihilation_consumed()`：汇总里有剿灭段，或 StartUp Completed | StartUp 完成就算用掉，是整趟推断，方向保守（宁可少进一次） | 不改 |
+| 剿灭记账 | `annihilation_game_day` / `annihilation_ledger` | `settle_annihilation()`：`annihilation_orundum()` 拿到合成玉（汇总剿灭段的 `total drops:`，没有汇总退回逐把 `Drops:`）才算今天打过 | 2026-12-04 改：以前 StartUp 完成就算用掉；现在没拿到合成玉下一场再打 | 已改 |
 | 进度文件 `fight.done` / `drops` | App 显示 | `_compute()` 拿整份输出算 | 含剿灭的次数和掉落、打空判不出（#69 同类，但只是显示） | 没改（不是失败判据，记入待办） |
 | 跳过（计划 / 你在玩） | 索引 | `plan.skip` / `game_is_online()` | 计划跳过查不到谁设的 | **补证据**：操作记录（#75）；你在玩写探测结果进 `detail` |
 | 健康报告 | 成功率、失败分布、打空的关 | 只读索引的 `status` / `failure` / `fights` | 跟着索引走 | 不改；以后原来那种 `task_failed` 会有一部分记成 `unknown` |
@@ -186,7 +186,7 @@
 8. `retire_old_plan_cards()`：扫最近 100 条消息，标题以 `🌱 MAA 今日计划` 开头且仍带 components 的旧卡 `PATCH components: []`。
 9. 发新卡；之后跑森空岛每日体检（#56），再查一次游戏客户端版本（`_client_version_notice()`：App Store 比本机新、又还没被确认过时，发一条普通 Bark「游戏客户端有新版本」，不挡场次，#78）。
 
-**卡片字段**：刷什么（本场的关 + 归属 `（按材料缺口自动选）` / `（你手动选的）`，来自 `today_stage_source(phase)`）、为什么（缺口理由或降级说明）、本场跳过（并写明另一场与手动开跑不受影响）、当前活动关、活动截止（`activity_deadline_text()`，读不出来整行不显示）、理智规则 / 每日剿灭（固定文案）、上游更新（**只有早场卡有**）。
+**卡片字段**：刷什么（本场的关 + 归属 `（按材料缺口自动选）` / `（你手动选的）`，来自 `today_stage_source(phase)`）、为什么（缺口理由或降级说明）、本场跳过（并写明另一场与手动开跑不受影响）、当前活动关、活动截止（`activity_deadline_text()`，读不出来整行不显示）、理智规则 / 每日剿灭（固定文案：每天一把，早场先打，没拿到合成玉晚场补）、上游更新（**只有早场卡有**）。
 
 `activity_deadlines()` 读 `~/Library/Caches/com.loong.maa/StageActivityV2.json` 的`Official.sideStoryStage.<前缀>.Activity.{Tip,UtcExpireTime,TimeZone}`。字段名带 `Utc` 但**实际是 `TimeZone` 时区的本地时间**，要按 `TimeZone` 构造 tzinfo 再换北京时间。文件不存在 / JSON 坏 / 字段缺失**一律返回空表、绝不抛**（D-2）。路径可用 `config.maa_activity_cache` 覆盖。
 
@@ -295,7 +295,7 @@ maa activity Official ─────┘  （游戏数据读不出来才用 acti
 
    - 第二块**只在第一块设了 `drops` 时才渲染**（冷启动、缺口 ≤ 0、手动选关时退回一个块打到底）。三个 Fight 块（剿灭 + 两个刷理智）都走`_fight_block()`，`medicine = 0 / stone = 0 / series = 0` 只写一次（#1~#3），掉落上报也只写一次：`report_to_penguin` / `report_to_yituliu`由 `config.report_drops` 总控、两个 ID 写空串（匿名）；关掉时这四行一行都不写。理智让路（`plan["farming"] = False`）一次摘掉两个块。
    - 战报里第二块的 `TASK_STEPS` key 是 **`Fight2`**（共用 `Fight` 会让没跑过的第二块被通配判成完成）；掉落回写用 `farming_sections()` 合并两段（#44）。
-   - `StartUp` 复用 MaaCore 首登处理链（签到 / 配给弹窗）。剿灭是第二个 `Fight(stage = "Annihilation")`：每个国服游戏日（04:00 刷新）只进一次，`last_run.annihilation_game_day` 记账；MaaCore 从右上角待办进当期剿灭，自动「全权委托」，满 1800 合成玉就停。开跑前 `attach_annihilation()`看森空岛快照 `roster.annihilation_weekly`（`player/info` 的 `campaign.reward`）：**本周**（周一 04:00，`cn_game_week()`）已满就不渲染剿灭块、战报写「⏭️ 本周剿灭合成玉已满（1800/1800），本场跳过」、不记 `annihilation_game_day`；快照旧 / 缺字段 / 坏掉一律照常进。
+   - `StartUp` 复用 MaaCore 首登处理链（签到 / 配给弹窗）。剿灭是第二个 `Fight(stage = "Annihilation")`，**一场只打一把**（`times = ANNIHILATION_TIMES_PER_RUN = 1`，不跟 `fight_times`）：周上限 1800 分到五天打（一把 370，第五把截成 320），不一天把理智和代理卡都花在剿灭上。每个国服游戏日（04:00 刷新）早场先打，**拿到合成玉**才记 `last_run.annihilation_game_day`，并把这把记进本周帐 `last_run.annihilation_ledger`（`{week, runs: [{at, orundum}]}`，`settle_annihilation()`）；没拿到（没进去 / 已满 / 被掐掉）下一场再打。MaaCore 从右上角待办进当期剿灭，自动「全权委托」。开跑前 `attach_annihilation()` 算本周进度 `annihilation_progress()`：森空岛 `roster.annihilation_weekly`（`player/info` 的 `campaign.reward`）+ 森空岛同步之后自己打的那几把。**森空岛不是实时的**：数据在游戏登录时同步（`status.storeTs` / `lastOnlineTs`，存成 `synced_at`），同步在本周刷新（周一 04:00，`cn_game_week()`）之前就按 0 算——12-04 之前每周一早场都读到上周的 1800/1800 被误跳。本周已满就不渲染剿灭块、战报写「⏭️ 本周剿灭合成玉已满（1800/1800），本场跳过」；读不到一律照常进。开打前的进度记在 `plan["annihilation_before"]`，战报写「合成玉 +370；本周 360 → 730/1800」。每场开过游戏后 `refresh_skland_after_run()` 只读拉一次森空岛（没配就不拉，失败只记一行）。
    - `Award` 固定 `award = true`、`mail = true`；`orundum` / `mining` / `specialaccess` 读 `award_*`（默认 false）。`Mall` 的 `visit_friends` / `shopping` 固定开、`credit_fight` 固定关（要借助战，#15 的精神）；`buy_first` / `blacklist` / `reserve_max_credit` / `only_buy_discount` 读 `mall_*`。列表过 `_mall_item_list()` 的 `SAFE_MALL_ITEM_RE`，不合规**静默丢弃**；布尔走 `_toml_bool()`（#51）。
    - 最后的 `Custom` 的 `task_names` **每项带 `Home@` 前缀**（`HOME_TASK_NAMES` = `["Home@QuickSwitch@ToHome#next", "Home@ReturnButtons#next"]`，手工展开，因为顶层 `task_names` 原样交给 `ProcessTask`）：`#back` 取第一个 `@` 之前的前缀，回到 `Home`（`action = Stop`）认出主页即成功（#5c，[incidents/2026-08-02-home-quickswitch-custom-error.md](./incidents/2026-08-02-home-quickswitch-custom-error.md)）。
    - `Infrast` 固定 `mode = 0`，MaaCore 按实时识别的干员、技能、心情排七类设施；不用无人机、不补源石碎片订单、宿舍不刷信赖。
@@ -418,7 +418,7 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
 
 - 估算走 `load_roster()` + `estimated_sanity()`，关卡理智走 `stage_index` + `stages.json`。**估不出来一律照常刷**（#26、#27）。
 - 让路时开跑消息写明理由（`plan["farming_skip_reason"]`）。
-- `plan["annihilation"]` 管剿灭、`plan["farming"]` 管刷理智，`tasks.fight` 是总开关。剿灭是周上限 1800 合成玉、代理卡驱动，不跟着让路。
+- `plan["annihilation"]` 管剿灭、`plan["farming"]` 管刷理智，`tasks.fight` 是总开关。剿灭一场一把（25 理智）、周上限 1800 合成玉、代理卡驱动，不跟着让路。
 
 三期的通关队列（`clearing.json`、手动打一次出口、EX 开放闸门、编队界面理智 OCR、日常收尾派发）已在四期整体删除（D15），只保留领域函数。
 
@@ -902,7 +902,7 @@ Mac App（同仓库 `gui/`）**只通过下面这些东西**和 maa-remote 打�
 | `run choices` | 一键长草页的选项：关卡（和选关卡同源 `_stage_choices()`）、环节开关、锁 / 定时场优先的现状 | `choices`、`switches`、`task_names`、`busy`、`blackout`；`activity`：此刻开放的活动（`maa_plan_card.current_activity()`，和抄作业认同一期，游戏数据优先）`{name, start_at, end_at, reward_end_at, stages}`，时间是北京时间 ISO，`end_at` 是关卡截止、`reward_end_at` 是商店截止（只有 MaaCore 缓存时为 `null`），`stages` 是 MaaCore 缓存里同一期排前三的活动关（首页前置用，MAA 没收录时为空），没有活动是 `null` |
 | `copilot stages` | 自动抄作业的关卡列表（和抄作业卡同源 `copilot_card_stages()`），只读本地。「已通」和 watcher 同一把尺子：记账，或森空岛区域进度按游戏数据的区域链精确到关（`maa_gamedata.skland_cleared()`，只算普通，森空岛不分突袭） | `stages`（每行 `stage` / `code` / `nav` / `reason` / `status` / `status_text` / `ledger_cleared`：本地记账里有通关记录，可撤销）、`in_activity`；当期活动只列 MAA 已能导航的关（#80），`unadapted` 是当期还没适配的关数（不在活动里是 0）。`in_activity` 为 true、`stages` 为空 = 活动开了但 MAA 一关都还没适配 |
 | `run local <关> <开关 JSON> [--force]` | 本机手动场：`--force` 只解除「定时场优先」，不解锁 | `token` 等 |
-| `plan today` | 今天早场、晚场各打算做什么。只读本地（不联网、不重算自动定关、不写盘），首页场卡用 | `date`；`sessions[]`（按 am、pm）：`phase` / `name` / `time` / `enabled`（`session_schedule`）、`stage`、`stage_source`（`auto` / `discord` / 空 = 默认关）、`skip`、`tasks`（`effective_plan()` 的环节开关，`plan fight off` 后 `fight` 为假）、`drops`（`[{item_id, name, count}]`，自动定关的刷够即停上限，物品名读不出来就是 itemId）、`fallback_stage`、`source` / `updated_at`（这场覆盖最后是谁改的）、`choices`（可换的关，和计划卡下拉同源 `_stage_choices()`）；`task_names` |
+| `plan today` | 今天早场、晚场各打算做什么。只读本地（不联网、不重算自动定关、不写盘），首页场卡用 | `date`；`sessions[]`（按 am、pm）：`phase` / `name` / `time` / `enabled`（`session_schedule`）、`stage`、`stage_source`（`auto` / `discord` / 空 = 默认关）、`skip`、`tasks`（`effective_plan()` 的环节开关，`plan fight off` 后 `fight` 为假）、`drops`（`[{item_id, name, count}]`，自动定关的刷够即停上限，物品名读不出来就是 itemId）、`fallback_stage`、`source` / `updated_at`（这场覆盖最后是谁改的）、`choices`（可换的关，和计划卡下拉同源 `_stage_choices()`）；`task_names`；`annihilation`：本周剿灭进度 `{current, total, synced_at, done_today}`（`maa_daily.annihilation_status()`，森空岛 + 自己的帐，`synced_at` 是森空岛同步时间、没有时空串），读不到时 `null` |
 | `plan refresh-card <场>` | 让 Discord 上的计划卡跟着刷新 | — |
 | `copilot preview <关>` / `copilot go <token> [作业 id]` | 抄作业：先预览、再确认（K13）。`go` 只接受完全满足的候选，并且要过 `dispatch_blocker()` | 候选列表（带 `perfect`）、`best_id`、`token` |
 | `upstream status [--online]` | 上游状态，默认离线、< 2 秒 | 见 12.3 |

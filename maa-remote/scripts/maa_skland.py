@@ -295,6 +295,19 @@ def _normalize_annihilation_weekly(data: Any) -> dict[str, int] | None:
         return None
     if normalized["current"] < 0 or normalized["total"] <= 0 or normalized["server_current_at"] <= 0:
         return None
+    # 森空岛不是实时的：这份数据是游戏登录时同步上来的（2026-12-04 实测 `status.storeTs` =
+    # `lastOnlineTs` = 当场登录时刻）。周一 04:00 刷新后、登录前读到的仍是上周的数，
+    # 判「是不是本周」得看它，不能看 `currentTs`。
+    status = data.get("status")
+    if isinstance(status, dict):
+        for key in ("storeTs", "lastOnlineTs"):
+            try:
+                synced = int(status[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if synced > 0:
+                normalized["synced_at"] = synced
+                break
     return normalized
 
 

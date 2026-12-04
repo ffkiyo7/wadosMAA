@@ -53,12 +53,26 @@ struct TodayPage: View {
         store.lastRun["status"]?.string == "running" && ["am", "pm"].contains(store.lastRun["phase"]?.string ?? "")
     }
 
-    /// 「今天 11 月 10 日 星期二」；有活动时右边一个胶囊「『活动名』还剩 N 天」。
+    /// 「今天 11 月 10 日 星期二」；右边胶囊：本周剿灭进度、有活动时「『活动名』还剩 N 天」。
     private var header: some View {
         HStack(spacing: 12) {
             Text("今天").font(.system(size: 30, weight: .bold)).tracking(-0.5)
             Text(Beijing.todayCaption()).font(.system(size: 15)).foregroundStyle(WM.f2).padding(.top, 4)
             Spacer(minLength: 0)
+            if let annihilation = store.todayPlan?.annihilation {
+                HStack(spacing: 6) {
+                    Text("剿灭").font(.system(size: 13, weight: .semibold))
+                    Text("\(annihilation.current)/\(annihilation.total)")
+                        .font(.system(size: 13)).foregroundStyle(annihilation.isFull ? WM.ok : WM.f2).monospacedDigit()
+                    if annihilation.doneToday && !annihilation.isFull {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(WM.ok)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 30)
+                .wmCard(radius: 15)
+                .help(annihilation.doneToday ? "本周剿灭合成玉；今天这把已经打过" : "本周剿灭合成玉")
+            }
             if let activity = data.choices?.activity, let end = activity.end, end > .now {
                 HStack(spacing: 8) {
                     Swatch(code: activity.stages.first ?? "", size: 14, radius: 4)

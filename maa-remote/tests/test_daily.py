@@ -14,7 +14,7 @@ import tempfile
 import unittest
 import unittest.mock
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -106,6 +106,9 @@ class RenderingTests(unittest.TestCase):
         self.assertNotIn("mail = false", rendered)
         self.assertIn('name = "每日剿灭"', rendered)
         self.assertIn('stage = "Annihilation"', rendered)
+        # 剿灭一场只打一把，不跟 fight_times：周上限分到五天打。
+        annihilation_block = rendered[rendered.index('name = "每日剿灭"'):rendered.index('name = "刷理智"')]
+        self.assertIn("times = 1\n", annihilation_block)
         self.assertNotIn("weekdays", rendered)
         self.assertNotIn("[[tasks.variants]]", rendered)
         self.assertLess(rendered.index('name = "每日剿灭"'), rendered.index('name = "刷理智"'))
@@ -251,6 +254,157 @@ class RenderingTests(unittest.TestCase):
             with patch.object(maa_copilot, "ROSTER_PATH", path):
                 self.assertTrue(maa_daily.attach_annihilation(plan, thursday, {})["annihilation"])
 
+    def test_monday_snapshot_synced_last_week_counts_as_zero(self) -> None:
+        """12-07 前每周一早场都被误跳：07:50 读到的是周日晚登录时同步的 1800/1800。"""
+        plan = maa_common.normalize_plan({"stage": "1-7"})
+        monday_am = datetime(2026, 11, 30, 8, 0, tzinfo=BEIJING)
+        sunday_login = datetime(2026, 11, 29, 22, 0, tzinfo=BEIJING)
+        stale = {"annihilation_weekly": {
+            "current": 1800, "total": 1800,
+            # 取数在本周，同步在上周：按同步时间判。
+            "server_current_at": int(datetime(2026, 11, 30, 7, 50, tzinfo=BEIJING).timestamp()),
+            "synced_at": int(sunday_login.timestamp()),
+        }}
+        attached = maa_daily.attach_annihilation(plan, monday_am, {}, stale)
+        self.assertTrue(attached["annihilation"])
+        self.assertNotIn("annihilation_skip_reason", attached)
+        self.assertEqual(attached["annihilation_before"]["current"], 0)
+        self.assertEqual(attached["annihilation_before"]["total"], 1800)
+
+    def test_progress_adds_own_runs_after_the_skland_sync(self) -> None:
+        tuesday_pm = datetime(2026, 12, 1, 22, 0, tzinfo=BEIJING)
+        monday_login = datetime(2026, 11, 30, 8, 0, 30, tzinfo=BEIJING)
+        roster = {"annihilation_weekly": {
+            "current": 0, "total": 1800, "server_current_at": int(monday_login.timestamp()),
+            "synced_at": int(monday_login.timestamp()),
+        }}
+        last_run = {"annihilation_ledger": {"week": "2026-11-30", "runs": [
+            # 周一早场登录后打的：森空岛还没看到，补上。
+            {"at": "2026-11-30T08:02:00+08:00", "orundum": 370},
+            {"at": "2026-12-01T08:02:00+08:00", "orundum": 370},
+        ]}}
+        progress = maa_daily.annihilation_progress(roster, last_run, tuesday_pm)
+        self.assertEqual(progress, {
+            "current": 740, "total": 1800, "synced_at": monday_login.isoformat(),
+        })
+        # 周二晚登录同步后森空岛已经算进这两把：不再重复加。
+        tuesday_login = datetime(2026, 12, 1, 22, 0, 30, tzinfo=BEIJING)
+        synced = {"annihilation_weekly": {
+            "current": 740, "total": 1800, "server_current_at": int(tuesday_login.timestamp()),
+            "synced_at": int(tuesday_login.timestamp()),
+        }}
+        self.assertEqual(maa_daily.annihilation_progress(synced, last_run, tuesday_pm)["current"], 740)
+        # 上周的帐不算；森空岛和帐都没有时不知道。
+        next_week = datetime(2026, 12, 7, 8, 0, tzinfo=BEIJING)
+        self.assertEqual(maa_daily.annihilation_progress({}, last_run, next_week), None)
+        self.assertEqual(maa_daily.annihilation_progress({}, {}, tuesday_pm), None)
+        # 只有帐、没有森空岛：按帐算。
+        self.assertEqual(maa_daily.annihilation_progress({}, last_run, tuesday_pm)["current"], 740)
+
+    def test_five_mornings_fill_the_week_one_run_each(self) -> None:
+        plan = maa_common.normalize_plan({"stage": "1-7"})
+        last_run: dict[str, Any] = {}
+        played = []
+        for day in range(7):
+            for hour in (8, 22):
+                at = datetime(2026, 11, 30, hour, 0, tzinfo=BEIJING) + timedelta(days=day)
+                attached = maa_daily.attach_annihilation(plan, at, last_run, {})
+                if not attached["annihilation"]:
+                    continue
+                played.append(at.strftime("%m-%d %H"))
+                gained = min(370, 1800 - sum(r["orundum"] for r in maa_daily.annihilation_week_runs(last_run, at)))
+                with patch.object(maa_daily, "now_beijing", return_value=at):
+                    last_run.update(maa_daily.settle_annihilation(
+                        attached, [f"Drops: 合成玉 × {gained}"], at, last_run
+                    ))
+        self.assertEqual(played, ["11-30 08", "12-01 08", "12-02 08", "12-03 08", "12-04 08"])
+        saturday = datetime(2026, 12, 5, 8, 0, tzinfo=BEIJING)
+        skipped = maa_daily.attach_annihilation(plan, saturday, last_run, {})
+        self.assertIn("1800/1800", skipped["annihilation_skip_reason"])
+
+    def test_morning_without_orundum_retries_in_the_evening(self) -> None:
+        plan = maa_common.normalize_plan({"stage": "1-7"})
+        morning = datetime(2026, 12, 2, 8, 0, tzinfo=BEIJING)
+        attached = maa_daily.attach_annihilation(plan, morning, {}, {})
+        # 进了剿灭但没拿到合成玉：不记「今天打过」。
+        self.assertEqual(maa_daily.settle_annihilation(attached, ["[每日剿灭] Completed"], morning, {}), {})
+        evening = datetime(2026, 12, 2, 22, 0, tzinfo=BEIJING)
+        self.assertTrue(maa_daily.attach_annihilation(plan, evening, {}, {})["annihilation"])
+        # 没排剿灭的场次不记帐，哪怕日志里有合成玉。
+        self.assertEqual(maa_daily.settle_annihilation(
+            {**plan, "annihilation": False}, ["Drops: 合成玉 × 370"], morning, {}
+        ), {})
+        with patch.object(maa_daily, "now_beijing", return_value=morning):
+            settled = maa_daily.settle_annihilation(attached, ["Drops: 合成玉 × 370"], morning, {})
+        self.assertEqual(settled["annihilation_game_day"], "2026-12-02")
+        self.assertEqual(settled["annihilation_ledger"]["week"], "2026-11-30")
+        self.assertEqual([r["orundum"] for r in settled["annihilation_ledger"]["runs"]], [370])
+        self.assertFalse(maa_daily.attach_annihilation(plan, evening, settled, {})["annihilation"])
+
+    def test_annihilation_report_line_shows_real_progress(self) -> None:
+        before: Any = {"current": 360, "total": 1800, "synced_at": ""}
+        line = ["Drops: 合成玉 × 370"]
+        self.assertEqual(maa_daily.annihilation_detail(line, before), "合成玉 +370；本周 360 → 730/1800")
+        self.assertEqual(maa_daily.annihilation_detail(line, None), "合成玉 +370")
+        self.assertEqual(maa_daily.annihilation_detail([], before), "没拿到合成玉，下一场再打")
+        plan = maa_common.normalize_plan({"stage": "1-7"})
+        plan["annihilation"] = True
+        plan["annihilation_before"] = before
+        summary = maa_daily.extract_summary(
+            ["StartUp Completed", "[每日剿灭] Completed", "total drops: 合成玉 × 370", "[刷理智] Completed"],
+            [], plan=plan, ok=True,
+        )
+        self.assertIn("☄️ 每日剿灭：✅ 完成（合成玉 +370；本周 360 → 730/1800）", summary)
+        self.assertNotIn("1800 合成玉/周", summary)
+
+    def test_refresh_after_run_only_when_the_game_logged_in_and_never_raises(self) -> None:
+        import maa_skland
+
+        with patch.object(maa_skland, "load_skland_state", return_value={"hg_token": "t"}), patch.object(
+            maa_skland, "refresh_roster"
+        ) as refresh:
+            maa_daily.refresh_skland_after_run(False)
+            refresh.assert_not_called()
+            maa_daily.refresh_skland_after_run(True)
+            refresh.assert_called_once_with()
+            refresh.side_effect = RuntimeError("skland HTTP 500")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                maa_daily.refresh_skland_after_run(True)
+            self.assertIn("跑完后刷新森空岛失败", err.getvalue())
+        with patch.object(maa_skland, "load_skland_state", return_value=None), patch.object(
+            maa_skland, "refresh_roster"
+        ) as refresh:
+            maa_daily.refresh_skland_after_run(True)
+            refresh.assert_not_called()
+
+    def test_plan_today_carries_this_weeks_annihilation_progress(self) -> None:
+        now = maa_common.now_beijing()
+        last_run = {
+            "annihilation_game_day": maa_daily.cn_game_day(now),
+            "annihilation_ledger": {
+                "week": maa_daily.cn_game_week(now),
+                "runs": [{"at": now.isoformat(), "orundum": 370}],
+            },
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            last_run_path = Path(raw) / "last_run.json"
+            last_run_path.write_text(json.dumps(last_run), encoding="utf-8")
+            with patch.object(maa_daily, "LAST_RUN_PATH", last_run_path), patch.object(
+                maa_daily, "_load_skland_roster", return_value={}
+            ), patch.object(maa_action, "load_config", return_value={}), patch.object(
+                maa_common, "session_override", return_value={}
+            ), patch("maa_plan_card._stage_choices", return_value=[]):
+                _ok, _message, data = maa_action.plan_today()
+            self.assertEqual(
+                data["annihilation"],
+                {"current": 370, "total": 1800, "synced_at": "", "done_today": True},
+            )
+            last_run_path.write_text("{}", encoding="utf-8")
+            with patch.object(maa_daily, "LAST_RUN_PATH", last_run_path), patch.object(
+                maa_daily, "_load_skland_roster", return_value={}
+            ):
+                self.assertIsNone(maa_daily.annihilation_status(now))
+
     def test_summary_names_weekly_full_annihilation_skip(self) -> None:
         plan = maa_common.normalize_plan({"stage": "1-7"})
         plan["annihilation"] = False
@@ -261,14 +415,22 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("☄️ 每日剿灭：⏭️ 本周剿灭合成玉已满（1800/1800），本场跳过", summary)
         self.assertNotIn("今日已刷过", summary)
 
-    def test_annihilation_consumed_after_startup_or_named_task(self) -> None:
-        self.assertTrue(maa_daily.annihilation_consumed(["StartUp Completed"]))
-        self.assertTrue(maa_daily.annihilation_consumed(["[每日剿灭] Completed"]))
-        self.assertTrue(maa_daily.annihilation_consumed(["[每周剿灭] Completed"]))
-        self.assertTrue(maa_daily.annihilation_consumed(["Fight Annihilation 1 times"]))
-        self.assertFalse(
-            maa_daily.annihilation_consumed(["StartUp Start", "TouchModeNotAvailable"])
-        )
+    def test_annihilation_orundum_reads_summary_then_per_run_drops(self) -> None:
+        per_run = [
+            "Drops: 初级作战记录 × 10, 合成玉 × 370, 声望 × 250, 龙门币 × 250",
+            "Drops: 固源岩 × 3, 龙门币 × 720",
+        ]
+        # 场次被掐掉、没有汇总：逐把加起来；刷理智的掉落不掺进来。
+        self.assertEqual(maa_daily.annihilation_orundum(per_run), 370)
+        summary = per_run + [
+            "[每日剿灭] 08:00:49 - 08:01:30 (41s) Completed",
+            "Fight 米诺斯 1 times, drops:",
+            "1. 初级作战记录 × 10, 合成玉 × 370, 声望 × 250, 龙门币 × 250",
+            "total drops: 初级作战记录 × 10, 合成玉 × 370, 声望 × 250, 龙门币 × 250",
+        ]
+        self.assertEqual(maa_daily.annihilation_orundum(summary), 370)
+        # 进了剿灭但没拿到合成玉（已满 / 没点开）：0，下一场再打。
+        self.assertEqual(maa_daily.annihilation_orundum(["StartUp Completed", "[每日剿灭] Completed"]), 0)
 
     def test_skip_only_silences_the_automatic_sessions(self) -> None:
         skipped = maa_common.normalize_plan({"skip": True})
@@ -357,9 +519,7 @@ class RenderingTests(unittest.TestCase):
         ]
         plan = maa_common.normalize_plan({"stage": "1-7"})
         summary = maa_daily.extract_summary(lines, [], plan=plan, ok=False)
-        self.assertIn("☄️ 每日剿灭：✅ 完成（当期剿灭 5 次", summary)
-        self.assertIn("代理卡全权委托", summary)
-        self.assertIn("1800 合成玉/周", summary)
+        self.assertIn("☄️ 每日剿灭：✅ 完成（合成玉 +1800）", summary)
         self.assertIn("⚔️ 刷理智：❌ 未完成（关卡 1-7；3 次；掉落 固源岩 ×3）", summary)
         self.assertNotIn("合成玉 ×1800", summary)
 
@@ -2083,7 +2243,7 @@ class ProxyWipeFallbackTests(DailyExecuteHarness, unittest.TestCase):
         self.assertEqual(failure, "proxy")
         summary = maa_daily.extract_summary(REAL_1124_AM_LOG, [], plan=self._plan(), ok=False)
         self.assertIn("⚔️ 刷理智：❌ 未完成（关卡 OS-7；实际完成 0 次", summary)
-        self.assertIn("当期剿灭 5 次", summary)
+        self.assertIn("☄️ 每日剿灭：✅ 完成（合成玉 +1800）", summary)
 
     def test_a_mixed_batch_never_counts_toward_the_breaker(self) -> None:
         stream = REAL_1124_AM_LOG[: REAL_1124_AM_LOG.index("Summary")]

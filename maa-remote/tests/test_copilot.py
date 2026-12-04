@@ -1141,6 +1141,28 @@ class SklandTests(unittest.TestCase):
         ):
             self.assertIsNone(maa_skland._normalize_annihilation_weekly(broken), broken)
 
+    def test_annihilation_weekly_keeps_the_skland_sync_time(self) -> None:
+        """森空岛的数是登录时同步的（2026-12-04 实测 storeTs = lastOnlineTs = 登录时刻）。"""
+        import maa_skland
+
+        raw = {
+            "currentTs": 1796344380,
+            "status": {"storeTs": 1796342457, "lastOnlineTs": 1796342400},
+            "campaign": {"records": [], "reward": {"current": 1800, "total": 1800}},
+        }
+        self.assertEqual(
+            maa_skland._normalize_annihilation_weekly(raw),
+            {"current": 1800, "total": 1800, "server_current_at": 1796344380, "synced_at": 1796342457},
+        )
+        only_online = maa_skland._normalize_annihilation_weekly({**raw, "status": {"lastOnlineTs": 1796342400}})
+        assert only_online is not None
+        self.assertEqual(only_online["synced_at"], 1796342400)
+        # 没有同步时间：不带这个键，读的一方退回取数时间。
+        for status in ({}, {"storeTs": "x"}, {"storeTs": 0}):
+            normalized = maa_skland._normalize_annihilation_weekly({**raw, "status": status})
+            assert normalized is not None
+            self.assertNotIn("synced_at", normalized)
+
     def test_refresh_roster_packs_chars_and_progress_flat(self) -> None:
         # Regression: fetch_roster returning {"chars":…, "activity_progress":…}
         # must be unpacked, not nested under roster["chars"] (which made

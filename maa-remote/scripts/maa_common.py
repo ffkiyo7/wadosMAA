@@ -348,6 +348,8 @@ class Plan(TypedDict, total=False):
     date: str
     annihilation: bool
     annihilation_skip_reason: str
+    annihilation_note: str
+    annihilation_before: AnnihilationProgress
     farming: bool
     farming_skip_reason: str
     fallback_run: bool
@@ -357,6 +359,27 @@ class LastRunThread(TypedDict, total=False):
     thread_id: str
     created_at: str
     delete_failed_at: str
+
+
+class AnnihilationProgress(TypedDict):
+    """本周剿灭合成玉进度（`maa_daily.annihilation_progress()` 现算，不落盘到 roster）。"""
+
+    current: int
+    total: int
+    # 森空岛这份数据的同步时间（游戏登录时写入）；本周进度按它判新旧。
+    synced_at: str
+
+
+class AnnihilationRun(TypedDict):
+    at: str
+    orundum: int
+
+
+class AnnihilationLedger(TypedDict):
+    """自己打的剿灭按周记帐：森空岛只在登录时同步，同步之后打的这几把它还看不到。"""
+
+    week: str
+    runs: list[AnnihilationRun]
 
 
 class LastRun(TypedDict, total=False):
@@ -400,6 +423,7 @@ class LastRun(TypedDict, total=False):
     threads: list[LastRunThread]
     annihilation_game_day: str
     annihilation_finished_at: str
+    annihilation_ledger: AnnihilationLedger
     last_lock_conflict_at: str
     last_lock_conflict_phase: str
     last_lock_conflict_reason: str

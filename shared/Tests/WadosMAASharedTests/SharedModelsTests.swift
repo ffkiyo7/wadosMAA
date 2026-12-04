@@ -39,6 +39,26 @@ import Testing
     }
 }
 
+@Suite struct TodayPlanTests {
+    @Test func readsWeeklyAnnihilationProgress() throws {
+        let json = #"""
+            {"date":"2026-12-07","sessions":[],"task_names":{},
+             "annihilation":{"current":370,"total":1800,"synced_at":"2026-12-07T08:00:57+08:00","done_today":true}}
+            """#
+        let plan = try JSONDecoder().decode(TodayPlan.self, from: Data(json.utf8))
+        #expect(plan.annihilation == .init(current: 370, total: 1800, syncedAt: "2026-12-07T08:00:57+08:00", doneToday: true))
+        #expect(plan.annihilation?.isFull == false)
+        #expect(TodayPlan.Annihilation(current: 1800, total: 1800, syncedAt: "", doneToday: false).isFull)
+    }
+
+    @Test func olderBackendsWithoutProgressStillDecode() throws {
+        for json in [#"{"date":"d","sessions":[],"task_names":{}}"#, #"{"date":"d","sessions":[],"task_names":{},"annihilation":null}"#] {
+            let plan = try JSONDecoder().decode(TodayPlan.self, from: Data(json.utf8))
+            #expect(plan.annihilation == nil)
+        }
+    }
+}
+
 @Suite struct RunProgressFileTests {
     @Test func readsDailyProgress() throws {
         let json = #"""

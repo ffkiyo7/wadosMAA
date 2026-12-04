@@ -95,12 +95,39 @@ public struct TodayPlan: Decodable, Sendable {
         }
     }
 
+    /// 本周剿灭合成玉进度（森空岛 + 自己打的帐，`maa_daily.annihilation_status()`）。
+    public struct Annihilation: Decodable, Sendable, Equatable {
+        public let current: Int
+        public let total: Int
+        /// 森空岛这份数据的同步时间（游戏登录时写入）；只靠自己的帐时是空串。
+        public let syncedAt: String
+        /// 今天这把已经拿到合成玉，今天不会再打。
+        public let doneToday: Bool
+
+        public var isFull: Bool { total > 0 && current >= total }
+
+        public init(current: Int, total: Int, syncedAt: String, doneToday: Bool) {
+            self.current = current
+            self.total = total
+            self.syncedAt = syncedAt
+            self.doneToday = doneToday
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case current, total
+            case syncedAt = "synced_at"
+            case doneToday = "done_today"
+        }
+    }
+
     public let date: String
     public let sessions: [Session]
     public let taskNames: [String: String]
+    /// 读不到进度，或后端还没有这个字段时是 nil。
+    public let annihilation: Annihilation?
 
     enum CodingKeys: String, CodingKey {
-        case date, sessions
+        case date, sessions, annihilation
         case taskNames = "task_names"
     }
 }

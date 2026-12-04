@@ -35,6 +35,9 @@ from maa_common import (
     SCRIPTS_DIR,
     CANCEL_EXIT_CODE,
     CANCELLED_NOTE,
+    AnnihilationLedger,
+    AnnihilationProgress,
+    AnnihilationRun,
     Config,
     LastRun,
     Phase,
@@ -220,11 +223,15 @@ PROGRESS_INTERVAL_SECONDS = 5
 SCREENCAP_SETTLE_INTERVAL = 30
 # maa run 的最短存活时间：配置写歪了也不能让整条链条秒退。
 MIN_RUN_TIMEOUT_SECONDS = 60
-# 国服日刷新 04:00。剿灭按游戏日只进一次，避免早晚场各刷一轮。
+# 国服日刷新 04:00。剿灭每个游戏日只打一把（拿到合成玉才算），早场先打，没拿到晚场补。
 CN_GAME_DAY_RESET = timedelta(hours=4)
-# 周合成玉上限。开跑前按森空岛 `campaign.reward` 判本周是否已满（`attach_annihilation()`），
-# 已满就不进剿灭；没读到时照常进，由 MaaCore 自己停。
+# 周合成玉上限。开跑前按本周进度（`annihilation_progress()`：森空岛 + 自己的帐）判是否已满，
+# 已满就不进剿灭；读不到时照常进，由 MaaCore 自己停。一把约 370，五天打满。
 ANNIHILATION_WEEKLY_ORUNDUM = 1800
+# 剿灭一场只打一把：周上限分到五天，不一天把理智和代理卡花在剿灭上。
+ANNIHILATION_TIMES_PER_RUN = 1
+ANNIHILATION_DROPS_LINE_RE = re.compile(r"^\s*Drops:")
+ORUNDUM_DROP_RE = re.compile(r"合成玉\s*×\s*(\d+)")
 # maa-cli 最终汇总用任务名；旧日志仍是「每周剿灭」。
 ANNIHILATION_TASK_NAMES = ("每日剿灭", "每周剿灭")
 # 两个刷理智块的任务名。渲染器、战报解析、掉落回写三处**共用这一份**，
@@ -274,7 +281,7 @@ def should_run_annihilation(
     at: datetime | None = None,
     last_run: LastRun | dict[str, Any] | None = None,
 ) -> bool:
-    """Include annihilation in this run: fight is on, and not yet done this game day."""
+    """Include annihilation in this run: fight is on, and no orundum gained yet this game day."""
     if not bool(plan.get("tasks", {}).get("fight", True)):
         return False
     state = last_run if isinstance(last_run, dict) else {}
@@ -287,28 +294,127 @@ def cn_game_week(at: datetime | None = None) -> str:
     return (day - timedelta(days=day.weekday())).isoformat()
 
 
-def annihilation_weekly_full(
-    roster: dict[str, Any] | None, at: datetime | None = None
-) -> tuple[int, int] | None:
-    """森空岛快照显示**本周**剿灭合成玉已满时返回 `(current, total)`，否则 None。
+def annihilation_orundum(lines: list[str]) -> int:
+    """本场剿灭拿到的合成玉。
 
-    快照是上一周的、字段缺失或坏掉一律 None（照常打）：同一周里 current 只增不减，
-    旧快照只会少判「已满」，不会把没打满的一周错判成跳过。
+    先认 maa-cli 汇总里剿灭那段的 `total drops:`；场次被掐掉没有汇总时，退回逐把
+    `Drops:` 行里「合成玉 × N」之和——日常里只有剿灭掉合成玉（2026-12-01 实测每把 370，
+    第五把被周上限截成 320）。
     """
+    for name in ANNIHILATION_TASK_NAMES:
+        for line in _named_task_section(lines, name):
+            if line.strip().startswith("total drops:"):
+                return sum(int(match.group(1)) for match in ORUNDUM_DROP_RE.finditer(line))
+    total = 0
+    for line in lines:
+        if not ANNIHILATION_DROPS_LINE_RE.match(line):
+            continue
+        total += sum(int(match.group(1)) for match in ORUNDUM_DROP_RE.finditer(line))
+    return total
+
+
+def annihilation_week_runs(
+    last_run: LastRun | dict[str, Any] | None, at: datetime | None = None
+) -> list[AnnihilationRun]:
+    """`last_run.annihilation_ledger` 里本周自己打的剿灭；别的周、坏数据一律当没有。"""
+    ledger = (last_run or {}).get("annihilation_ledger")
+    if not isinstance(ledger, dict) or ledger.get("week") != cn_game_week(at):
+        return []
+    runs: list[AnnihilationRun] = []
+    for item in ledger.get("runs") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            datetime.fromisoformat(str(item["at"]))
+            orundum = int(item["orundum"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if orundum > 0:
+            runs.append({"at": str(item["at"]), "orundum": orundum})
+    return runs
+
+
+def record_annihilation_run(
+    last_run: LastRun | dict[str, Any] | None, at: datetime, orundum: int
+) -> AnnihilationLedger:
+    """把这一把记进本周帐；换周就从空帐开始。"""
+    runs = annihilation_week_runs(last_run, at)
+    runs.append({"at": at.isoformat(), "orundum": int(orundum)})
+    return {"week": cn_game_week(at), "runs": runs}
+
+
+def annihilation_progress(
+    roster: dict[str, Any] | None,
+    last_run: LastRun | dict[str, Any] | None,
+    at: datetime | None = None,
+) -> AnnihilationProgress | None:
+    """本周剿灭合成玉进度 = 森空岛的数 + 森空岛同步之后自己打的那几把。
+
+    森空岛的数只在游戏登录时同步：同步在本周刷新（周一 04:00）之前，游戏里本周其实已经
+    归零，按 0 算；同步之后自己打的剿灭它还看不到，用本周的帐补上。旧快照没有同步时间，
+    退回用取数时间（`server_current_at`）。森空岛和帐都没有时返回 None（不知道）。
+    """
+    moment = at or now_beijing()
+    week = cn_game_week(moment)
+    runs = annihilation_week_runs(last_run, moment)
     weekly = (roster or {}).get("annihilation_weekly")
-    if not isinstance(weekly, dict):
+    base, total, synced = 0, ANNIHILATION_WEEKLY_ORUNDUM, None
+    if isinstance(weekly, dict):
+        try:
+            current = int(weekly["current"])
+            total_raw = int(weekly["total"])
+            synced = datetime.fromtimestamp(
+                int(weekly.get("synced_at") or weekly["server_current_at"]), BEIJING
+            )
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            synced = None
+        else:
+            if total_raw > 0 and current >= 0:
+                total = total_raw
+                base = current if cn_game_week(synced) == week else 0
+            else:
+                synced = None
+    if synced is None and not runs:
         return None
+    extra = sum(
+        run["orundum"]
+        for run in runs
+        if synced is None or datetime.fromisoformat(run["at"]) > synced
+    )
+    return {
+        "current": min(total, base + extra),
+        "total": total,
+        "synced_at": synced.isoformat() if synced else "",
+    }
+
+
+def _load_skland_roster() -> dict[str, Any]:
+    """森空岛快照（`roster.json`，不读 OperBox 后备——那份没有剿灭进度）；读不到是空 dict。"""
     try:
-        current = int(weekly["current"])
-        total = int(weekly["total"])
-        fetched = datetime.fromtimestamp(int(weekly["server_current_at"]), BEIJING)
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        import maa_copilot
+
+        loaded = load_json(maa_copilot.ROSTER_PATH, None)
+    except (ValueError, OSError):
+        loaded = None
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def annihilation_status(at: datetime | None = None) -> dict[str, Any] | None:
+    """给两个 App 的本周剿灭进度（`plan today` 的 `annihilation`）；不知道时 None。
+
+    `done_today`：今天已经有一把拿到了合成玉（今天不会再打）。
+    """
+    last_run = check_schema(
+        "last_run.json", load_json(LAST_RUN_PATH, {}), LAST_RUN_SCHEMA_VERSION, strict=False
+    )
+    state = last_run if isinstance(last_run, dict) else {}
+    progress = annihilation_progress(_load_skland_roster(), state, at)
+    if progress is None:
         return None
-    if total <= 0 or current < total:
-        return None
-    if cn_game_week(fetched) != cn_game_week(at):
-        return None
-    return current, total
+    return {
+        **progress,
+        "done_today": str(state.get("annihilation_game_day") or "") == cn_game_day(at),
+    }
 
 
 def attach_annihilation(
@@ -319,27 +425,27 @@ def attach_annihilation(
 ) -> Plan:
     """Return a per-run plan copy with the once-per-game-day annihilation flag.
 
-    `roster` 不传时读森空岛快照（`roster.json`，不读 OperBox 后备——那份没有剿灭进度）。
-    本周已满就摘掉剿灭并带上 `annihilation_skip_reason`；读不到一律照常打。
+    每个游戏日只打一把，早场先打；拿到合成玉才算今天打过（`annihilation_game_day`），
+    没拿到下一场再打。本周已满就摘掉剿灭并带上 `annihilation_skip_reason`；
+    进度读不到一律照常打。开打前的进度记在 `annihilation_before`，战报拿它算「打完到多少」。
     """
     if not should_run_annihilation(plan, at, last_run):
         return {**plan, "annihilation": False}
-    if roster is None:
-        try:
-            import maa_copilot
-
-            loaded = load_json(maa_copilot.ROSTER_PATH, None)
-        except (ValueError, OSError):
-            loaded = None
-        roster = loaded if isinstance(loaded, dict) else {}
-    full = annihilation_weekly_full(roster, at)
-    if full is None:
-        return {**plan, "annihilation": True}
-    return {
-        **plan,
-        "annihilation": False,
-        "annihilation_skip_reason": f"本周剿灭合成玉已满（{full[0]}/{full[1]}），本场跳过",
-    }
+    progress = annihilation_progress(
+        _load_skland_roster() if roster is None else roster, last_run, at
+    )
+    if progress is not None and progress["current"] >= progress["total"]:
+        return {
+            **plan,
+            "annihilation": False,
+            "annihilation_skip_reason": (
+                f"本周剿灭合成玉已满（{progress['current']}/{progress['total']}），本场跳过"
+            ),
+        }
+    attached: Plan = {**plan, "annihilation": True}
+    if progress is not None:
+        attached["annihilation_before"] = progress
+    return attached
 
 
 def attach_sanity_yield(
@@ -387,20 +493,6 @@ def attach_sanity_yield(
             flush=True,
         )
         return {**plan, "farming": True}
-
-
-def annihilation_consumed(lines: list[str]) -> bool:
-    """True when today's annihilation slot was used and must not run again today.
-
-    Named maa-cli summaries and Annihilation Start are the hard signals. If
-    StartUp already completed, the next task in the rendered chain is
-    annihilation, so later sessions in the same game day must not retry it.
-    """
-    if any(f"[{name}]" in line for line in lines for name in ANNIHILATION_TASK_NAMES):
-        return True
-    if any("Annihilation Start" in line or "Fight Annihilation" in line for line in lines):
-        return True
-    return _task_state(lines, "StartUp", "登录与首登领取") == "completed"
 
 
 def _toml_string(value: str) -> str:
@@ -475,6 +567,7 @@ def _fight_block(
     medicine_days: int,
     *,
     drops: str,
+    times: int | None = None,
 ) -> str:
     """一个 Fight 块。剿灭与两个刷理智块**共用这一份**，硬编码字面量只写一次。"""
     return (
@@ -490,7 +583,7 @@ def _fight_block(
         # Let MaaCore select the largest series currently affordable in
         # the connected client instead of forcing a fixed multiplier.
         "series = 0\n"
-        f"times = {int(config.get('fight_times', 2147483647))}\n"
+        f"times = {int(config.get('fight_times', 2147483647)) if times is None else int(times)}\n"
         + (f"drops = {drops}\n" if drops else "")
         + 'server = "CN"\n'
         'client_type = "Official"\n'
@@ -529,12 +622,10 @@ def render_daily_toml(plan: Plan, config: Config) -> str:
         # include annihilation. execute() sets the flag from last_run.
         if plan.get("annihilation", True):
             # Fight(Annihilation) turns on 全权委托 and consumes a PRTS
-            # 代理指挥卡. MaaCore stops when the weekly 1800 orundum cap is
-            # reached (todo gone / cards refused).
+            # 代理指挥卡. 一场只打一把（不跟 `fight_times`）：周上限分到五天打，
+            # 不一天把理智和代理卡都花在剿灭上。
             blocks.append(
-                _fight_block(
-                    "每日剿灭", "Annihilation", config, medicine_days, drops=""
-                )
+                _fight_block("每日剿灭", "Annihilation", config, medicine_days, drops="", times=ANNIHILATION_TIMES_PER_RUN)
             )
         # Independent switch: 理智让路 removes ONLY this block.
         # Default True so the deploy seed and isolated renderer tests keep it.
@@ -1508,6 +1599,17 @@ class RunProgressFile:
             self._warn(exc)
 
 
+def annihilation_detail(lines: list[str], before: AnnihilationProgress | None) -> str:
+    """战报「每日剿灭」那一行的括号：这把拿了多少合成玉、本周从多少到多少。"""
+    gained = annihilation_orundum(lines)
+    if gained <= 0:
+        return "没拿到合成玉，下一场再打"
+    if not before:
+        return f"合成玉 +{gained}"
+    after = min(before["total"], before["current"] + gained)
+    return f"合成玉 +{gained}；本周 {before['current']} → {after}/{before['total']}"
+
+
 def extract_summary(
     stdout_lines: list[str],
     stderr_lines: list[str],
@@ -1573,18 +1675,7 @@ def extract_summary(
             elif marker:
                 details.append(f"没连上游戏（{marker}），检查 MaaTools 与 MAA-Game 虚拟屏")
         elif key == "Annihilation":
-            annihilation_lines = []
-            for name in ANNIHILATION_TASK_NAMES:
-                annihilation_lines = _named_task_section(lines, name)
-                if annihilation_lines:
-                    break
-            annihilation_lines = annihilation_lines or lines
-            count = _fight_times(annihilation_lines)
-            details.append(
-                f"当期剿灭 {count} 次；代理卡全权委托；满 {ANNIHILATION_WEEKLY_ORUNDUM} 合成玉/周后停止"
-                if count
-                else f"代理卡全权委托；满 {ANNIHILATION_WEEKLY_ORUNDUM} 合成玉/周后停止"
-            )
+            details.append(annihilation_detail(lines, (plan or {}).get("annihilation_before")))
         elif key in ("Fight", "Fight2"):
             # 游戏中途退出后接着跑（#68）时同一块在两趟汇总里各有一段，次数按段加起来。
             # 两块怎么切只有 `farming_block_sections()` 一处（#69），与判红、补跑、索引同口径。
@@ -3509,6 +3600,42 @@ def index_crash(phase: str, marks: dict[str, Any], exc: BaseException) -> None:
     )
 
 
+def settle_annihilation(
+    plan: Plan, lines: list[str], started: datetime, last_run: LastRun | dict[str, Any]
+) -> LastRun:
+    """这场剿灭记帐：拿到合成玉才算今天打过；没拿到（没进去 / 已满 / 被掐掉）下一场再打。
+
+    `last_run` 用开跑时读的那份：剿灭的帐只有日常写，日常持 `run.lock`，中途不会变。
+    """
+    orundum = annihilation_orundum(lines) if plan.get("annihilation") else 0
+    if orundum <= 0:
+        return {}
+    at = max(now_beijing(), started)
+    return {
+        "annihilation_game_day": cn_game_day(started),
+        "annihilation_finished_at": at.isoformat(),
+        "annihilation_ledger": record_annihilation_run(last_run, at, orundum),
+    }
+
+
+def refresh_skland_after_run(game_opened: bool) -> None:
+    """日常跑完拉一次森空岛：这场登录时同步上去的剿灭进度、理智、练度都换成新的。
+
+    游戏没开过就不拉（没有新同步）。只读、失败不影响这一场（森空岛过期由 07:50 计划卡
+    每天提醒一次）。
+    """
+    if not game_opened:
+        return
+    try:
+        import maa_skland
+
+        if maa_skland.load_skland_state() is None:
+            return  # 没配森空岛：没什么可刷的
+        maa_skland.refresh_roster()
+    except Exception as exc:  # noqa: BLE001 — (c) 旁路刷新：网络 / 鉴权 / 解析失败都只记一行
+        print(f"跑完后刷新森空岛失败：{type(exc).__name__}: {exc}"[:400], file=sys.stderr, flush=True)
+
+
 def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
     started = now_beijing()
     config = load_config()
@@ -3874,6 +4001,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
             if stage_manager_paused:
                 maa_playcover.restore_stage_manager()
 
+        refresh_skland_after_run(game_opened)
         # 掉落回写库存估算；认不出的掉落只记下来、不判红（#73）。
         inventory_error, unindexed_drops = record_farming_drops(stdout_lines + stderr_lines, config)
         duration = (now_beijing() - started).total_seconds()
@@ -4005,9 +4133,7 @@ def _execute(phase: Phase, manual_token: str, marks: dict[str, Any]) -> int:
         if cancelled:
             progress.note("cancelled")
         progress.finish(finished["status"], stdout_lines + stderr_lines)
-        if plan.get("annihilation") and annihilation_consumed(stdout_lines + stderr_lines):
-            finished["annihilation_game_day"] = cn_game_day(started)
-            finished["annihilation_finished_at"] = now_beijing().isoformat()
+        finished.update(settle_annihilation(plan, stdout_lines + stderr_lines, started, last_run_state))
         record(
             finished["status"],
             report=finished["report"],
