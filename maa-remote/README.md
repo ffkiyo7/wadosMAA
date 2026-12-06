@@ -59,7 +59,7 @@ python3 deploy.py --standalone --check
 
 - [docs/DEV_GUIDE.md](./docs/DEV_GUIDE.md)：链路怎么串起来、配置项（§6.2）、部署（§7）、不能破坏的约定（§8）、出问题先看哪里、踩过的坑、App 接口（§12、§13）
 - [docs/incidents/](./docs/incidents/README.md)：事故记录
-- [docs/spikes/](./docs/spikes)、[docs/archive/](./docs/archive)：实测记录和历史方案；[docs/DISCORD_GUIDE.md](./docs/DISCORD_GUIDE.md) 是切线前 Discord 时期的使用说明
+- [docs/spikes/](./docs/spikes)：实测记录（`asst.log` 回调与一图流 / 企鹅物流接口口径）
 
 ## 致谢与许可
 

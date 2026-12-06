@@ -1,5 +1,5 @@
 {
-  "说明": "结构护栏白名单（docs/PLAN_GUARDRAILS.md，单测 tests/test_structure.py）。只减不增：修好一处就删掉对应那一行，单测会给出改好的那一行；不许比 main 上的多。initial 是装的那天的条数。",
+  "说明": "结构护栏白名单（docs/DEV_GUIDE.md §9，单测 tests/test_structure.py）。只减不增：修好一处就删掉对应那一行，单测会给出改好的那一行；不许比 main 上的多。initial 是装的那天的条数。",
   "imports": {
     "initial": 8,
     "upward": [

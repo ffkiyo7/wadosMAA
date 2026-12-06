@@ -1585,7 +1585,6 @@ class CopilotDowngradeGuardTests(unittest.TestCase):
             ROOT / "skills" / "games" / "maa-operator" / "SKILL.md",
             ROOT / "README.md",
             ROOT / "docs" / "DEV_GUIDE.md",
-            ROOT / "docs" / "DISCORD_GUIDE.md",
         ]
         for path in targets:
             source = path.read_text(encoding="utf-8")

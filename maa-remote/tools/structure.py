@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""结构护栏的分析器（docs/PLAN_GUARDRAILS.md）：读源码算出「现状」，和白名单比。
+"""结构护栏的分析器（docs/DEV_GUIDE.md §9）：读源码算出「现状」，和白名单比。
 
 - 只读源码（`ast`），**不 import `scripts/` 下的模块**：它们 import 时就按 HOME 算路径、读配置。
 - 白名单在 `tests/structure_baseline.json`，守护它的单测在 `tests/test_structure.py`。
@@ -201,7 +201,7 @@ def _stale(where: str, old: str, new: Optional[str], why: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 护栏一：依赖方向分 5 层（PLAN_GUARDRAILS §2.1）
+# 护栏一：依赖方向分 5 层（DEV_GUIDE §9）
 # ---------------------------------------------------------------------------
 
 LAYER_NAMES = {0: "L0 基础", 1: "L1 设施", 2: "L2 领域", 3: "L3 流程", 4: "L4 入口与服务"}
@@ -405,7 +405,7 @@ def check_imports(project: Project, baseline: Dict[str, Any]) -> List[str]:
         rel = module.rel if module is not None else key
         errors.append(
             f"新模块先定层：{rel} 不在层表里（tools/structure.py 的 LAYERS）。"
-            "按 docs/PLAN_GUARDRAILS.md §2.1 的五层定好它在哪一层，"
+            "按 docs/DEV_GUIDE.md §9 的五层定好它在哪一层，"
             "层表要用户放行后才能改——先问用户，再在 LAYERS 里加一行。"
         )
     for key in state["missing"]:
@@ -484,7 +484,7 @@ def baseline_imports(project: Project) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 护栏二：一个状态文件只有一个写入方（PLAN_GUARDRAILS §2.2）
+# 护栏二：一个状态文件只有一个写入方（DEV_GUIDE §9）
 # ---------------------------------------------------------------------------
 #
 # 「写入方」= 源码里直接对这个文件调落盘原语的模块；调别的模块的函数去写不算。
@@ -908,7 +908,7 @@ def ops_writes(project: Project) -> List[WriteSite]:
 
 
 # ---------------------------------------------------------------------------
-# 护栏三：§8 每条不变量都要写明一个真实存在的测试（PLAN_GUARDRAILS §2.3）
+# 护栏三：§8 每条不变量都要写明一个真实存在的测试（DEV_GUIDE §9）
 # ---------------------------------------------------------------------------
 #
 # 数据源就是 DEV_GUIDE §8 的表（不另外给测试打标记）：「落点」一栏里反引号包着、长得像测试的名字
@@ -1060,7 +1060,7 @@ def baseline_invariants(project: Project, previous: Optional[Dict[str, Any]] = N
 
 
 # ---------------------------------------------------------------------------
-# 护栏四：函数复杂度和行数只降不升（PLAN_GUARDRAILS §2.4）
+# 护栏四：函数复杂度和行数只降不升（DEV_GUIDE §9）
 # ---------------------------------------------------------------------------
 #
 # 按函数算（方法记成 `类.方法`），嵌套函数单独算、不计入外层。范围 scripts/、daemon/、deploy.py。
@@ -1206,7 +1206,7 @@ def baseline_complexity(project: Project, previous: Optional[Dict[str, Any]] = N
 
 
 # ---------------------------------------------------------------------------
-# 白名单不许比 main 多（PLAN_GUARDRAILS §1「只减不增怎么保证」）
+# 白名单不许比 main 多（DEV_GUIDE §9）
 # ---------------------------------------------------------------------------
 #
 # `writers.write_sites` 是声明不是违规，可以增加，不比；`complexity.moved` 只用来认改名。
@@ -1333,7 +1333,7 @@ def build_baseline(project: Project, previous: Optional[Dict[str, Any]] = None) 
 
 
 BASELINE_NOTE = (
-    "结构护栏白名单（docs/PLAN_GUARDRAILS.md，单测 tests/test_structure.py）。只减不增："
+    "结构护栏白名单（docs/DEV_GUIDE.md §9，单测 tests/test_structure.py）。只减不增："
     "修好一处就删掉对应那一行，单测会给出改好的那一行；不许比 main 上的多。initial 是装的那天的条数。"
 )
 

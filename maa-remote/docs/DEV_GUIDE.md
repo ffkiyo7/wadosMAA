@@ -1,5 +1,5 @@
 # 开发指南（基于当前代码实现）
-面向要改这套东西的人。本文只讲**现在的自动化链路是怎么串起来的、改哪里会影响什么**。事故经过、排查过程和「为什么改成这样」在 [incidents/](./incidents/README.md)；手动场选关卡的方案在 [PLAN_MANUAL_RUN.md](./PLAN_MANUAL_RUN.md)；四期及更早的设计意图在[archive/](./archive/)（[archive/PLAN_PHASE4.md](./archive/PLAN_PHASE4.md) 为四期）；功能与落地状态见 [README.md](../README.md)。
+面向要改这套东西的人。本文只讲**现在的自动化链路是怎么串起来的、改哪里会影响什么**。事故经过、排查过程和「为什么改成这样」在 [incidents/](./incidents/README.md)；功能与落地状态见 [README.md](../README.md)。
 
 > **2026-11-24 生产切线之后**：线上运行根目录从 `~/.hermes` 换成 `~/.wados-maa`，调度从 Hermes cron 换成自带守护进程 `maa_daemon.py`（§1、§13），通知从 Discord 换成 Bark，操作入口是 Mac App（§12）和 iPhone App（§13）。
 > §3、§5 里关于 Discord 计划卡、按钮、子区、聊天的描述，对应的代码还在，但线上没有 Discord token，这些出口全部跳过（#63），只作理解代码用。正文里剩下的 `~/.hermes/state/maa/…` 路径，现在一律读作 `~/.wados-maa/state/maa/…`（代码里叫 `HERMES_HOME` 的常量就是这个目录）。
@@ -46,7 +46,7 @@
 
 **跑场期间关掉台前调度**（2026-11-09 起，#62）：日常和抄作业开游戏前 `pause_stage_manager()` 把台前调度临时关掉、跑完还原（§4「恢复策略」）。真机确认有效之前，下面的救法照留。
 
-**截不到时怎么救**（`settle_game_window()` 逐级升级，救回来就停；spike 见 `docs/PLAN_SHELVED_WINDOW.md`、[incidents/2026-11-08-am-window-shelved.md](./incidents/2026-11-08-am-window-shelved.md)）：
+**截不到时怎么救**（`settle_game_window()` 逐级升级，救回来就停；来由见 [incidents/2026-11-08-am-window-shelved.md](./incidents/2026-11-08-am-window-shelved.md)）：
 
 1. 激活（`launch_game()`）；
 2. 切走再切回：`front_finder()` 用 `winmove --front <访达 pid>` 把访达设成前台再激活游戏（不用 `open -b com.apple.finder`，访达没窗口时会新开一个、可能正好开在 MAA-Game 上）。这一级是从 spike 推断的，没有实测；
@@ -321,7 +321,7 @@ maa activity Official ─────┘  （游戏数据读不出来才用 acti
 | 主关空跑失败 | `return_code != 0` 且 `fight_failed_dry()`（段里没有 `Fight <关> n times`、没有掉落、`[刷理智·续]` 没跑过） | `_fallback_fight_run()`：`fallback_fight_plan()` 只留 Fight、`annihilation = False`、块名 `FARMING_TASK_NAMES[1]`，剩余不足 `fight_fallback_min_seconds`（300）跳过，`fight_fallback_on_error: false` 关掉，日志 `runs/<date>-<phase>-fallback.log`（复用 `last_run.salvage_log`）。打了几批才 Error 的不补 |
 | 台前调度把游戏收进侧边栏（预防，不是事后救） | 每场都做：拿到 `run.lock` 后、`launch_game()` 前 `pause_stage_manager()` 读 `com.apple.WindowManager GloballyEnabled` | 开着就先把原状态写进 `state/maa/stage_manager.json` 再 `defaults write … -bool false`；`finally` 里关完游戏后 `restore_stage_manager()` 写回开、删文件（成功 / 失败 / `KeyboardInterrupt` 都走）。原本关着不动也不还原；文件是上一场中途被杀留下的就以它为准、本场结束时一并还原；`disable_stage_manager_during_run: false` 时只还原遗留、不关。读写失败只打一行 stderr，不影响跑场（#62）。旧的摆窗救法（§0.5）照留，真机确认有效后再删 |
 
-来由：[2026-08-07](./incidents/2026-08-07-proxy-failure-sanity-refund.md)、[2026-08-08](./incidents/2026-08-08-maatouch-sigsegv.md)、[2026-09-09 早场](./incidents/2026-09-09-am-fight-dry-fallback.md)、[2026-11-08](./incidents/2026-11-08-am-window-shelved.md)、[2026-11-09](./incidents/2026-11-09-am-game-offline.md)、[2026-11-25](./incidents/2026-11-25-now-game-exited.md)；方案见 `PLAN_GAME_OFFLINE.md`、`PLAN_GAME_EXITED_MIDRUN.md`。
+来由：[2026-08-07](./incidents/2026-08-07-proxy-failure-sanity-refund.md)、[2026-08-08](./incidents/2026-08-08-maatouch-sigsegv.md)、[2026-09-09 早场](./incidents/2026-09-09-am-fight-dry-fallback.md)、[2026-11-08](./incidents/2026-11-08-am-window-shelved.md)、[2026-11-09](./incidents/2026-11-09-am-game-offline.md)、[2026-11-25](./incidents/2026-11-25-now-game-exited.md)。
 
 ### CLI 输出 → 中文
 `progress_content()` 和 `extract_summary()` 是纯函数：CLI 行数组 → Discord 文本。**原始 CLI 文本从不进 Discord**，只落 `runs/*.log`（#9）。靠 `TASK_STEPS` + 一组正则识别任务状态、理智、连战次数、临期药、掉落、设施、公招。maa-cli / MaaCore 输出格式变了通常只改这两个函数，用 `test_progress_and_summary_translate_cli_events` 验证。
@@ -422,12 +422,9 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
 
 三期的通关队列（`clearing.json`、手动打一次出口、EX 开放闸门、编队界面理智 OCR、日常收尾派发）已在四期整体删除（D15），只保留领域函数。
 
-## 5.7 链路五：肉鸽（已移除）
-2026-11-06 起 maa-remote 的肉鸽整套删除（K16）：`maa_roguelike.py`、worker、`roguelike *` 命令、Discord 肉鸽卡和 `hermes:btn:maa-roguelike:` 前缀、`roguelike.json`、原不变量 #46–#50。Mac App 里的上游肉鸽也已在 2026-11-09 随上游代码删掉；以后要用，先在 maa-remote 加命令。
-
 ## 5.8 链路四之二：手动抄作业（`copilot manual *`）
 
-和官方 MAA 的「自动战斗」一样：**只认作业代码**，不管怎么走到关卡。不依赖上游 `tasks/Stages/<前缀>.json` 导航（那是刷理智入口用的），所以活动一上线、本机地图数据（Tile-Pos）有这关、作业站有作业，就能打。规格见 `docs/specs/COPILOT_MANUAL_MODE.md`。
+和官方 MAA 的「自动战斗」一样：**只认作业代码**，不管怎么走到关卡。不依赖上游 `tasks/Stages/<前缀>.json` 导航（那是刷理智入口用的），所以活动一上线、本机地图数据（Tile-Pos）有这关、作业站有作业，就能打。不变量见 #83 / #84。
 
 - **作业代码**（`maa_copilot.parse_copilot_code()`，同上游 `TryParseCopilotCode`）：`prts://s123` / `s123` = 作业集，`prts://123` / `maa://123` / `123` = 单份。
 - **`copilot manual parse <代码>`**：取作业或作业集（`/set/get` + `/copilot/query?copilot_ids=` 批量取），每份算 `manual_job()`：关卡、适配难度（`difficulty` 位标记：1 普通、2 突袭、3 都有，空或 0 当普通）、练度缺口、`problem`。
@@ -529,7 +526,7 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
 | `copilot_blackout_minutes` / `manual_run_blackout_minutes` | `25` / `30` | 场次前多久禁止派发抄作业；场次前多久不发选关卡、不派手动场 |
 | `activity_search_retry_minutes` / `auto_copilot_min_lead_minutes` | `30` / `40` | 练度不满足 / 暂无作业的重试间隔；距下一场不足这么多分钟不开新的一关 |
 | `auto_copilot_max_attempts_per_day` / `auto_copilot_max_prefight_failures_per_day` / `copilot_list_item_timeout` / `copilot_settle_timeout` | `2` / `2` / `1500` / `240` | 同一「关 + 模式」当天失败 / 未确认上限，`0` = 不限；开打前环境故障当天上限（#55）；多作业一份的无进展超时 / 战后收尾超时 |
-| `copilot_raid_switch_task` | `ChangeToRaidDifficulty` | 逐关路径切突袭的上游任务名；**空串 = 突袭功能整体关闭**。改逐关切换前先真机验一关（清单在 `docs/archive/PLAN_PHASE4.md`，见 [incidents/2026-09-09-raid-switch-failed.md](./incidents/2026-09-09-raid-switch-failed.md)） |
+| `copilot_raid_switch_task` | `ChangeToRaidDifficulty` | 逐关路径切突袭的上游任务名；**空串 = 突袭功能整体关闭**。改逐关切换前先真机验一关（见 [incidents/2026-09-09-raid-switch-failed.md](./incidents/2026-09-09-raid-switch-failed.md)） |
 | `skland_roster_refresh_days` / `annihilation_sanity` | `7` / `25` | 练度快照多旧算「森空岛一直没成功」；排作业理智预算时为剿灭预留 |
 | `farming_weights` / `farming_min_samples` / `farming_target_days` / `farming_activity_edge` | `{"scarcity":0.5,"gap":0.3,"efficiency":0.2}` / `300` / `30` / `1.3` | 三项权重，和为任意值都归一；掉率最低样本 / 缺口按几天用量算 / 活动关要便宜多少倍 |
 | `farming_rerun_days` / `farming_scarcity_horizon_days` / `farming_stage_table` / `farming_manual_weights` | `378` / `400` / 见下 | 预计复刻间隔（42 组 `ACT→ACT_REP` 中位数，p25–p75 351–387）/ 稀缺分视野；材料 → 关卡手工映射 / 冷启动手工权重 |
@@ -582,32 +579,7 @@ launchctl kickstart -k gui/$(id -u)/io.github.ffkiyo7.wados-maa.daemon   # 让�
    - `config.json` **逐键合并**，仓库覆盖同名键、本地新增保留；例外是 `PRESERVED_RUNTIME_CACHE_KEYS`（`maa_core_version` / `maa_cli_version` / `activity_stages`）和 `config_meta` 里记过的键——线上有值一律保留，种子只在首次部署兜底（#25，[incidents/2026-09-02-deploy-overwrote-activity-stages.md](./incidents/2026-09-02-deploy-overwrote-activity-stages.md)）。丢掉退役键（`RETIRED_CONFIG_KEYS`）。
    - `channel_id`：仓库存占位符 `REPLACE_WITH_DISCORD_CHANNEL_ID`。独立模式按 `MAA_CHANNEL_ID` → 已部署 config 取，取不到就留空（不发 Discord）；旧 Hermes 模式由 `resolve_channel_id()` 解析，取不到报错终止。
    - `defaults.json` / `plan.json` / `last_run.json`：**只在不存在时**复制种子，之后强制 `defaults.medicine="expiring"`、`stone=0`；`defaults.stage` 是用户的设置，用户设的关和空串（上次的本）都保留，只有缺字段或不是字符串时才补 `"1-7"`；剥掉 `plan.json` 残留的 `medicine`/`stone`。
-4. **只有旧 Hermes 模式**：给 Hermes 打 4 处补丁、部署 `SKILL.md`。下面这些到「cron」为止都只是旧环境的记录：
-
-| 目标 | 改动 |
-|---|---|
-| `hermes-agent/plugins/platforms/discord/adapter.py` | 白名单加 `maa_action.py`；`_run_hermes_button_script` 加 `selected_values`；`select_args` 精确查表分支；调用处传 Discord 的 `values` |
-| `hermes-agent/LOCAL_PATCHES.md` | 登记上述补丁 |
-| `~/.hermes/.env` | `DISCORD_FREE_RESPONSE_CHANNELS` 追加频道 ID（免 @） |
-| `~/.hermes/config.yaml` | 频道绑定 `maa-operator` 技能 + 频道提示词 |
-
-- `patch_config_yaml_text()` 只认 `channel_prompts:` 这一行做锚点（缩进按块内实际缩进推导），**不许拿相邻顶层键当锚点**（键顺序归 Hermes 管）。要不要插入、要不要替换旧文案（`OLD_MAA_CHANNEL_PROMPTS`）都按 `yaml.safe_load` 的**解析值**判断；替换由 `_replace_channel_prompt()` 连同折行续行一起换成单行带引号条目。写盘前后各解析一次，顶层 `timezone` 丢失/被改、或 `platforms.discord.channel_prompts[<频道>]` 不等于目标文案就 `RuntimeError` 不落盘；打补丁前就解析不了也拒绝（§11 第 17、17b 条）。
-- `patch_adapter_source()` 用**精确字符串匹配**，匹配不到就 `RuntimeError`。`hermes update` 之后 `deploy.py` 可能直接报错——刻意的，届时读新 adapter 源码更新 old/new 串。
-
-**什么时候必须 `hermes gateway restart`**：改 `adapter.py`、`.env`、`config.yaml`、`SKILL.md`（技能在会话初始化时加载）时要；`scripts/*.py`、`state/*.json`、`config/maa-cli/**` 不用。
-
-旧环境的 cron 只在首次创建时注册（切线时已全部停用；表达式是 **UTC**，`config.yaml: timezone: Etc/UTC`；脚本内部一律 `Asia/Shanghai`）：
-
-```bash
-hermes cron create "*/15 * * * *" --name "MAA 活动作业监控" --script maa_activity_watch.py --no-agent --deliver local
-hermes cron create "30 20 * * *"  --name "MAA 仓库对表"     --script maa_depot.py --no-agent --deliver local
-hermes cron create "50 23 * * *" --name "MAA 计划卡·早" --script maa_plan_card.py --no-agent --deliver local --workdir ~/.hermes/state/maa/am
-hermes cron create "50 13 * * *" --name "MAA 计划卡·晚" --script maa_plan_card.py --no-agent --deliver local --workdir ~/.hermes/state/maa/pm
-hermes cron create "0 0 * * *"   --name "MAA 日常·早" --script maa_daily.py --no-agent --deliver local --workdir ~/.hermes/state/maa/am
-hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py --no-agent --deliver local --workdir ~/.hermes/state/maa/pm
-```
-
-当时由 `maa_schedule.py` 对齐早晚场时间。当时在册：`3ba48fb85d0b`（活动作业监控）、`b2f15f13589f`（仓库对表）、`03d5e98ce8d4`（计划卡·早，**没有 workdir**，待 `hermes cron update` 补 `--workdir ~/.hermes/state/maa/am` 或重建；不改也能按小时兜底成 `am`）、`50cd1fb095f2`（日常早）、`4f48cf619d9f`（日常晚）。以 `hermes cron list` 为准。
+4. **旧 Hermes 模式已停用**：`deploy.py` 不带 `--standalone` 直接报错退出（#72），不再给 Hermes 打补丁或部署 `SKILL.md`。相关遗留函数留待减法收尾统一删除。
 
 ## 8. 不可破坏的不变量
 改任何代码前先读这张表。由 `tests/test_structure.py` 守着：每条的「落点」必须用反引号写明一个真实存在的测试（`test_*` 函数、`*Tests` 类或 `tests/test_*.py`），测试改名、删了却没改这里会红；白名单 `invariants.missing_tests` 只减不增，现已清零（§9「结构护栏」）。**编号固定**（代码、测试、GUI 和其他文档按编号引用），删掉的编号不复用。来由在 [incidents/](./incidents/README.md)，表里标「来由」的那一列。
@@ -781,8 +753,8 @@ python3 scripts/maa_daemon.py --once                  # 调度器只走一个 ti
   **脚本必须能被系统 3.9 加载**（`maa_copilot_morning.sh` 用 `/usr/bin/env python3`），运行时类型构造只限 `TypedDict`、`Literal`、`cast`。`tests/` 关掉`reportTypedDictNotRequiredAccess` / `reportOptionalSubscript` / `reportOptionalMemberAccess`。故意喂坏值写 `# pyright: ignore[reportArgumentType]  # 故意传坏值`；别处的 ignore 必须带规则名和原因。
 - **`except Exception`（BLE001）**：能说清会抛什么就只抓那几种（`OSError`、`subprocess.SubprocessError`、`ValueError`、`json.JSONDecodeError`、`RuntimeError`、`MaaToolsError`；MaaTools 操作用 `DEVICE_ERRORS`）。确实要兜住一切的只有三类，写 `except Exception as exc:  # noqa: BLE001 — (<类别>) <原因>`：(a) 进程顶层兜底 / 汇报路径；(b) 清理 / finally；(c) 尽力而为的辅助（watchdog、救场、截图、旁路信息）。拿不准归 (c)，别为过检查去收窄。`except Exception: pass` 不许出现（至少打一行日志）；`except BaseException` 一律不许。
 
-### 结构护栏（`tests/test_structure.py`）
-棘轮：现有违规登记在白名单 `tests/structure_baseline.json` 里，新违规让单测红。分析器 `tools/structure.py` 只读源码、不 import `scripts/`；规划和口径见 [PLAN_GUARDRAILS.md](./PLAN_GUARDRAILS.md)。
+### 结构护栏（`tests/test_structure.py` + `tests/test_repo_guardrails.py`）
+棘轮：现有违规登记在白名单 `tests/structure_baseline.json` 里，新违规让单测红。分析器 `tools/structure.py` 只读源码、不 import `scripts/`；其余机械护栏（跨端边界、`_isolation` 导入顺序、`BLE001` 原因、裸异常、活跃文档链接与 commit message 规则）在 `tests/test_repo_guardrails.py` 与 `tools/check_commit_msg.py`。
 
 - **依赖分 5 层**（L0 `maa_common` → L4 入口与服务，层表 `LAYERS`）：只能 import 同层或下层，函数里的延迟 import、`if TYPE_CHECKING:` 里的都算；全图不许有环；`scripts/` 的新模块不在层表里直接红。
 - **一个状态文件一个写入方**：直接调落盘原语（`atomic_write_*`、`write_text`、写模式的 `open` 等）的模块才算写入方，别的模块改调它的函数。认不出目标的写入点在 `writers.write_sites` 里声明写哪个文件（这是声明，可以加）。锁文件、按场次产物 `runs/<run_id>.*`、运维脚本豁免。
@@ -810,7 +782,7 @@ python3 tools/evidence_pack.py --home ~/.wados-maa 2026-11-28-am-080001 [--out <
 脱敏：`daemon/secrets.json`、`tls/`、配对二维码和配对文本、cloudflared 配置、`hg_token.txt` / `skland.json`、`daemon.json` 一律不收；JSON 里名字像密钥的字段（`token` / `secret` / `*_key` / `channel_id` 等）换成 `***已掩码***`（`depot.json` 的键是物品 id，例外）；所有文本再按已知密钥原文（从上述文件读出来，只在内存里比对）和常见形状（Bearer、PEM 私钥、Bark 地址、`token=`）清洗；打包前再查一遍，还有已知密钥原文就拒绝输出（返回 3）。
 
 ### CI（GitHub Actions）
-仓库根 `.github/workflows/tests.yml`：push 到 `main` 和 PR、且动了 `maa-remote/**` 才跑，`runs-on: macos-latest`。**unittest**：Python 3.11 / 3.12，每个版本runner HOME 和 `HOME="$(mktemp -d)"` 各跑一遍；**lint**：ruff + pyright（`pip install uv==<版本>`）。action 钉 commit SHA（行尾注释写 tag）。CI 上没有 PyYAML、Hermes venv、PlayCover、maa-cli：`needs_yaml` 的用例 skip，新用例不许因缺本机资源而红。本地模拟 CI：干净 HOME + `TZ=UTC`，discover 前把`_isolation.yaml_python` 换成 `lambda: None`，应是 `OK (skipped=10)`。推 `.github/workflows/` 要 token 带 `workflow` scope。
+仓库根 `.github/workflows/tests.yml`：`runs-on: macos-latest`，改动 `maa-remote/**`、`gui/MeoAsstMac/Remote/**`、`ios/WadosMAAiOS/**`、`shared/**` 或活跃文档时触发。**unittest**：Python 3.11 / 3.12，每个版本 runner HOME 和 `HOME="$(mktemp -d)"` 各跑一遍；**lint**：ruff + pyright + `tools/check_commit_msg.py`；**swift-shared**：`swift test --package-path shared`。action 钉 commit SHA（行尾注释写 tag）。CI 上没有 PyYAML、Hermes venv、PlayCover、maa-cli：`needs_yaml` 的用例 skip，新用例不许因缺本机资源而红。推 `.github/workflows/` 要 token 带 `workflow` scope。
 
 ## 10. 排障：症状 → 看哪里
 | 症状 | 先看 |
@@ -1034,7 +1006,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 - **更新只调 `upstream update`**。GUI 自己不跑 brew / git / 下载。
 
 ## 13. 守护进程与 HTTP API（iPhone App）
-`maa_daemon.py` 是唯一常驻进程，由 LaunchAgent `io.github.ffkiyo7.wados-maa.daemon` 经 `wados-maa-launcher` 拉起（`KeepAlive`）。配置在 `daemon/daemon.json`，密钥在 `daemon/secrets.json`（§6）。字段级契约见 [SPEC_DECOUPLE_AND_IOS.md §5](../../docs/SPEC_DECOUPLE_AND_IOS.md)，对不上时以 `maa_api.py` 为准。
+`maa_daemon.py` 是唯一常驻进程，由 LaunchAgent `io.github.ffkiyo7.wados-maa.daemon` 经 `wados-maa-launcher` 拉起（`KeepAlive`）。配置在 `daemon/daemon.json`，密钥在 `daemon/secrets.json`（§6）。接口以 `maa_api.py` 为准，速查见 §13.3。
 
 ### 13.1 调度器
 - 6 条任务、北京时间：`plan_card_am` / `daily_am` / `plan_card_pm` / `daily_pm`（场前 10 分钟和开跑时刻，跟 `session_schedule`）、`depot`（04:30，`depot_enabled`）、`activity_watch`（每 15 分钟整刻）。

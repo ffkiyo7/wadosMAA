@@ -1,4 +1,4 @@
-"""结构护栏（docs/PLAN_GUARDRAILS.md）：现状必须和 `tests/structure_baseline.json` 一致。
+"""结构护栏（docs/DEV_GUIDE.md §9）：现状必须和 `tests/structure_baseline.json` 一致。
 
 - 新增违规 → 红，报错写明哪一行、违反哪条、怎么改；修好了却没删白名单 → 红，报错给出改好的那一行。
 - 分析器在 `tools/structure.py`，只读源码，不 import `scripts/` 模块。

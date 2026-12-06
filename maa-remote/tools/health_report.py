@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读健康报告（docs/PLAN_GUARDRAILS.md §5）。在 `maa-remote/` 里跑：
+"""只读健康报告（docs/DEV_GUIDE.md §9）。在 `maa-remote/` 里跑：
 
     python3 tools/health_report.py [--home ~/.wados-maa] [--days 30] [--json]
 

@@ -1,4 +1,4 @@
-"""只读健康报告 `tools/health_report.py`（docs/PLAN_GUARDRAILS.md §5）的统计口径。
+"""只读健康报告 `tools/health_report.py`（docs/DEV_GUIDE.md §9）的统计口径。
 
 场次部分在临时目录里造 `runs/index.jsonl`；git 部分直接喂提交列表 / 历史，不起仓库。
 """

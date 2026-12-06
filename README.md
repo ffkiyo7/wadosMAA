@@ -9,6 +9,6 @@
 | `ios/` | iPhone App，经 HTTPS API 远程查看和操作 |
 | `shared/` | 两个 App 共用的 Swift 包 |
 
-开发、构建、部署见 [AGENTS.md](./AGENTS.md)；规划与进度见 [docs/specs/](./docs/specs/README.md)。
+开发、构建、部署见 [AGENTS.md](./AGENTS.md)；后端细节见 [maa-remote/docs/DEV_GUIDE.md](./maa-remote/docs/DEV_GUIDE.md)；当前状态与待办见 [HANDOFF.md](./HANDOFF.md)。
 
 许可证：`maa-remote/`、`ios/`、`shared/` 是 MIT（见各自的 `LICENSE`）；`gui/` 跟随上游 MAA 的 AGPL-3.0。
