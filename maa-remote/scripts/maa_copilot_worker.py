@@ -132,13 +132,34 @@ DEFAULT_RAID_SWITCH_TASK = maa_clearing.DEFAULT_RAID_SWITCH_TASK
 # **模板必须显式写**：MaaCore 的派生任务不继承 `template`，缺省按自己的任务名找
 # `CopilotSettleSkip.png`。2026-10-15 YW-4 的 asst.log 21 次 `templ not found`，
 # 跳过按钮一次都没匹配上，游戏停在剧情页，代理指挥没解锁。
+# 剧情页右上的「跳过」**按字认，不按图认**（2026-12-06 DS-1）：上游
+# `SkipThePreBattlePlot.png` 带 `maskRange` 比对，剧情背景一亮就掉分——DS-1 战后
+# 剧情是大片亮天空，位置认对了却只有 0.71（门槛 0.8），作业等结算等满 50 次报错。
+# 确认框是固定的暗底弹窗，仍用上游模板。
+PLOT_SKIP_ROI = [1096, 0, 182, 131]
+
+
+def plot_skip_task(next_tasks: list[str]) -> dict[str, Any]:
+    """认剧情页右上的「跳过」二字并点它；点完等 1 秒让确认框出来再认下一步。"""
+    return {
+        "algorithm": "OcrDetect", "text": ["跳过"], "roi": list(PLOT_SKIP_ROI),
+        "action": "ClickSelf", "postDelay": 1000,
+        "sub": [], "next": list(next_tasks), "onErrorNext": [], "exceededNext": [],
+    }
+
+
+# 抄作业本身那一趟（单份 `maa copilot`、多作业 `copilot-list`）：上游在等结算的
+# `Copilot@WaitUntilEndOfAction` 里顺手跳战后剧情，跳过链是隐式派生的
+# `Copilot@SkipThePreBattlePlot → Copilot@SkipThePreBattlePlotConfirm → 接着等结算`。
+# 这里显式写出第一环，换成按字认；其余照用上游。
+BATTLE_OVERLAY_TASKS = {
+    "Copilot@SkipThePreBattlePlot": plot_skip_task(
+        ["Copilot@SkipThePreBattlePlotConfirm", "Copilot@SkipThePreBattlePlot"]
+    ),
+}
 SETTLE_SKIP_TASK = "CopilotSettleSkip"
 SETTLE_OVERLAY_TASKS = {
-    SETTLE_SKIP_TASK: {
-        "baseTask": "SkipBattlePlot",
-        "template": "SkipThePreBattlePlot.png",
-        "next": ["CopilotSettleSkipConfirm"],
-    },
+    SETTLE_SKIP_TASK: plot_skip_task(["CopilotSettleSkipConfirm"]),
     "CopilotSettleSkipConfirm": {
         "baseTask": "SkipBattlePlotConfirm",
         "template": "SkipThePreBattlePlotConfirm.png",
@@ -1979,9 +2000,7 @@ def _story_overlay(code: str) -> dict[str, Any]:
             "algorithm": "OcrDetect", "text": ["开始剧情"], "roi": [880, 380, 200, 120],
             "action": "ClickSelf", "postDelay": 3000, "next": ["CopilotStorySkip"],
         },
-        "CopilotStorySkip": {"baseTask": "SkipBattlePlot",
-                             "template": "SkipThePreBattlePlot.png",
-                             "next": ["CopilotStorySkipConfirm", "CopilotStorySkip"]},
+        "CopilotStorySkip": plot_skip_task(["CopilotStorySkipConfirm", "CopilotStorySkip"]),
         "CopilotStorySkipConfirm": {"baseTask": "SkipBattlePlotConfirm",
                                     "template": "SkipThePreBattlePlotConfirm.png",
                                     "postDelay": 4000, "next": []},
@@ -2266,7 +2285,9 @@ def _run_copilot_list(
         if progress is not None
         else None
     )
-    with _isolated_config(env, {"copilot-list.toml": body}, no_battle=False) as list_env:
+    with _isolated_config(
+        env, {"copilot-list.toml": body}, overlay_tasks=BATTLE_OVERLAY_TASKS, no_battle=False
+    ) as list_env:
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"# {now_beijing().isoformat()} copilot-list "
                          + " ".join(maa_clearing.make_entry(str(e.get("stage")), str(e.get("mode")))
@@ -2509,9 +2530,13 @@ def _fight_one(
     # `maa copilot --help`：normal / raid / both。**三个降级开关（忽略练度要求 /
     # 吃理智药 / 用助战）一个都不许出现在这条 argv 上**（D12 / D13，不变量 #15）。
     # 它们连字面量都不许写进脚本，`CopilotDowngradeGuardTests` 全库 grep 守着。
-    command = [maa_bin, "copilot", uri, "--formation", "--batch", "-v", "--raid", mode]
+    # `--user-resource` 读临时目录里的 `BATTLE_OVERLAY_TASKS`（战后剧情按字认「跳过」）。
+    command = [maa_bin, "copilot", uri, "--formation", "--batch", "-v", "--raid", mode,
+               "--user-resource"]
     marker = f"# {now_beijing().isoformat()} copilot {stage} mode={mode} "
-    with log_path.open("a", encoding="utf-8") as handle:
+    with _isolated_config(
+        env, {}, overlay_tasks=BATTLE_OVERLAY_TASKS, no_battle=False
+    ) as fight_env, log_path.open("a", encoding="utf-8") as handle:
         handle.write(f"{marker}id={candidate.get('id')}\n")
         # **必须 flush 再把句柄交给子进程**（2026-09-09 线上缺陷）：不 flush 的话
         # 标记还躺在 Python 的缓冲区里，子进程直接往同一个 fd 写，输出先落盘、
@@ -2521,7 +2546,7 @@ def _fight_one(
         handle.flush()
         offset = os.fstat(handle.fileno()).st_size
         return_code, _taps = _run_copilot_with_watchdog(
-            config, command, handle, log_path, env,
+            config, command, handle, log_path, fight_env,
             game_watch=maa_playcover.GameExitWatch(config),
         )
     this_run = _log_since(log_path, offset)

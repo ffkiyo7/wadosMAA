@@ -895,14 +895,71 @@ class CopilotBatchExecutionTests(unittest.TestCase):
             log_path = Path(raw) / "copilot.log"
             log_path.write_text("", encoding="utf-8")
             outcome, _detail = worker._fight_one(
-                {"maa_bin": "/bin/maa"}, self._entry("SR-5", "raid"), {}, log_path
+                {"maa_bin": "/bin/maa"}, self._entry("SR-5", "raid"), {"MAA_CONFIG_DIR": str(log_path.parent)}, log_path
             )
         self.assertEqual(outcome, "won")
         self.assertEqual(
             commands[0],
             ["/bin/maa", "copilot", "maa://1", "--formation", "--batch", "-v",
-             "--raid", "raid"],
+             "--raid", "raid", "--user-resource"],
         )
+
+    def test_the_fight_reads_the_skip_by_text_from_an_isolated_config(self) -> None:
+        """12-06 DS-1：战后剧情背景一亮，上游「跳过」模板只有 0.71 分，等结算等满 50 次报错。
+        单份作业那一趟要带上按字认「跳过」的覆盖，且只写临时目录（不变量 #37）。"""
+        import maa_copilot_worker as worker
+
+        seen: dict[str, Any] = {}
+
+        def watchdog(_config, command, handle, _log_path, env, **_kwargs):
+            tasks = json.loads(
+                (Path(env["MAA_CONFIG_DIR"]) / "resource" / "tasks" / "tasks.json").read_text("utf-8")
+            )
+            seen.update(command=command, env=env, tasks=tasks)
+            handle.write("Copilot Completed\n")
+            return 0, 0
+
+        with tempfile.TemporaryDirectory() as raw, \
+             patch.object(worker, "_prepare_op_file", return_value=("maa://1", False)), \
+             patch.object(worker, "_run_copilot_with_watchdog", side_effect=watchdog):
+            log_path = Path(raw) / "copilot.log"
+            log_path.write_text("", encoding="utf-8")
+            outcome, _detail = worker._fight_one(
+                {"maa_bin": "/bin/maa"}, self._entry("DS-1", stage_id="act56side_01"), {"MAA_CONFIG_DIR": raw}, log_path,
+                navigate=False,
+            )
+        self.assertEqual(outcome, "won")
+        self.assertNotEqual(seen["env"]["MAA_CONFIG_DIR"], raw)
+        skip = seen["tasks"]["Copilot@SkipThePreBattlePlot"]
+        self.assertEqual((skip["algorithm"], skip["text"]), ("OcrDetect", ["跳过"]))
+        self.assertEqual(skip["next"][0], "Copilot@SkipThePreBattlePlotConfirm")
+        # 真打的这一趟不能挡掉开打。
+        self.assertNotIn("FightBegin", seen["tasks"])
+
+    def test_the_job_list_reads_the_skip_by_text_too(self) -> None:
+        """12-06 DS-1 就是作业集（`copilot-list`）那一趟卡在战后剧情上的。"""
+        import maa_copilot_worker as worker
+
+        seen: dict[str, Any] = {}
+
+        def watchdog(_config, command, _handle, _log_path, env, **_kwargs):
+            seen["command"] = command
+            seen["tasks"] = json.loads(
+                (Path(env["MAA_CONFIG_DIR"]) / "resource" / "tasks" / "tasks.json").read_text("utf-8")
+            )
+            return 0, 0
+
+        with tempfile.TemporaryDirectory() as raw, \
+             patch.object(worker, "_run_copilot_with_watchdog", side_effect=watchdog):
+            log_path = Path(raw) / "copilot.log"
+            log_path.write_text("", encoding="utf-8")
+            worker._run_copilot_list(
+                {"maa_bin": "/bin/maa"}, {"MAA_CONFIG_DIR": raw}, log_path,
+                [(self._entry("DS-1", stage_id="act56side_01"), Path(raw) / "a.json")],
+            )
+        self.assertIn("--user-resource", seen["command"])
+        self.assertEqual(seen["tasks"]["Copilot@SkipThePreBattlePlot"]["text"], ["跳过"])
+        self.assertNotIn("FightBegin", seen["tasks"])
 
     def test_an_earlier_run_in_the_same_log_cannot_fake_a_win(self) -> None:
         # 日志是追加的：上一趟的 `Copilot Completed` 不能把这一趟算成通关。
@@ -915,7 +972,7 @@ class CopilotBatchExecutionTests(unittest.TestCase):
             log_path = Path(raw) / "copilot.log"
             log_path.write_text("Copilot Completed\n", encoding="utf-8")
             outcome, detail = worker._fight_one(
-                {"maa_bin": "/bin/maa"}, self._entry("SR-5"), {}, log_path
+                {"maa_bin": "/bin/maa"}, self._entry("SR-5"), {"MAA_CONFIG_DIR": str(log_path.parent)}, log_path
             )
         self.assertEqual(outcome, "unknown", detail)
 
@@ -978,7 +1035,7 @@ class CopilotLogMarkerTests(unittest.TestCase):
                 {"maa_bin": "/bin/maa"},
                 {"stage": "SR-5", "stage_id": "act54side_05", "mode": "normal",
                  "candidate": {"id": 101751}},
-                {},
+                {"MAA_CONFIG_DIR": str(log_path.parent)},
                 log_path,
             )
 
@@ -1008,7 +1065,7 @@ class CopilotLogMarkerTests(unittest.TestCase):
                     {"maa_bin": "/bin/maa"},
                     {"stage": "SR-5", "stage_id": "act54side_05", "mode": "normal",
                      "candidate": {"id": 1}},
-                    {}, log_path,
+                    {"MAA_CONFIG_DIR": str(log_path.parent)}, log_path,
                 )
         self.assertEqual(outcome, "unknown", detail)
 
@@ -1131,12 +1188,13 @@ class CopilotSettleTests(unittest.TestCase):
         `EndOfPlot` 永远等不到，白等 20 轮才 Error。派生一份把 `next` 清空，只写临时目录。"""
         result = self._settle("[跳过剧情] Completed\n")
         tasks = result.overlays["tasks.json"]
-        self.assertEqual(tasks["CopilotSettleSkip"]["baseTask"], "SkipBattlePlot")
+        # 「跳过」按字认（12-06 DS-1：亮背景下上游模板认不出），确认框仍派生自上游。
+        self.assertEqual(tasks["CopilotSettleSkip"]["algorithm"], "OcrDetect")
+        self.assertEqual(tasks["CopilotSettleSkip"]["text"], ["跳过"])
         self.assertEqual(tasks["CopilotSettleSkip"]["next"], ["CopilotSettleSkipConfirm"])
         self.assertEqual(tasks["CopilotSettleSkipConfirm"]["baseTask"], "SkipBattlePlotConfirm")
         self.assertEqual(tasks["CopilotSettleSkipConfirm"]["next"], [])
         # 派生任务不继承 `template`（10-15 YW-4：`templ not found CopilotSettleSkip.png`）。
-        self.assertEqual(tasks["CopilotSettleSkip"]["template"], "SkipThePreBattlePlot.png")
         self.assertEqual(
             tasks["CopilotSettleSkipConfirm"]["template"], "SkipThePreBattlePlotConfirm.png"
         )
