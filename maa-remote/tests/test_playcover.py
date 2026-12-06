@@ -1029,6 +1029,40 @@ class CopilotScreenTests(unittest.TestCase):
         self.assertEqual(taps, [(1254, 717)])
         self.assertIn("tap 1254,717", logged)
 
+    # 2026-12-06 DS-2 真机 ocrbox 原样输出（1920×1080 MaaTools 截图）。
+    GAME = {"source": "maatools", "width": 1920, "height": 1080, "top": 0}
+    STORY = "自动 OFF 跳过▶\t[1534,61,304,42]\n那晚，年轻的造梦师做了一个梦。\t[567,943,1080,47]\n"
+    DIALOG = (
+        "自动 OFF\t[1534,61,150,42]\n跳过▶\t[1719,60,122,39]\n"
+        "《星星不愿入睡》 DS-2 藏宝屋 行动前\t[616,359,711,55]\n"
+        "X\t[706,678,41,36]\n是否跳过剧情？\t[845,669,245,53]\n"
+    )
+
+    def test_the_watchdog_skips_a_story_page_by_text(self) -> None:
+        """12-06：上游「跳过」模板和游戏字体对不上（恒 0.71 分），DS-1 战后、DS-2 战前都卡在剧情页。"""
+        import maa_copilot_worker as worker
+
+        note, x, y, _pause = worker._watchdog_target(self.STORY, self.GAME) or ("", 0, 0, 0)
+        self.assertEqual(note, "剧情页，点跳过")
+        # 「跳过」二字在 1720~1800、y 60~100。
+        self.assertTrue(1720 <= x <= 1800 and 60 <= y <= 100, (x, y))
+
+    def test_the_confirm_dialog_wins_over_the_dimmed_skip_button(self) -> None:
+        import maa_copilot_worker as worker
+
+        note, x, y, _pause = worker._watchdog_target(self.DIALOG, self.GAME) or ("", 0, 0, 0)
+        self.assertEqual(note, "剧情跳过确认框，点 ✓")
+        # ✓ 中心 (1197,694)，圈半径约 28。
+        self.assertLess(abs(x - 1197), 20)
+        self.assertLess(abs(y - 694), 20)
+
+    def test_a_skip_word_without_the_story_bar_is_left_alone(self) -> None:
+        import maa_copilot_worker as worker
+
+        self.assertIsNone(worker._watchdog_target("跳过\t[1719,60,122,39]\n", self.GAME))
+        self.assertIsNone(worker._watchdog_target("自动 OFF 跳过▶\t[600,500,304,42]\n", self.GAME))
+        self.assertIsNone(worker._watchdog_target("", self.GAME))
+
 
 if __name__ == "__main__":
     unittest.main()

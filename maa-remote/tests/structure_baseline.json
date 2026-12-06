@@ -99,7 +99,7 @@
       "maa_copilot_worker._batch_run_locked": {"complexity": 58, "lines": 297},
       "maa_copilot_worker._plan_search_entries": {"complexity": 18, "lines": 50},
       "maa_copilot_worker._run_activity_round": {"complexity": 63, "lines": 174},
-      "maa_copilot_worker._run_copilot_with_watchdog": {"complexity": 33, "lines": 141},
+      "maa_copilot_worker._run_copilot_with_watchdog": {"complexity": 30, "lines": 128},
       "maa_copilot_worker.cmd_search": {"complexity": 21, "lines": 109},
       "maa_daemon.run_forever": {"complexity": 32, "lines": 136},
       "maa_daily.RunProgressFile._compute": {"complexity": 43, "lines": 65},

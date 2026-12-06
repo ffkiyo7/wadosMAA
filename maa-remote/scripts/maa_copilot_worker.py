@@ -132,11 +132,16 @@ DEFAULT_RAID_SWITCH_TASK = maa_clearing.DEFAULT_RAID_SWITCH_TASK
 # **模板必须显式写**：MaaCore 的派生任务不继承 `template`，缺省按自己的任务名找
 # `CopilotSettleSkip.png`。2026-10-15 YW-4 的 asst.log 21 次 `templ not found`，
 # 跳过按钮一次都没匹配上，游戏停在剧情页，代理指挥没解锁。
-# 剧情页右上的「跳过」**按字认，不按图认**（2026-12-06 DS-1）：上游
-# `SkipThePreBattlePlot.png` 带 `maskRange` 比对，剧情背景一亮就掉分——DS-1 战后
-# 剧情是大片亮天空，位置认对了却只有 0.71（门槛 0.8），作业等结算等满 50 次报错。
-# 确认框是固定的暗底弹窗，仍用上游模板。
+# 剧情页的「跳过」和确认框**按字认，不按图认**（2026-12-06）：上游
+# `SkipThePreBattlePlot.png` 的字体和游戏现在的「跳过▶」对不上，不论背景亮暗都只有
+# 0.71 分（门槛 0.8；11-23 起 asst.log 里一直是这个分）。确认框是「✗ 是否跳过剧情？ ✓」，
+# 认问句再把点击挪到右边的 ✓（`rectMove`，12-06 DS-2 实测问句 [845,669,245,53]、
+# ✓ 中心 (1197,694)，1920×1080；下面的 ROI / 偏移是 MaaCore 的 1280×720）。
+# 抄作业那一趟 MaaCore 开打前用 `Matcher` 只认模板、改不成认字，那里交给看门狗
+# （`_watchdog_target()`）；这两条用在我们自己跑的收尾和剧情关。
 PLOT_SKIP_ROI = [1096, 0, 182, 131]
+PLOT_CONFIRM_ROI = [440, 400, 400, 120]
+PLOT_CONFIRM_MOVE = [215, -3, 40, 40]
 
 
 def plot_skip_task(next_tasks: list[str]) -> dict[str, Any]:
@@ -148,23 +153,19 @@ def plot_skip_task(next_tasks: list[str]) -> dict[str, Any]:
     }
 
 
-# 抄作业本身那一趟（单份 `maa copilot`、多作业 `copilot-list`）：上游在等结算的
-# `Copilot@WaitUntilEndOfAction` 里顺手跳战后剧情，跳过链是隐式派生的
-# `Copilot@SkipThePreBattlePlot → Copilot@SkipThePreBattlePlotConfirm → 接着等结算`。
-# 这里显式写出第一环，换成按字认；其余照用上游。
-BATTLE_OVERLAY_TASKS = {
-    "Copilot@SkipThePreBattlePlot": plot_skip_task(
-        ["Copilot@SkipThePreBattlePlotConfirm", "Copilot@SkipThePreBattlePlot"]
-    ),
-}
+def plot_confirm_task(next_tasks: list[str], post_delay: int = 1000) -> dict[str, Any]:
+    """认确认框的「是否跳过剧情」，点它右边的 ✓。"""
+    return {
+        "algorithm": "OcrDetect", "text": ["是否跳过剧情"], "roi": list(PLOT_CONFIRM_ROI),
+        "action": "ClickSelf", "rectMove": list(PLOT_CONFIRM_MOVE), "postDelay": post_delay,
+        "sub": [], "next": list(next_tasks), "onErrorNext": [], "exceededNext": [],
+    }
+
+
 SETTLE_SKIP_TASK = "CopilotSettleSkip"
 SETTLE_OVERLAY_TASKS = {
     SETTLE_SKIP_TASK: plot_skip_task(["CopilotSettleSkipConfirm"]),
-    "CopilotSettleSkipConfirm": {
-        "baseTask": "SkipBattlePlotConfirm",
-        "template": "SkipThePreBattlePlotConfirm.png",
-        "next": [],
-    },
+    "CopilotSettleSkipConfirm": plot_confirm_task([]),
 }
 # 赢了但收尾失败（多半还停在战后剧情）：代理指挥没解锁，不能记成通关。
 UNSETTLED_NOTICE = "战斗已胜利，但战后剧情未跳过，代理指挥未解锁，不记通关、下轮重抄"
@@ -194,6 +195,75 @@ RAID_DISABLED_NOTICE = (
 POPUP_MARK = "确认要接管作战"
 POPUP_CONFIRM_X_OFFSET = 130
 POPUP_CONFIRM_Y_OFFSET = 171
+# 剧情页（2026-12-06 DS-1 战后、DS-2 战前）：MaaCore 认「跳过」的模板和游戏字体对不上
+# （见 `PLOT_SKIP_ROI` 上方），抄作业时由看门狗按字点。右上一条「自动 OFF 跳过▶」，
+# 「跳过」在这条右缘往左约 70px；确认框问句「是否跳过剧情？」右缘往右约 107px 是 ✓。
+# 1920×1080 游戏坐标，12-06 DS-2 实测：条 [1534,61,304,42]（或拆成「自动 OFF」
+# [1534,61,150,42] + 「跳过▶」[1719,60,122,39]），问句 [845,669,245,53]，✓ 中心 (1197,694)。
+PLOT_SKIP_MARK = "跳过"
+PLOT_BAR_MARK = "自动"
+PLOT_BAR_MAX_Y = 150
+PLOT_BAR_MIN_X = 1400
+PLOT_SKIP_X_OFFSET = -70
+PLOT_CONFIRM_MARK = "是否跳过剧情"
+PLOT_CONFIRM_X_OFFSET = 107
+OCR_LINE = re.compile(r"^(.*)\t\[(\d+),(\d+),(\d+),(\d+)\]\s*$")
+
+
+def _ocr_lines(stdout: str) -> list[tuple[str, int, int, int, int]]:
+    """`ocrbox` 的输出：每行「文字\t[x,y,w,h]」，截图像素。"""
+    lines = []
+    for raw in stdout.splitlines():
+        match = OCR_LINE.match(raw)
+        if match:
+            text, *box = match.groups()
+            x, y, w, h = (int(part) for part in box)
+            lines.append((text, x, y, w, h))
+    return lines
+
+
+def _watchdog_target(
+    stdout: str, geometry: dict[str, Any]
+) -> tuple[str, float, float, float] | None:
+    """看门狗这一拍要点哪：`(说明, x, y, 点完歇几秒)`，1920×1080 游戏坐标；没事返回 None。
+
+    顺序：接管弹窗 → 剧情确认框 → 剧情页右上「跳过」（确认框开着时「跳过▶」还认得出，
+    所以确认框必须先认）。剧情页要同时看到右上的「自动」和「跳过」，战斗画面里没有这两个字。
+    """
+    lines = []
+    for text, x, y, w, h in _ocr_lines(stdout):
+        # ocrbox 给的是截图像素；偏移量是 1920×1080 游戏坐标，先换算再加。
+        left, top = maa_playcover.image_to_base(geometry, x, y)
+        right, bottom = maa_playcover.image_to_base(geometry, x + w, y + h)
+        lines.append((text, left, top, right, bottom))
+    for text, _left, _top, right, bottom in lines:
+        if POPUP_MARK in text:
+            return ("检测到接管弹窗，点击确认",
+                    right + POPUP_CONFIRM_X_OFFSET, bottom + POPUP_CONFIRM_Y_OFFSET, 4)
+    for text, _left, top, right, bottom in lines:
+        if PLOT_CONFIRM_MARK in text:
+            return "剧情跳过确认框，点 ✓", right + PLOT_CONFIRM_X_OFFSET, (top + bottom) / 2, 2
+    top_right = [line for line in lines if line[2] < PLOT_BAR_MAX_Y and line[1] > PLOT_BAR_MIN_X]
+    if not any(PLOT_BAR_MARK in line[0] for line in top_right):
+        return None
+    for text, _left, top, right, bottom in top_right:
+        if PLOT_SKIP_MARK in text:
+            return "剧情页，点跳过", right + PLOT_SKIP_X_OFFSET, (top + bottom) / 2, 2
+    return None
+
+
+def _watchdog_tap(config: Config, target: tuple[str, float, float, float]) -> tuple[int, str]:
+    """看门狗点一下：返回 `(点成了几下 0/1, 要记进日志的一行)`。点击失败等下一拍再认。"""
+    note, x, y, _pause = target
+    tap_x, tap_y = round(x), round(y)
+    try:
+        maa_playcover.tap(config, tap_x, tap_y)
+    except Exception as exc:  # noqa: BLE001 — (c) watchdog 点击尽力而为，失败等下一拍
+        print(f"watchdog tap failed: {type(exc).__name__}: {exc}", flush=True)
+        return 0, f"# watchdog: {note} (tap {tap_x},{tap_y} 失败)\n"
+    return 1, f"# watchdog: {note} (tap {tap_x},{tap_y})\n"
+
+
 # 打一关时隔多久查一次游戏进程（#68），和日常 `PROGRESS_INTERVAL_SECONDS` 一样。
 GAME_EXIT_CHECK_SECONDS = 5
 GAME_EXITED_STOP = f"{GAME_EXITED_NOTE}，这一轮停下"
@@ -620,27 +690,14 @@ def _run_copilot_with_watchdog(
                 )
             except Exception:  # noqa: BLE001 — (c) watchdog 读屏尽力而为，失败等下一拍
                 continue
-            if POPUP_MARK not in result.stdout:
+            target = _watchdog_target(result.stdout, geometry)
+            if target is None:
                 continue
-            match = re.search(
-                rf"{re.escape(POPUP_MARK)}[^\t]*\t\[(\d+),(\d+),(\d+),(\d+)\]",
-                result.stdout,
-            )
-            if not match:
-                continue
-            x, y, w, h = (int(part) for part in match.groups())
-            # ocrbox 给的是截图像素；偏移量是 1920×1080 游戏坐标，先换算再加。
-            right, bottom = maa_playcover.image_to_base(geometry, x + w, y + h)
-            tap_x = round(right + POPUP_CONFIRM_X_OFFSET)
-            tap_y = round(bottom + POPUP_CONFIRM_Y_OFFSET)
-            try:
-                maa_playcover.tap(config, tap_x, tap_y)
-                taps += 1
-            except Exception as exc:  # noqa: BLE001 — (c) watchdog 点击尽力而为，失败等下一拍
-                print(f"watchdog tap failed: {type(exc).__name__}: {exc}", flush=True)
+            tapped, line = _watchdog_tap(config, target)
+            taps += tapped
             with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(f"# watchdog: 检测到接管弹窗，点击确认 (tap {tap_x},{tap_y})\n")
-            time.sleep(4)
+                handle.write(line)
+            time.sleep(target[3])
     except KeyboardInterrupt:
         # `run cancel`（#64）：SIGINT 只发给 worker，maa copilot 子进程要自己收掉。
         if proc.poll() is None:
@@ -2001,9 +2058,7 @@ def _story_overlay(code: str) -> dict[str, Any]:
             "action": "ClickSelf", "postDelay": 3000, "next": ["CopilotStorySkip"],
         },
         "CopilotStorySkip": plot_skip_task(["CopilotStorySkipConfirm", "CopilotStorySkip"]),
-        "CopilotStorySkipConfirm": {"baseTask": "SkipBattlePlotConfirm",
-                                    "template": "SkipThePreBattlePlotConfirm.png",
-                                    "postDelay": 4000, "next": []},
+        "CopilotStorySkipConfirm": plot_confirm_task([], post_delay=4000),
     }
 
 
@@ -2285,9 +2340,7 @@ def _run_copilot_list(
         if progress is not None
         else None
     )
-    with _isolated_config(
-        env, {"copilot-list.toml": body}, overlay_tasks=BATTLE_OVERLAY_TASKS, no_battle=False
-    ) as list_env:
+    with _isolated_config(env, {"copilot-list.toml": body}, no_battle=False) as list_env:
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"# {now_beijing().isoformat()} copilot-list "
                          + " ".join(maa_clearing.make_entry(str(e.get("stage")), str(e.get("mode")))
@@ -2530,13 +2583,9 @@ def _fight_one(
     # `maa copilot --help`：normal / raid / both。**三个降级开关（忽略练度要求 /
     # 吃理智药 / 用助战）一个都不许出现在这条 argv 上**（D12 / D13，不变量 #15）。
     # 它们连字面量都不许写进脚本，`CopilotDowngradeGuardTests` 全库 grep 守着。
-    # `--user-resource` 读临时目录里的 `BATTLE_OVERLAY_TASKS`（战后剧情按字认「跳过」）。
-    command = [maa_bin, "copilot", uri, "--formation", "--batch", "-v", "--raid", mode,
-               "--user-resource"]
+    command = [maa_bin, "copilot", uri, "--formation", "--batch", "-v", "--raid", mode]
     marker = f"# {now_beijing().isoformat()} copilot {stage} mode={mode} "
-    with _isolated_config(
-        env, {}, overlay_tasks=BATTLE_OVERLAY_TASKS, no_battle=False
-    ) as fight_env, log_path.open("a", encoding="utf-8") as handle:
+    with log_path.open("a", encoding="utf-8") as handle:
         handle.write(f"{marker}id={candidate.get('id')}\n")
         # **必须 flush 再把句柄交给子进程**（2026-09-09 线上缺陷）：不 flush 的话
         # 标记还躺在 Python 的缓冲区里，子进程直接往同一个 fd 写，输出先落盘、
@@ -2546,7 +2595,7 @@ def _fight_one(
         handle.flush()
         offset = os.fstat(handle.fileno()).st_size
         return_code, _taps = _run_copilot_with_watchdog(
-            config, command, handle, log_path, fight_env,
+            config, command, handle, log_path, env,
             game_watch=maa_playcover.GameExitWatch(config),
         )
     this_run = _log_since(log_path, offset)

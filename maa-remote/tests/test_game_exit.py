@@ -421,7 +421,7 @@ class CopilotGameExitTests(unittest.TestCase):
             outcome, detail = worker._fight_one(
                 cast(maa_common.Config, {"maa_bin": "/bin/maa"}),
                 {"stage": "SR-5", "stage_id": "act54side_05", "mode": "normal", "candidate": {"id": 1}},
-                {"MAA_CONFIG_DIR": str(log_path.parent)},
+                {},
                 log_path,
             )
         self.assertEqual(outcome, "exited")
