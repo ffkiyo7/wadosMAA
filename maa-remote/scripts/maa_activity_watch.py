@@ -525,7 +525,7 @@ def _launch_text(config: Config, key: str, at: datetime) -> tuple[str, list[str]
         f"商店兑换到 {adaptation['reward_end']:%m-%d %H:%M}。",
         f"MAA 已支持 {len(supported)}/{len(adaptation['codes'])} 关。"
         if supported
-        else "MAA 还没适配这期的关，适配后再通知你。",
+        else "这期的关还不能自动前往，可以在 App 里手动抄作业；能自动前往了再通知你。",
     ]
     return "\n".join(lines), supported
 
@@ -581,7 +581,7 @@ def _adaptation_push(
         if not left
         else f"✅ MAA 新支持「{adaptation['name']}」{len(new)} 关"
     )
-    body = f"新支持：{_codes_text(new)}。" + (f"\n还没适配：{_codes_text(left)}。" if left else "")
+    body = f"新支持：{_codes_text(new)}。" + (f"\n还要手动抄：{_codes_text(left)}。" if left else "")
     _notify(config, title, body + "\n自己打完一遍后，剩下的可以交给 MAA 抄作业。", 0x57F287)
 
 
