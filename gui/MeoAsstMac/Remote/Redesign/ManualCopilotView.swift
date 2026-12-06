@@ -26,6 +26,10 @@ struct ManualCopilotView: View {
     @State private var working = false
     @State private var dispatchedToken: String?
     @State private var message: (ok: Bool, text: String)?
+    /// 派出去还没开打的那一轮；开打了就交给顶部状态条（停也在那儿停）。
+    private var pendingToken: String? {
+        dispatchedToken.flatMap { store.copilotStarted($0) ? nil : $0 }
+    }
 
     var body: some View {
         ScrollView {
@@ -72,7 +76,7 @@ struct ManualCopilotView: View {
                 .buttonStyle(WMButtonStyle())
                 .help("按当期活动找作业集，练度能打的关多的排前面")
         }
-        .disabled(store.readOnly || dispatchedToken != nil)
+        .disabled(store.readOnly || pendingToken != nil)
     }
 
     // MARK: 作业
@@ -116,7 +120,7 @@ struct ManualCopilotView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(dispatchedToken != nil)
+                .disabled(pendingToken != nil)
             }
         }
     }
@@ -163,7 +167,7 @@ struct ManualCopilotView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!list || !job.usable || dispatchedToken != nil)
+        .disabled(!list || !job.usable || pendingToken != nil)
     }
 
     private func jobDetail(_ job: CopilotManualJob) -> some View {
@@ -229,7 +233,7 @@ struct ManualCopilotView: View {
             if !blocker.isEmpty {
                 Text(blocker).font(.system(size: 11.5)).foregroundStyle(WM.game).padding(.top, 8)
             }
-            if let token = dispatchedToken {
+            if let token = pendingToken {
                 Button("取消这次抄作业") { Task { await cancel(token) } }
                     .buttonStyle(WMButtonStyle(kind: .danger))
                     .padding(.top, 12)
@@ -246,7 +250,7 @@ struct ManualCopilotView: View {
                     ok: "开打"
                 ) { Task { await start() } }
             }
-            .disabled(working || jobs.isEmpty || dispatchedToken != nil || store.readOnly)
+            .disabled(working || jobs.isEmpty || pendingToken != nil || store.readOnly)
             .padding(.top, 14)
         }
         .padding(16)

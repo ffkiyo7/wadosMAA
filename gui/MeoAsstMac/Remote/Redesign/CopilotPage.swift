@@ -16,6 +16,14 @@ enum CopilotMode: String {
     case auto, manual
 }
 
+extension RemoteStore {
+    /// 这一轮抄作业已经开打过（`last_run.json` 的 phase 是 `copilot-<token>`，跑着或已结束都算）。
+    /// 开打之后 `copilot cancel` 就取消不了了，页面上的「取消这次抄作业」该收起来。
+    func copilotStarted(_ token: String) -> Bool {
+        lastRun["phase"]?.string == "copilot-\(token)"
+    }
+}
+
 struct CopilotPage: View {
     @Environment(RunData.self) private var data
     @AppStorage("CopilotPageMode") private var mode = CopilotMode.auto
@@ -60,6 +68,10 @@ struct AutoCopilotView: View {
     @State private var chosen: Int?
     @State private var dispatchedToken: String?
     @State private var searching = false
+    /// 派出去还没开打的那一轮；开打了就交给顶部状态条（停也在那儿停）。
+    private var pendingToken: String? {
+        dispatchedToken.flatMap { store.copilotStarted($0) ? nil : $0 }
+    }
     /// 正在搜的那次；换关、点「我打过了」、离开页面都会取消它（连带结束 `copilot preview` 子进程）。
     @State private var searchTask: Task<Void, Never>?
     /// 每次开搜加一，回来的结果对不上就丢掉。
@@ -225,7 +237,7 @@ struct AutoCopilotView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!candidate.perfect || dispatchedToken != nil)
+        .disabled(!candidate.perfect || pendingToken != nil)
         .help(candidate.perfect ? "练度够，可以选" : "练度不够，不能选")
     }
 
@@ -267,7 +279,7 @@ struct AutoCopilotView: View {
             if !blocker.isEmpty {
                 Text("现在不能开打：\(blocker)").font(.system(size: 11.5)).foregroundStyle(WM.game).padding(.bottom, 8)
             }
-            if let token = dispatchedToken {
+            if let token = pendingToken {
                 Button("取消这次抄作业") { Task { await run(["copilot", "cancel", token]) } }
                     .buttonStyle(WMButtonStyle(kind: .danger))
                     .padding(.bottom, 8)
@@ -284,7 +296,7 @@ struct AutoCopilotView: View {
                     ok: "开打"
                 ) { Task { await go() } }
             }
-            .disabled(working || pick == nil || preview == nil || dispatchedToken != nil || !blocker.isEmpty)
+            .disabled(working || pick == nil || preview == nil || pendingToken != nil || !blocker.isEmpty)
             if let row = selectedRow {
                 HStack(spacing: 8) {
                     if row.status != "cleared" {
