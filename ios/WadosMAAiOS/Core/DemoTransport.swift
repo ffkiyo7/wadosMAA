@@ -188,6 +188,11 @@ actor DemoTransport: BackendTransport {
             try await Task.sleep(for: .milliseconds(1400))
             return previewReceipt(stage: body?["stage"] as? String ?? "TL-10")
         }
+        if path == "/api/v1/copilot/manual/parse" || path == "/api/v1/copilot/manual/match" {
+            try await Task.sleep(for: .milliseconds(1200))
+            let code = body?["code"] as? String ?? ""
+            return manualReceipt(single: path.hasSuffix("parse") && code.range(of: #"s\d+$"#, options: .regularExpression) == nil)
+        }
         try await Task.sleep(for: .milliseconds(350))
         if method == .delete {
             return ok("preview_canceled", "已取消")
@@ -215,6 +220,7 @@ actor DemoTransport: BackendTransport {
             return ok("auto_set", copilotPaused ? "自动抄作业已暂停" : "自动抄作业已打开")
         case "/api/v1/copilot/mark": return markStage(body)
         case "/api/v1/copilot/go": return startCopilot()
+        case "/api/v1/copilot/manual/start": return startCopilot()
         case "/api/v1/schedule": return setSchedule(body)
         case "/api/v1/defaults": return setDefaults(body)
         case "/api/v1/config": return setConfig(body)
@@ -708,6 +714,46 @@ actor DemoTransport: BackendTransport {
             ] as [String: Any]
         }
         return object
+    }
+
+    /// 手动抄作业：`single` 给一份作业，否则给两张作业表。
+    private func manualReceipt(single: Bool) -> RemoteReceipt {
+        func job(_ id: Int, _ stage: String, _ title: String, raid: Bool = false, gaps: [String] = [], cleared: Bool = false)
+            -> [String: Any]
+        {
+            [
+                "id": id, "title": title, "uploader": "演示", "stage": stage, "stage_id": "demo_\(stage)",
+                "modes": raid ? ["normal", "raid"] : ["normal"], "gaps": gaps, "soft_gaps": [String](),
+                "perfect": gaps.isEmpty, "views": 3000 + id * 7, "problem": "", "cleared": cleared,
+            ]
+        }
+        let full: [[String: Any]] = [
+            job(11, "TL-1", "低配三人"), job(12, "TL-2", "挂机过", cleared: true), job(13, "TL-3", "稳过", raid: true),
+            job(14, "TL-4", "单核", gaps: ["银灰 精二"]), job(15, "TL-5", "四人"),
+        ]
+        let options: [[String: Any]] = single
+            ? [[
+                "key": "c13", "kind": "single", "title": "稳过", "set": NSNull(),
+                "screen": "关卡详情页（右下角有「开始行动」）", "jobs": [job(13, "TL-3", "稳过", raid: true)], "selected": [13],
+            ]]
+            : [
+                [
+                    "key": "s501", "kind": "list", "title": "本期全关低配",
+                    "set": ["id": 501, "name": "本期全关低配", "creator": "演示", "description": ""],
+                    "screen": "能看到这些关卡名的活动地图", "jobs": full, "selected": [11, 13, 15],
+                ],
+                [
+                    "key": "s502", "kind": "list", "title": "前三关挂机",
+                    "set": ["id": 502, "name": "前三关挂机", "creator": "演示", "description": ""],
+                    "screen": "能看到这些关卡名的活动地图", "jobs": Array(full.prefix(3)), "selected": [11, 13],
+                ],
+            ]
+        let object: [String: Any] = [
+            "token": "0123456789ab", "expires_at": iso(Date().addingTimeInterval(1800)), "options": options,
+            "notes": [String](), "blocker": "",
+        ]
+        let data = try? JSONSerialization.data(withJSONObject: object)
+        return RemoteReceipt(ok: true, code: single ? "manual_parsed" : "manual_matched", message: "", detail: nil, data: data)
     }
 
     private func previewReceipt(stage: String) -> RemoteReceipt {

@@ -2,7 +2,7 @@
 //  Shell.swift
 //  Wado's MAA
 //
-//  重设计的窗口外壳：边栏（今天 / 日常 / 自动抄作业 / 设置，按一场日常从头到尾的顺序）、
+//  重设计的窗口外壳：边栏（今天 / 日常 / 抄作业 / 设置，按一场日常从头到尾的顺序）、
 //  顶部状态条（一个胶囊：空闲或运行中 + 做到哪，点开看详情；「日志」按钮）、右侧日志检查器（「本场」卡片 +
 //  本场 / App 两段）、会连游戏的统一确认框（系统 `.confirmationDialog`）。
 //
@@ -19,7 +19,7 @@ enum WMPage: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .today: "今天"
         case .daily: "日常"
-        case .copilot: "自动抄作业"
+        case .copilot: "抄作业"
         case .settings: "设置"
         }
     }
@@ -37,7 +37,7 @@ enum WMPage: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .today: "手动日常、今天的早晚场和状态"
         case .daily: "早晚场时间、要做的事、刷什么"
-        case .copilot: "选关、挑作业、开打"
+        case .copilot: "自动找关开打，或粘贴作业代码手动开打"
         case .settings: "外观、账号、游戏与设备"
         }
     }

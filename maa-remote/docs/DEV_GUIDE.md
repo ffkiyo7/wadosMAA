@@ -425,6 +425,18 @@ D11。判据只有一条：**估算理智 < 默认关的 `apCost` → `plan["far
 ## 5.7 链路五：肉鸽（已移除）
 2026-11-06 起 maa-remote 的肉鸽整套删除（K16）：`maa_roguelike.py`、worker、`roguelike *` 命令、Discord 肉鸽卡和 `hermes:btn:maa-roguelike:` 前缀、`roguelike.json`、原不变量 #46–#50。Mac App 里的上游肉鸽也已在 2026-11-09 随上游代码删掉；以后要用，先在 maa-remote 加命令。
 
+## 5.8 链路四之二：手动抄作业（`copilot manual *`）
+
+和官方 MAA 的「自动战斗」一样：**只认作业代码**，不管怎么走到关卡。不依赖上游 `tasks/Stages/<前缀>.json` 导航（那是刷理智入口用的），所以活动一上线、本机地图数据（Tile-Pos）有这关、作业站有作业，就能打。规格见 `docs/specs/COPILOT_MANUAL_MODE.md`。
+
+- **作业代码**（`maa_copilot.parse_copilot_code()`，同上游 `TryParseCopilotCode`）：`prts://s123` / `s123` = 作业集，`prts://123` / `maa://123` / `123` = 单份。
+- **`copilot manual parse <代码>`**：取作业或作业集（`/set/get` + `/copilot/query?copilot_ids=` 批量取），每份算 `manual_job()`：关卡、适配难度（`difficulty` 位标记：1 普通、2 突袭、3 都有，空或 0 当普通）、练度缺口、`problem`。
+- **`copilot manual match`**：按当期活动名 `POST /set/query` 搜作业集，`rank_copilot_sets()` 按「能打的未通关数 → 缺口少 → 热度」排，最多 8 组；一组都勾不上时，用 `level_keyword=<活动 id>` 按关挑单份作业补一组（`singles`，索引退化时为空）。整个过程限 90 秒（隧道 100 秒上限）。
+- 两个都把结果存成 `copilot/previews/<token>.json`（`status: manual`，30 分钟），回给 App 的不带作业原文。
+- **`copilot manual start <token> <选项> [作业 id…]`**：过 `manual_dispatch_blocker()`（#84）→ 写 `searches/<新 token>.json`（`manual: true`、`entries`、`screen`）→ `dispatch_batch()`。作业集每份一条，标了突袭的在普通后加一条突袭；单份只打详情页当前难度（只适配突袭的记突袭），适配两种的在回执里提示「切到突袭再开一次」。
+- **worker 手动轮**（`_manual_run_locked()`）：锁内再查闸门和游戏在不在 → 不启动 / 不关游戏，只 `settle_game_window()` → 单份：`CopilotNavigationReady` + OCR 关卡名对上才 `_fight_one(navigate=False)`；作业表：OCR 当前页，只打能看到的关（其余记「不在当前页面，没打」），`copilot_list` 一次打完 → 截图 → 战报。结果按每条的 `activity_key` 记账（非当期活动记 `ledger-standalone.json`，#52）。
+- 不受 `min_lead_reason()` 截断；开打时离下一场没跳过的日常不到 `auto_copilot_min_lead_minutes` 只提示一句。
+
 ## 6. 状态模型
 ```
 ~/.wados-maa/state/maa/        （旧线上是 ~/.hermes/state/maa/，切线时整体复制过来）
@@ -695,7 +707,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 15 | 三个降级开关（忽略练度 / 理智药 / 助战）一个都不许出现，连字面量都不许进脚本；只接受 `ratio == 1.0` 且无软硬缺口的作业 | `_fight_one()` + `pick_perfect_candidate()` + `CopilotDowngradeGuardTests` | — |
 | 16 | 森空岛 / 鹰角 token 永不经 Discord、argv、agent；`copilot/` 下文件 0600 | `maa_skland.py` | — |
 | 17 | 抄作业关卡只接受本地 `stage_index` 精确查表，不猜别名 | `valid_copilot_stage()` | — |
-| 18 | 自动与手动都只接受完全满足的作业，搜索绕过 12h 缓存；每关开打前复核活动 key（`current_activity_key()`，和排轮同一来源，见 #80）与实时理智 | `pick_perfect_candidate()` + `_recheck_before_stage()` + `ManualCopilotPathTests` | — |
+| 18 | 自动与 `copilot find` / `copilot go` 都只接受完全满足的作业（手动模式 §5.8 照官方自动战斗：缺练度只标出来、不挡，见 #83），搜索绕过 12h 缓存；每关开打前复核活动 key（`current_activity_key()`，和排轮同一来源，见 #80）与实时理智 | `pick_perfect_candidate()` + `_recheck_before_stage()` + `ManualCopilotPathTests` | — |
 | 20 | 收掉未打完的一轮必须连续 2 次空快照，收掉了才发一条静默通知；活动结束本身不发（截止提醒见 #81） | `EMPTY_OBSERVATIONS_BEFORE_IDLE` + `test_the_activity_ending_needs_two_empty_snapshots` / `test_retiring_an_unfinished_round_at_the_end_still_says_so` | — |
 | 21 | 森空岛失败文案必须带原始错误 | `fetch_roster()` 的 `detail` + `test_link_guidance_keeps_the_original_failure_cause` | — |
 | 28 | 排轮前先扣剿灭那份理智；理智未知一律 0；理智成本为 `None` 的条目不入轮 | `sanity_budget()` / `plan_round()` + `CopilotRoundPlanningTests` | — |
@@ -712,6 +724,8 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | 80 | 当期活动先认游戏数据（ArknightsGameData `activity_table.json`），再退回 MAA 活动缓存、`activity_watch.json`；key 写法和 MAA 的写法（`SideStory「名字」[复刻]`、竖线、关卡前缀）一字不差，换来源不归档账本。游戏数据按上游提交刷新：每小时最多 `git ls-remote` 一次，提交变了才拉；连不上或配了自定义 `gamedata_base_url` 退回 24 小时。选关列表只列 MAA 已能导航的当期关（`copilot_nav_checker()` 放行且在关卡索引里），没适配的一关都不列、也不拿补给关凑数，接口另给 `unadapted` 个数 | `open_activities()` / `activity_entry()` / `_fetch_base()` / `current_activity_key()` / `copilot_card_stages()` / `activity_adaptation()` + `GamedataActivityTests` / `CurrentActivityTests` | 2026-12-02「星星不愿入睡」07:00 开了，MAA 上游半天没收录，抄作业页一直「没有活动」 |
 | 81 | 活动截止提醒只按游戏数据里的截止时刻、北京时间 20:00 发：关卡剩 3 天、关卡最后一晚（时效性）、关卡关闭那天（商店开始倒数）、商店最后一晚（时效性）；每期每条只发一次（记在 `activity_watch.json` 的 `reminders`），监控停过几天回来同类只补最近那条；正文列没打完的关，最多 5 个，再多只报个数。活动结束后不再发「活动已结束」，只有真收掉没打完的一轮才发一条静默通知 | `reminder_plan()` / `due_reminder()` / `_deadline_reminders()` / `_go_idle()` + `DeadlineReminderTests` / `test_retiring_an_unfinished_round_at_the_end_still_says_so` | 原来凌晨四点才推「活动已结束」，事后再补没意义 |
 | 82 | 当期活动还有关没适配时，活动监控每小时先 `git ls-remote` 看 MaaResource，远端比本地新才拉，只拉 MaaCore + 资源（`run_update(include_cli=False)`，照样持 `run.lock`）；有场次要开（`update_gate()`）、游戏在跑、锁被占就不拉。单次失败不吭声，连续失败满 6 小时同一原因只发一条静默推送。上游每新增一批可导航的关推一次（全部适配说「全部支持」），活动开始时 / 部署时已有的只记基线不推 | `_resource_check()` / `_upstream_tick()` / `_adaptation_push()` + `ResourceCheckTests` / `AdaptationPushTests` | 用户要在自己打完一遍后知道 MAA 什么时候能接手 |
+| 83 | 手动模式（§5.8）**不自己走到关卡、不开关游戏**：开打前先核对界面（单份 = `CopilotNavigationReady` + OCR 关卡名；作业表 = OCR 当前页能看到的关卡名），对不上就停，提示「请确认游戏界面是否在…」；作业只挡 `problem`（关卡认不出、下架、内容无效、要求更新的 MAA），缺练度只标出来；仍然不吃药、不碎石、不借助战（#15 的三个开关照样不许出现） | `_manual_run_locked()` / `_manual_pick()` + `ManualWorkerTests` / `ManualFlowTests` | 2026-12-06 用户定 |
+| 84 | 手动闸门 `manual_dispatch_blocker()` 是单独一份，不改 `dispatch_blocker()`：要求游戏**开着**；早晚场避让只算没点「跳过」的那一场；04:20–05:00 只在仓库对表开着时避让；worker 锁内再查一次 | `manual_dispatch_blocker()` + `ManualGateTests` | 2026-12-06 用户定 |
 
 `46–50`：原肉鸽的五条，2026-11-06 移除（K16），编号不复用。
 
@@ -905,6 +919,7 @@ Mac App（同仓库 `gui/`）**只通过下面这些东西**和 maa-remote 打�
 | `plan today` | 今天早场、晚场各打算做什么。只读本地（不联网、不重算自动定关、不写盘），首页场卡用 | `date`；`sessions[]`（按 am、pm）：`phase` / `name` / `time` / `enabled`（`session_schedule`）、`stage`、`stage_source`（`auto` / `discord` / 空 = 默认关）、`skip`、`tasks`（`effective_plan()` 的环节开关，`plan fight off` 后 `fight` 为假）、`drops`（`[{item_id, name, count}]`，自动定关的刷够即停上限，物品名读不出来就是 itemId）、`fallback_stage`、`source` / `updated_at`（这场覆盖最后是谁改的）、`choices`（可换的关，和计划卡下拉同源 `_stage_choices()`）；`task_names`；`annihilation`：本周剿灭进度 `{current, total, synced_at, done_today}`（`maa_daily.annihilation_status()`，森空岛 + 自己的帐，`synced_at` 是森空岛同步时间、没有时空串），读不到时 `null` |
 | `plan refresh-card <场>` | 让 Discord 上的计划卡跟着刷新 | — |
 | `copilot preview <关>` / `copilot go <token> [作业 id]` | 抄作业：先预览、再确认（K13）。`go` 只接受完全满足的候选，并且要过 `dispatch_blocker()` | 候选列表（带 `perfect`）、`best_id`、`token` |
+| `copilot manual parse <代码>` / `copilot manual match` / `copilot manual start <token> <选项> [作业 id…]` | 手动抄作业（§5.8）：粘贴作业代码或匹配本期作业集 → 勾选 → 开打；`start` 过 `manual_dispatch_blocker()`，要求游戏开着 | `token`、`options[]`（`key`、`kind`、`title`、`set`、`screen`、`jobs[]`、`selected`）、`notes`、`blocker`；`start` 回 `token`、`stages` |
 | `upstream status [--online]` | 上游状态，默认离线、< 2 秒 | 见 12.3 |
 | `upstream update` | 过闸门后派一个 worker，立即返回；GUI 每 2 秒轮询 `upstream status`，直到 `running` 变成 false | `started`，或 `blocked` |
 
@@ -1051,6 +1066,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `POST /api/v1/run/local`、`/run/cancel` | `run local`；`run cancel --run-id`（body 必须带 `run_id`，对不上回 `run_changed`） |
 | `POST /api/v1/copilot/preview`、`DELETE /api/v1/copilot/preview/<request_id>` | `copilot preview`，App 自带 `request_id`，可中途取消搜索子进程 |
 | `POST /api/v1/copilot/{go,auto,mark}` | `copilot go`、`copilot auto`、`copilot mark-cleared` / `unmark` |
+| `POST /api/v1/copilot/manual/{parse,match,start}` | `copilot manual *`（§5.8）：`parse` body `{code}`（≤ 64 字）；`match` 子进程限 90 秒；`start` body `{token, option, job_ids?}`（token 12 位 hex，job_ids 只收正整数、最多 40 个） |
 | `POST /api/v1/schedule`、`/defaults`、`/config` | `schedule *`、`defaults set *`、`config set` / `patch` |
 | `POST /api/v1/upstream/update`、`/notify/test` | `upstream update`；发一条 Bark 测试推送 |
 | `POST /api/v1/ios/resign[?if_due=1]` | 无线续签（§13.4）：没配 UDID 回 501 `not_configured`；带 `if_due` 且没到窗口回 200 `not_due`；正在续签、正在跑游戏回 409 `running` / `run_locked`；否则后台拉起 `maa_ios_resign.py run` 回 202 `started`。`full` Token 记为 App 触发，`resign_only` 记为快捷指令 |

@@ -268,3 +268,25 @@ import Testing
         #expect(record.total == 3)
     }
 }
+
+@Suite struct CopilotManualTests {
+    @Test func decodesManualPreview() throws {
+        let json = #"""
+            {"token":"0123456789ab","expires_at":"2026-12-06T12:30:00+08:00","notes":[],"blocker":"",
+             "options":[{"key":"s42","kind":"list","title":"DS 全关","screen":"能看到这些关卡名的活动地图",
+               "set":{"id":42,"name":"DS 全关","creator":"x","description":""},
+               "jobs":[{"id":7,"title":"DS-1 低配","uploader":"u","stage":"DS-1","stage_id":"act1_01",
+                        "modes":["normal","raid"],"gaps":[],"soft_gaps":["某干员 精二"],"perfect":true,
+                        "views":12,"problem":"","cleared":false}],
+               "selected":[7]}]}
+            """#
+        let preview = try JSONDecoder().decode(CopilotManualPreview.self, from: Data(json.utf8))
+        let option = try #require(preview.options.first)
+        #expect(option.isList)
+        #expect(option.set?.id == 42)
+        #expect(option.selected == [7])
+        let job = try #require(option.jobs.first)
+        #expect(job.usable && job.raid)
+        #expect(job.allGaps == ["某干员 精二"])
+    }
+}

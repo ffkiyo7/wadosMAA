@@ -2,7 +2,7 @@
 //  SettingsPage.swift
 //  Wado's MAA
 //
-//  设置：外观（强调色、背景图、玻璃卡片）、日志文件、账号（森空岛）、游戏与设备；
+//  设置：外观（强调色、背景图、玻璃卡片）、日志文件、自动抄作业开关、账号（森空岛）、游戏与设备；
 //  底部默认收起的「高级」：日常 / 抄作业页没放的配置项（超时、重试、自动定关参数、日志保留），
 //  再加环境、HERMES_HOME、Python、cron（给维护的人用，普通界面不出现这些词）。
 //
@@ -60,6 +60,10 @@ struct SettingsPage: View {
                                 .buttonStyle(WMButtonStyle())
                         }
                     }
+                    FormGroup(title: "抄作业") {
+                        CopilotAutoToggleRow()
+                    }
+                    .disabled(store.readOnly)
                     FormGroup(title: "账号") {
                         ConfigFieldRow(key: "skland_roster_refresh_days", title: "森空岛干员练度多久强制刷新")
                     }

@@ -2,11 +2,17 @@
 //  CopilotTab.swift
 //  Wado's MAA (iOS)
 //
-//  抄作业（E5、E27）：未通在前，已通折叠成不可进入的关卡格；左滑标记，点手动记录可撤销。
+//  抄作业（E5、E27）：顶部切「自动 / 手动」（本机记住）。
+//  自动：未通在前，已通折叠成不可进入的关卡格；左滑标记，点手动记录可撤销。自动抄作业开关在设置页。
+//  手动见 `CopilotManualView`。
 //
 
 import SwiftUI
 import WadosMAAShared
+
+enum CopilotPageMode: String {
+    case auto, manual
+}
 
 struct CopilotRoute: Hashable {
     let stage: String
@@ -25,7 +31,7 @@ extension CopilotStageRow {
         case "cleared": "已通"
         case "scheduled": "排程中"
         case "gap": "练度不足"
-        case "no_nav", "not_indexed": "无导航"
+        case "no_nav", "not_indexed": "只能手动"
         case "raid_pending": "突袭待补"
         case "daily_cap": "今日已达上限"
         case "locked": "未解锁"
@@ -50,6 +56,7 @@ struct CopilotTab: View {
     @State private var isRulesPresented = false
     @State private var showsCleared = false
     @State private var categoryFilter: String?
+    @AppStorage("CopilotPageMode") private var mode = CopilotPageMode.auto
 
     private var rows: [CopilotStageRow] {
         store.copilotStages?.stages ?? []
@@ -71,16 +78,19 @@ struct CopilotTab: View {
         @Bindable var store = store
         NavigationStack(path: $store.copilotPath) {
             Group {
-                if let tally = store.copilotTally {
+                if mode == .manual {
+                    CopilotManualView()
+                } else if let tally = store.copilotTally {
                     content(tally)
                 } else {
                     emptyContent
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) { modePicker }
             .navigationTitle(store.choices?.activity?.name ?? "抄作业")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if store.copilotTally != nil {
+                if mode == .auto, store.copilotTally != nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("规则") { isRulesPresented = true }
                     }
@@ -93,6 +103,17 @@ struct CopilotTab: View {
         }
     }
 
+    private var modePicker: some View {
+        Picker("模式", selection: $mode) {
+            Text("自动").tag(CopilotPageMode.auto)
+            Text("手动").tag(CopilotPageMode.manual)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Palette.background)
+    }
+
     private var emptyContent: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -101,11 +122,13 @@ struct CopilotTab: View {
                     Group {
                         if stages.inActivity {
                             ContentUnavailableView {
-                                Label("MAA 还没适配", systemImage: "hourglass")
+                                Label("还不能自动抄", systemImage: "hourglass")
                             } description: {
                                 if let end = store.choices?.activity?.end {
                                     Text(BeijingDay.remaining(until: end))
                                 }
+                            } actions: {
+                                Button("手动抄作业") { mode = .manual }
                             }
                         } else {
                             ContentUnavailableView("现在没有活动", systemImage: "square.on.square")
@@ -123,19 +146,6 @@ struct CopilotTab: View {
             .padding(.bottom, 24)
         }
         .refreshable { await store.refreshSnapshot() }
-    }
-
-    private var autoToggle: some View {
-        Toggle(
-            isOn: Binding(
-                get: { store.copilotAutoEnabled },
-                set: { value in Task { await store.setCopilotAuto(value) } })
-        ) {
-            Text("自动抄作业").scaledFont(size: 17, weight: .bold)
-        }
-        .toggleStyle(.switch)
-        .frame(minHeight: 44)
-        .disabled(!store.canWrite)
     }
 
     private func content(_ tally: CopilotTally) -> some View {
@@ -172,10 +182,6 @@ struct CopilotTab: View {
                     .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
                     .listRowSeparator(.hidden)
             }
-            Section {
-                autoToggle.dimmedWhenDisconnected()
-            }
-            .listRowBackground(rowBackground)
             if !pending.isEmpty {
                 Section {
                     ForEach(pending) { row in
@@ -255,11 +261,11 @@ struct CopilotTab: View {
         }
     }
 
-    /// 列出来的都通了、还有关等 MAA 适配时，不说「全部通关」。
+    /// 列出来的都通了、还有关不能自动前往时，不说「全部通关」：那几关手动模式能打。
     private func headline(_ tally: CopilotTally) -> String {
         if tally.remaining > 0 { return "还差 \(tally.remaining) 关" }
         let unadapted = store.copilotStages?.unadapted ?? 0
-        return unadapted > 0 ? "\(unadapted) 关待适配" : "全部通关"
+        return unadapted > 0 ? "\(unadapted) 关只能手动抄" : "全部通关"
     }
 
     private func filterButton(_ key: String, title: String, group: CopilotTally.Group, color: Color) -> some View {

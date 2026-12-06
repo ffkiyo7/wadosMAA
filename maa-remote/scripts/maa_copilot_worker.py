@@ -870,6 +870,18 @@ def _retire_round_controls(token: str, config: Config, message_id: Any) -> None:
             print(f"round card retire failed: {type(exc).__name__}: {exc}", flush=True)
 
 
+def _lock_busy(token: str, state: dict[str, Any]) -> int:
+    """`run.lock` 被占着：自动轮放回排程等下次，手动轮直接收成没开打。"""
+    busy = lock_holder_text(run_lock_holder()) or "另一场 MAA"
+    if state.get("manual"):
+        return _manual_not_started(token, f"{busy}正在运行，这次没开打")
+    message = f"{busy}正在运行，本轮未启动；到点会自动重试。"
+    print("copilot run-batch SKIPPED: run.lock 被占用")
+    _set_status(token, {"queued"}, "scheduled", last_prepare_error=message)
+    _notice(load_config(), "⏸️ 自动作业本轮未启动", message, 0x99AAB5)
+    return 1
+
+
 def cmd_run_batch(token: str) -> int:
     if not maa_copilot.SEARCH_TOKEN_RE.fullmatch(token or ""):
         return 2
@@ -886,16 +898,13 @@ def cmd_run_batch(token: str) -> int:
         blocking=False, holder="copilot", detail=str(state.get("stage") or ""), run_id=run_id
     ) as acquired:
         if not acquired:
-            busy = lock_holder_text(run_lock_holder()) or "另一场 MAA"
-            message = f"{busy}正在运行，本轮未启动；到点会自动重试。"
-            print("copilot run-batch SKIPPED: run.lock 被占用")
-            _set_status(token, {"queued"}, "scheduled", last_prepare_error=message)
-            _notice(load_config(), "⏸️ 自动作业本轮未启动", message, 0x99AAB5)
-            return 1
+            return _lock_busy(token, state)
         # 最后一道防线（不变量 #13）：派发与真正开跑之间可能隔了很久（worker 排队、
         # 锁等待），这里再过一次三条**时间**闸门。run.lock 与游戏进程不再查——锁刚
         # 被自己拿在手上，再查只会自相矛盾；游戏进程由 `_batch_run_locked()` 探。
         config = load_config()
+        if state.get("manual"):
+            return _manual_run_locked(state, config, at=at, run_id=run_id)
         if state.get("source") == "activity-watch" and maa_copilot.auto_pause_state():
             # 派发之后才按的暂停：还没碰游戏，直接作废，不开游戏。
             print("copilot run-batch SKIPPED: 自动作业已暂停")
@@ -1195,7 +1204,6 @@ def _batch_run_locked(
     snapshot_path = RUNS_DIR / f"{stem}.json"
     log_path = RUNS_DIR / f"{stem}.log"
     png_path = RUNS_DIR / f"{stem}.png"
-    report_path = RUNS_DIR / f"{stem}-report.json"
     progress_path = RUNS_DIR / f"{stem}.progress.json"
     started = time.monotonic()
     game_touched = False
@@ -1465,40 +1473,70 @@ def _batch_run_locked(
         if stage_manager_paused:
             maa_playcover.restore_stage_manager()
 
-    won = [r for r in results if r["outcome"] == "won"]
-    ok = bool(won) and not stop_reason and not cleanup_errors and all(
-        r["outcome"] in ("won", "skipped") for r in results
-    )
-    duration = time.monotonic() - started
-    final_status = "cancelled" if cancelled else "success" if ok else "failed"
-    failure_kind = (
-        copilot_failure(
-            prefight_error=prefight_error, stop_reason=stop_reason, cleanup_errors=cleanup_errors
-        )
-        if final_status == "failed"
-        else None
-    )
-    has_shot = bool(game_touched and png_path.is_file() and png_path.stat().st_size > 0)
+    return _finish_round(config, {
+        "token": token, "run_id": run_id, "phase": phase, "at": at, "started": started,
+        "entries": entries, "results": results, "stop_reason": stop_reason,
+        "cancelled": cancelled, "cleanup_errors": cleanup_errors,
+        "prefight_error": prefight_error, "game_touched": game_touched,
+        "progress": progress, "footer": "游戏进程已执行清理 · 不吃药不碎石",
+    })
+
+
+def _round_embed(
+    round_: dict[str, Any], *, ok: bool, won: int, duration: float
+) -> dict[str, Any]:
+    """一轮的战报 embed（Discord 出口、战报文件共用）。"""
+    cancelled, total = bool(round_["cancelled"]), len(round_["entries"])
     embed: dict[str, Any] = {
         "title": (
-            f"⏹️ 抄作业已停止：{len(won)}/{len(entries)} 通过"
+            f"⏹️ 抄作业已停止：{won}/{total} 通过"
             if cancelled
-            else f"{'✅' if ok else '⚠️'} 抄作业本轮结束：{len(won)}/{len(entries)} 通过"
+            else f"{'✅' if ok else '⚠️'} 抄作业本轮结束：{won}/{total} 通过"
         ),
         "color": 0x99AAB5 if cancelled else 0x57F287 if ok else 0xFEE75C,
         "fields": [
-            {"name": "逐关结果", "value": _entry_result_lines(results)[:1024], "inline": False},
+            {"name": "逐关结果", "value": _entry_result_lines(round_["results"])[:1024], "inline": False},
             {"name": "总耗时", "value": f"{duration:.0f}s", "inline": True},
         ],
-        "footer": {"text": "游戏进程已执行清理 · 不吃药不碎石"},
+        "footer": {"text": round_["footer"]},
         "timestamp": now_beijing().isoformat(),
     }
-    if stop_reason:
-        embed["fields"].append({"name": "停在", "value": stop_reason[:1024], "inline": False})
-    if cleanup_errors:
+    if round_["stop_reason"]:
+        embed["fields"].append({"name": "停在", "value": round_["stop_reason"][:1024], "inline": False})
+    if round_["cleanup_errors"]:
         embed["fields"].append(
-            {"name": "清理异常", "value": "; ".join(cleanup_errors)[:1024], "inline": False}
+            {"name": "清理异常", "value": "; ".join(round_["cleanup_errors"])[:1024], "inline": False}
         )
+    return embed
+
+
+def _round_ok(round_: dict[str, Any], any_won: bool) -> bool:
+    """整轮算成功：至少赢一关、没停下、清理没出错、其余都是赢或跳过。"""
+    if not any_won or round_["stop_reason"] or round_["cleanup_errors"]:
+        return False
+    return all(r["outcome"] in ("won", "skipped") for r in round_["results"])
+
+
+def _finish_round(config: Config, round_: dict[str, Any]) -> int:
+    """一轮收尾（自动轮、手动轮共用）：战报、推送、场次索引、`last_run.json`、快照、搜索状态。"""
+    run_id, phase = round_["run_id"], round_["phase"]
+    entries, results = round_["entries"], round_["results"]
+    stop_reason, cancelled = round_["stop_reason"], round_["cancelled"]
+    cleanup_errors, prefight_error = round_["cleanup_errors"], round_["prefight_error"]
+    png_path = RUNS_DIR / f"{run_id}.png"
+    report_path = RUNS_DIR / f"{run_id}-report.json"
+    won = [r for r in results if r["outcome"] == "won"]
+    ok = _round_ok(round_, bool(won))
+    duration = time.monotonic() - round_["started"]
+    final_status = "cancelled" if cancelled else "success" if ok else "failed"
+    failure_kind = None
+    if final_status == "failed":
+        failure_kind = copilot_failure(
+            prefight_error=prefight_error, stop_reason=stop_reason, cleanup_errors=cleanup_errors
+        )
+    game_touched = bool(round_["game_touched"])
+    has_shot = bool(game_touched and png_path.is_file() and png_path.stat().st_size > 0)
+    embed = _round_embed(round_, ok=ok, won=len(won), duration=duration)
     report_doc: dict[str, Any] = {
         "schema_version": 1,
         "kind": "copilot",
@@ -1522,33 +1560,52 @@ def _batch_run_locked(
     summary_text = f"抄作业：{len(won)}/{len(entries)} 通过" + (
         f"；停在 {stop_reason}" if stop_reason else ""
     )
+    _notify_round_end(run_id, summary_text, won=len(won), total=len(entries), ok=ok, cancelled=cancelled)
+    _close_round(config, round_, {
+        "status": final_status, "ok": ok, "won": len(won), "duration": duration,
+        "failure": failure_kind, "summary": summary_text, "has_shot": has_shot,
+        "report_ok": not report_error,
+    })
+    return 0 if ok else 1
+
+
+def _notify_round_end(run_id: str, summary: str, *, won: int, total: int, ok: bool, cancelled: bool) -> None:
     maa_notify.notify(
         (
-            f"⏹️ 抄作业已停止（{len(won)}/{len(entries)}）"
+            f"⏹️ 抄作业已停止（{won}/{total}）"
             if cancelled
-            else f"✅ 抄作业完成（{len(won)}/{len(entries)}）"
+            else f"✅ 抄作业完成（{won}/{total}）"
             if ok
-            else f"⚠️ 抄作业未全通（{len(won)}/{len(entries)}）"
+            else f"⚠️ 抄作业未全通（{won}/{total}）"
         ),
-        summary_text[:400],
+        summary[:400],
         level="passive" if cancelled else "active" if ok else "timeSensitive",
         notification_id=f"run-{run_id}",
         url=f"wadosmaa://run/{run_id}",
     )
 
-    progress.finish(final_status)
+
+def _close_round(config: Config, round_: dict[str, Any], end: dict[str, Any]) -> None:
+    """收尾的落盘部分：进度终态、场次索引、`last_run.json`、运行快照、搜索状态。"""
+    token, run_id, at = round_["token"], round_["run_id"], round_["at"]
+    entries, results = round_["entries"], round_["results"]
+    snapshot_path = RUNS_DIR / f"{run_id}.json"
+    report_path = RUNS_DIR / f"{run_id}-report.json"
+    progress_path = RUNS_DIR / f"{run_id}.progress.json"
+    final_status, ok = end["status"], end["ok"]
+    round_["progress"].finish(final_status)
     record_copilot_run(
         token=token,
         at=at,
         run_id=run_id,
         status=final_status,
         stage=str(entries[0].get("stage") or "") if entries else "",
-        report_path=None if report_error else report_path,
+        report_path=report_path if end["report_ok"] else None,
         progress_path=progress_path,
-        log_path=log_path,
+        log_path=RUNS_DIR / f"{run_id}.log",
         snapshot=snapshot_path,
-        failure=failure_kind,
-        won=len(won),
+        failure=end["failure"],
+        won=end["won"],
         total=len(entries),
     )
     merge_last_run(
@@ -1556,12 +1613,12 @@ def _batch_run_locked(
             "run_id": run_id,
             "status": final_status,
             "finished_at": now_beijing().isoformat(),
-            "duration_seconds": int(duration),
-            "summary": summary_text,
+            "duration_seconds": int(end["duration"]),
+            "summary": end["summary"],
             "ok": ok,
-            "cleanup_errors": cleanup_errors,
-            "screenshot": str(png_path) if has_shot else None,
-            "report": None if report_error else str(report_path),
+            "cleanup_errors": round_["cleanup_errors"],
+            "screenshot": str(RUNS_DIR / f"{run_id}.png") if end["has_shot"] else None,
+            "report": str(report_path) if end["report_ok"] else None,
             "progress": str(progress_path),
         }
     )
@@ -1573,20 +1630,20 @@ def _batch_run_locked(
                 "status": final_status,
                 "finished_at": now_beijing().isoformat(),
                 "results": results,
-                "stop_reason": stop_reason,
+                "stop_reason": round_["stop_reason"],
             }
         )
         atomic_write_json(snapshot_path, snapshot)
     cleanup_run_files(int(config.get("retention_days", 14)))
-    if cancelled:
+    if round_["cancelled"]:
         # 和「❌ 取消本轮」同一个终态（`copilot_cancel()`），watcher 按终态重新排。
         _set_status(token, {"executing"}, "canceled", canceled_at=now_beijing().isoformat())
     else:
         extra: dict[str, Any] = {
             ("executed_at" if ok else "execution_failed_at"): now_beijing().isoformat()
         }
-        if prefight_error:
-            extra["prefight_error"] = prefight_error[:400]
+        if round_["prefight_error"]:
+            extra["prefight_error"] = round_["prefight_error"][:400]
         _set_status(
             token,
             {"executing"},
@@ -1598,7 +1655,225 @@ def _batch_run_locked(
         f"threads={[t.name for t in threading.enumerate()]}",
         flush=True,
     )
-    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------------------
+# 手动模式（2026-12-06，docs/specs/COPILOT_MANUAL_MODE.md）：人停好界面，这里只核对、只打。
+# 不开关游戏、不导航、不切难度、不跳战后剧情；和官方 MAA 的自动战斗一样。
+# ---------------------------------------------------------------------------
+
+MANUAL_CHECK_TOML = """[[tasks]]
+name = "核对界面"
+type = "Custom"
+[tasks.params]
+task_names = ["{ready}"]
+"""
+MANUAL_CHECK_TIMEOUT = 90
+MANUAL_FOOTER = "游戏留在原地 · 不吃药不碎石"
+MANUAL_OFF_PAGE = "不在当前页面，没打"
+
+
+def _manual_not_started(token: str, reason: str) -> int:
+    """手动轮没开打：不排程、不重试，搜索状态收成失败，推一条说明。"""
+    print(f"copilot manual SKIPPED: {reason}", flush=True)
+    _set_status(token, {"queued"}, "execution_failed", last_prepare_error=reason[:400],
+                execution_failed_at=now_beijing().isoformat())
+    maa_notify.notify("抄作业没开打", reason[:300], level="active",
+                      notification_id=f"copilot-manual-{token}", url="wadosmaa://copilot")
+    return 1
+
+
+def _visible_codes(config: Config, codes: list[str]) -> set[str]:
+    """屏幕上认得出的关卡代号（只在 `codes` 里找）。"""
+    texts = [line.split("\t", 1)[0].replace(" ", "").upper() for line in _screen_text(config)]
+    return {code for code in codes if any(code.upper() in text for text in texts)}
+
+
+def _manual_single_check(
+    config: Config, entry: dict[str, Any], env: dict[str, str], log_path: Path
+) -> tuple[bool, str]:
+    """单份作业：要认出「开始行动」，屏幕上还要有作业那一关的代号。"""
+    stage = str(entry.get("stage") or "")
+    ok, _detail = _run_tasks(config, env, log_path, "copilot-check",
+                             MANUAL_CHECK_TOML.format(ready="CopilotNavigationReady"), {},
+                             timeout=MANUAL_CHECK_TIMEOUT)
+    if not ok:
+        return False, "没认出「开始行动」按钮"
+    if not _visible_codes(config, [stage]):
+        return False, f"屏幕上没认出关卡 {stage}"
+    return True, ""
+
+
+def _manual_list_split(
+    config: Config, entries: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """作业表：屏幕上认得出的关所在的区域能打，其余区域按上游规则不跨页。返回 `(能打, 不在当前页, 问题)`。"""
+    codes = list(dict.fromkeys(str(e.get("stage") or "") for e in entries))
+    shown = _visible_codes(config, codes)
+    if not shown:
+        return [], entries, f"屏幕上没认出 {'、'.join(codes[:4])} 中的任何一关"
+    layout = maa_gamedata.load_layout()
+
+    def zone(entry: dict[str, Any]) -> str:
+        info = maa_gamedata.stage_info(layout, str(entry.get("stage_id") or "")) or {}
+        return str(info.get("zone_id") or "")
+
+    zones = {zone(e) for e in entries if e.get("stage") in shown}
+    keep = [e for e in entries if e.get("stage") in shown or zone(e) in zones]
+    return keep, [e for e in entries if e not in keep], ""
+
+
+class _ManualBook:
+    """手动轮的记账：每个条目按自己的活动 key 记进对应账本（当期活动 / 独立账本），同时写进度和结果。"""
+
+    def __init__(self, log_path: Path, progress: CopilotProgressFile, results: list[dict[str, Any]]):
+        self.log_path, self.progress, self.results = log_path, progress, results
+        self.ledgers: dict[str, tuple[maa_copilot.Ledger, Path]] = {}
+
+    def skip(self, entry: dict[str, Any], detail: str) -> None:
+        self.progress.finish_stage(str(entry.get("stage") or ""), str(entry.get("mode") or "normal"), "skipped")
+        self.results.append({"stage": entry.get("stage"), "mode": entry.get("mode"), "outcome": "skipped",
+                             "detail": detail, "started_at": None, "finished_at": None})
+
+    def record(self, entry: dict[str, Any], verdict: str, detail: str) -> None:
+        stage, mode = str(entry.get("stage") or ""), str(entry.get("mode") or "normal")
+        key = str(entry.get("activity_key") or "")
+        if key not in self.ledgers:
+            self.ledgers[key] = (maa_copilot.ensure_ledger(key)[0], maa_copilot.ledger_path(key))
+        ledger, ledger_file = self.ledgers[key]
+        maa_copilot.record_copilot_attempt(
+            ledger, stage, mode, outcome=verdict, op=int((entry.get("candidate") or {}).get("id") or 0),
+            detail=detail, log_name=self.log_path.name,
+        )
+        maa_copilot.save_ledger(ledger, ledger_file)
+        started_at, finished_at = self.progress.finish_stage(stage, mode, verdict)
+        self.results.append({"stage": stage, "mode": mode, "outcome": verdict, "detail": detail,
+                             "started_at": started_at, "finished_at": finished_at})
+
+
+def _manual_single(
+    config: Config, state: dict[str, Any], entry: dict[str, Any],
+    env: dict[str, str], book: _ManualBook,
+) -> str:
+    ok, detail = _manual_single_check(config, entry, env, book.log_path)
+    if not ok:
+        book.skip(entry, "界面不对，没开打")
+        return f"请确认游戏界面是否在{state.get('screen') or '关卡详情页'}：{detail}"
+    book.progress.start_stage(str(entry.get("stage") or ""), str(entry.get("mode") or "normal"))
+    outcome, detail = _fight_one(config, entry, env, book.log_path, navigate=False)
+    verdict = {"won": "won", "unknown": "unknown"}.get(outcome, "failed")
+    book.record(entry, verdict, detail)
+    return "" if verdict == "won" else (detail or "这一关没打过")
+
+
+def _manual_items(
+    keep: list[dict[str, Any]], book: _ManualBook
+) -> tuple[list[tuple[dict[str, Any], Path]], str]:
+    """下载、改写、预检每份作业；有一份坏的整张表不开打（坏文件会让整张表跑不起来）。"""
+    items: list[tuple[dict[str, Any], Path]] = []
+    for position, entry in enumerate(keep):
+        target = maa_copilot.PREPARED_DIR / f"list-0-{position}-{entry.get('stage_id')}.json"
+        bad = _prepare_list_file(entry.get("candidate") or {}, str(entry.get("stage_id") or ""), target)
+        if bad:
+            for rest in keep:
+                book.skip(rest, bad if rest is entry else "有一份作业文件无效，整张表没开打")
+            return [], bad
+        items.append((entry, target))
+    return items, ""
+
+
+def _manual_list(
+    config: Config, state: dict[str, Any], entries: list[dict[str, Any]],
+    env: dict[str, str], book: _ManualBook,
+) -> str:
+    keep, off_page, problem = _manual_list_split(config, entries)
+    if problem:
+        for entry in entries:
+            book.skip(entry, "界面不对，没开打")
+        return f"请确认游戏界面是否在{state.get('screen') or '活动地图'}：{problem}"
+    items, bad = _manual_items(keep, book)
+    if bad:
+        return bad
+    first = items[0][0]
+    book.progress.start_stage(str(first.get("stage") or ""), str(first.get("mode") or "normal"))
+    outcomes = _run_copilot_list(config, env, book.log_path, items, progress=book.progress)
+    for (entry, _path), (verdict, detail) in zip(items, outcomes):
+        if verdict == "skipped":
+            book.skip(entry, detail)
+        else:
+            book.record(entry, verdict, detail)
+    for entry in off_page:
+        book.skip(entry, MANUAL_OFF_PAGE)
+    failed = next((detail for verdict, detail in outcomes if verdict != "won"), None)
+    if failed is not None:
+        return str(failed or "有一份作业没过")
+    return f"有关{MANUAL_OFF_PAGE}" if off_page else ""
+
+
+def _manual_start_files(state: dict[str, Any], entries: list[dict[str, Any]], *, at: datetime, run_id: str) -> None:
+    """开打前的运行快照、`last_run.json`、开打推送。"""
+    snapshot_path = RUNS_DIR / f"{run_id}.json"
+    phase = f"copilot-{state.get('token')}"
+    atomic_write_json(snapshot_path, {
+        "run_id": run_id, "date": at.date().isoformat(), "phase": phase, "manual": True,
+        "entries": [{"stage": e.get("stage"), "mode": e.get("mode")} for e in entries],
+        "started_at": at.isoformat(), "status": "running",
+    })
+    merge_last_run({
+        "run_id": run_id, "status": "running", "phase": phase,
+        "stage": str(entries[0].get("stage") or ""), "started_at": at.isoformat(),
+        "snapshot": str(snapshot_path), "log": str(RUNS_DIR / f"{run_id}.log"),
+        "progress": str(RUNS_DIR / f"{run_id}.progress.json"), "report": None,
+    }, new_run=True)
+    stages = "、".join(dict.fromkeys(str(e.get("stage") or "") for e in entries))
+    maa_notify.notify(f"抄作业开打 · {stages[:40]}", f"共 {len(entries)} 项，手动模式", level="passive",
+                      notification_id=f"run-{run_id}", url=f"wadosmaa://run/{run_id}")
+
+
+def _manual_run_locked(state: dict[str, Any], config: Config, *, at: datetime, run_id: str) -> int:
+    """手动轮（锁内）：核对界面 → 单份作业或作业表 → 截图 → 战报。游戏留在原地。"""
+    token = str(state.get("token") or "")
+    entries = [entry for entry in state.get("entries") or [] if isinstance(entry, dict)]
+    reason = maa_action.manual_blackout_reason(config) or maa_action.manual_depot_reason()
+    if not reason and not maa_playcover.game_is_online(config)[0]:
+        reason = "明日方舟没有在运行，这次没开打"
+    if reason:
+        return _manual_not_started(token, reason)
+    if _set_status(token, {"queued"}, "executing", execution_started_at=at.isoformat()) is None:
+        return 1
+    phase = f"copilot-{token}"
+    progress = CopilotProgressFile(RUNS_DIR / f"{run_id}.progress.json", run_id=run_id,
+                                   phase=phase, entries=entries, started=at)
+    round_: dict[str, Any] = {
+        "token": token, "run_id": run_id, "phase": phase, "at": at, "started": time.monotonic(),
+        "entries": entries, "results": [], "stop_reason": "", "cancelled": False,
+        "cleanup_errors": [], "prefight_error": "", "game_touched": True,
+        "progress": progress, "footer": MANUAL_FOOTER,
+    }
+    book = _ManualBook(RUNS_DIR / f"{run_id}.log", progress, round_["results"])
+    try:
+        _manual_start_files(state, entries, at=at, run_id=run_id)
+        env = maa_subprocess_env(config)
+        env["MAA_LOG_PREFIX"] = "Never"
+        warning = maa_playcover.settle_game_window(config, trail=[])
+        if warning:
+            progress.note(f"游戏窗口没摆好，照常开始：{warning}")
+        if state.get("manual_kind") == "single":
+            round_["stop_reason"] = _manual_single(config, state, entries[0], env, book)
+        else:
+            round_["stop_reason"] = _manual_list(config, state, entries, env, book)
+    except KeyboardInterrupt:
+        round_["cancelled"], round_["stop_reason"] = True, CANCELLED_NOTE
+        progress.note("已按你的要求停下")
+    except Exception as exc:  # noqa: BLE001 — (a) 整轮兜底：异常写进战报，下面照常收尾
+        round_["stop_reason"] = f"{type(exc).__name__}: {exc}"
+        progress.note(round_["stop_reason"])
+    finally:
+        try:
+            maa_playcover.capture_screenshot(config, RUNS_DIR / f"{run_id}.png")
+        except Exception as shot_exc:  # noqa: BLE001 — (b) 收尾截图不能盖住主错误
+            print(f"final screenshot failed: {type(shot_exc).__name__}: {shot_exc}", flush=True)
+    return _finish_round(config, round_)
 
 
 # ---------------------------------------------------------------------------
@@ -2207,12 +2482,14 @@ def _fight_one(
     entry: dict[str, Any],
     env: dict[str, str],
     log_path: Path,
+    *,
+    navigate: bool = True,
 ) -> tuple[str, str]:
     """打一关一种模式，返回 `(结论, 明细)`。
 
     结论 ∈ {`"won"`, `"nav"`, `"exited"`, `"failed"`, `"unknown"`}：`nav` 是导航 / 切难度失败，
     `exited` 是游戏中途退出（#68），都说明环境坏了，调用方停止整轮；其余两种只影响这一关，
-    下一关照打。
+    下一关照打。`navigate=False` 是手动模式：人已经停在关卡详情页，不导航、不切难度。
     """
     stage = str(entry.get("stage") or "")
     stage_id = str(entry.get("stage_id") or "")
@@ -2221,10 +2498,10 @@ def _fight_one(
     maa_bin = str(config.get("maa_bin", "/opt/homebrew/bin/maa"))
 
     uri, _rewritten = _prepare_op_file(candidate, stage_id, config)
-    navigated, detail = _navigate_to_stage(config, stage, env, log_path)
+    navigated, detail = _navigate_to_stage(config, stage, env, log_path) if navigate else (True, "")
     if not navigated:
         return "nav", detail
-    if mode == "raid":
+    if mode == "raid" and navigate:
         switched, switch_detail = switch_to_raid(config, stage, env, log_path)
         if not switched:
             return "nav", switch_detail

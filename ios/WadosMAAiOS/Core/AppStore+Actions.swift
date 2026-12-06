@@ -22,6 +22,12 @@ enum CopilotPreviewOutcome {
     case canceled
 }
 
+enum CopilotManualOutcome {
+    case loaded(CopilotManualPreview)
+    case failed(String)
+    case canceled
+}
+
 extension AppStore {
     // MARK: - 通用
 
@@ -201,6 +207,43 @@ extension AppStore {
         guard let receipt = await write(
             "/api/v1/copilot/go", body: ["token": token, "candidate_id": candidateID], timeout: 30),
             receipt.ok
+        else { return false }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        await refreshSnapshot()
+        return true
+    }
+
+    // MARK: - 手动抄作业
+
+    /// `code` 有值 = 粘贴的作业代码；nil = 按本期活动匹配（服务端最多 90 秒，隧道 100 秒上限）。
+    func loadManualCopilot(code: String?) async -> CopilotManualOutcome {
+        guard canWrite, let transport else { return .failed("连接恢复后才能找作业") }
+        let path = code == nil ? "/api/v1/copilot/manual/match" : "/api/v1/copilot/manual/parse"
+        let body: [String: any Sendable] = code.map { ["code": $0] } ?? [:]
+        do {
+            let receipt = try await transport.send(.post, path, body: body, timeout: code == nil ? 95 : 70)
+            guard receipt.ok else {
+                return .failed(receipt.message.isEmpty ? "没取到作业，稍后再试" : receipt.message)
+            }
+            guard let preview = try? receipt.decoded(CopilotManualPreview.self, snakeCase: false) else {
+                return .failed("没读懂作业")
+            }
+            return .loaded(preview)
+        } catch TransportFailure.unauthorized {
+            markTokenInvalid()
+            return .failed("Token 失效")
+        } catch is CancellationError {
+            return .canceled
+        } catch {
+            return Task.isCancelled ? .canceled : .failed("没取到作业，稍后再试")
+        }
+    }
+
+    /// 作业集传勾选的作业；单份作业 `jobIDs` 为空。成功返回 true。
+    func startManualCopilot(token: String, option: String, jobIDs: [Int]) async -> Bool {
+        var body: [String: any Sendable] = ["token": token, "option": option]
+        if !jobIDs.isEmpty { body["job_ids"] = jobIDs }
+        guard let receipt = await write("/api/v1/copilot/manual/start", body: body, timeout: 60), receipt.ok
         else { return false }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         await refreshSnapshot()

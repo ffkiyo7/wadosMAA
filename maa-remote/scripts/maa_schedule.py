@@ -113,6 +113,11 @@ def set_depot_enabled(enabled: bool) -> dict[str, Any]:
     return cfg
 
 
+def depot_enabled() -> bool:
+    """仓库对表开没开（`daemon/daemon.json` 的 `depot_enabled`，默认关）。"""
+    return bool(maa_daemon.load_daemon_config(daemon_config_path()).get("depot_enabled", False))
+
+
 def schedule_report(config: Mapping[str, Any], at: datetime | None = None) -> dict[str, Any]:
     """`schedule show` 的新返回结构（供 Mac GUI / iOS App 消费，不再依赖 Hermes cron）。"""
     moment = (at or now_beijing()).astimezone(BEIJING)

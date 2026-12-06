@@ -216,3 +216,68 @@ public struct CopilotPreview: Decodable, Sendable {
         case expiresAt = "expires_at"
     }
 }
+
+// MARK: - 手动抄作业
+
+/// 手动模式里的一份作业（`copilot manual parse|match` 回执）。`problem` 非空 = 不能打。
+public struct CopilotManualJob: Decodable, Sendable, Identifiable, Hashable {
+    public let id: Int
+    public let title: String
+    public let uploader: String?
+    /// 关卡名，如 `DS-3`；对不上本机关卡时是作业里写的原文。
+    public let stage: String
+    /// `normal` / `raid`。
+    public let modes: [String]
+    public let gaps: [String]?
+    public let softGaps: [String]?
+    public let perfect: Bool
+    public let views: Int?
+    public let problem: String?
+    public let cleared: Bool?
+
+    public var usable: Bool { (problem ?? "").isEmpty }
+    public var raid: Bool { modes.contains("raid") }
+    public var allGaps: [String] { (gaps ?? []) + (softGaps ?? []) }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, uploader, stage, modes, gaps, perfect, views, problem, cleared
+        case softGaps = "soft_gaps"
+    }
+}
+
+public struct CopilotManualSet: Decodable, Sendable, Hashable {
+    public let id: Int
+    public let name: String
+    public let creator: String?
+    public let description: String?
+}
+
+/// 一个可选项：单份作业（`single`）或一张作业表（`list`）。
+public struct CopilotManualOption: Decodable, Sendable, Identifiable, Hashable {
+    public let key: String
+    public let kind: String
+    public let title: String
+    public let set: CopilotManualSet?
+    /// 开打前游戏要停的界面。
+    public let screen: String
+    public let jobs: [CopilotManualJob]
+    /// 默认勾选的作业。
+    public let selected: [Int]
+
+    public var id: String { key }
+    public var isList: Bool { kind == "list" }
+}
+
+public struct CopilotManualPreview: Decodable, Sendable {
+    public let token: String
+    public let expiresAt: String?
+    public let options: [CopilotManualOption]
+    public let notes: [String]?
+    /// 现在不能开打的原因；空串 = 能开打。
+    public let blocker: String?
+
+    enum CodingKeys: String, CodingKey {
+        case token, options, notes, blocker
+        case expiresAt = "expires_at"
+    }
+}

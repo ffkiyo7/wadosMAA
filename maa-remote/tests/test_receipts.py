@@ -32,6 +32,7 @@ ACTION = ROOT / "scripts" / "maa_action.py"
 CODE_RE = re.compile(r"^[a-z][a-z_]{1,39}$")
 # 首页场卡、状态条的「停止」、抄作业页的「取消」走的是 Discord 也用的 `dispatch()`。
 GUI_SHARED = {"set_stage", "skip_today", "fight_today", "run_cancel", "copilot_cancel"}
+GUI_DISPATCHERS = ("dispatch_gui", "dispatch_copilot_gui")
 # 只做转交、不自己造回执的辅助函数。
 FORWARDERS = {"_reject_phase", "_schedule_write", "config_patch"}
 
@@ -59,13 +60,15 @@ def _functions() -> dict[str, ast.FunctionDef]:
 def gui_functions() -> set[str]:
     functions = _functions()
     # 只算 `return xxx(...)` 的 xxx：`if` 里的 `valid_phase()` 这种判断不是命令。
+    # 抄作业那几条由 `dispatch_copilot_gui()` 再分一次（2026-12-06），它本身只转交。
     called = {
         node.value.func.id
-        for node in ast.walk(functions["dispatch_gui"])
+        for dispatcher in GUI_DISPATCHERS
+        for node in ast.walk(functions[dispatcher])
         if isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
         and isinstance(node.value.func, ast.Name)
     }
-    return (called & set(functions)) | GUI_SHARED
+    return (called & set(functions)) - set(GUI_DISPATCHERS) | GUI_SHARED
 
 
 def _own_returns(node: ast.FunctionDef) -> list[ast.Return]:

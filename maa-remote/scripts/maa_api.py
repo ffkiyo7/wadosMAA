@@ -61,6 +61,11 @@ DEFAULT_SSE_POLL_SECONDS = 0.5
 MAX_REQUEST_BODY_BYTES = 256 * 1024
 DEFAULT_ACTION_TIMEOUT = 25.0
 PREVIEW_ACTION_TIMEOUT = 60.0
+# 手动抄作业：解析要联网取作业、刷新练度；匹配要多翻几页作业站。都要短于隧道的 100 秒上限。
+MANUAL_ACTION_TIMEOUT = 60.0
+MANUAL_MATCH_TIMEOUT = 90.0
+MANUAL_JOB_IDS_LIMIT = 40
+_MANUAL_OPTION_RE = re.compile(r"^(?:c\d{1,9}|s\d{1,9}|singles)$")
 
 SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -105,6 +110,20 @@ def is_safe_request_id(request_id: str) -> bool:
     if not request_id or ".." in request_id or "/" in request_id or "\\" in request_id:
         return False
     return bool(SAFE_REQUEST_ID_RE.fullmatch(request_id))
+
+
+def manual_start_argv(body: Mapping[str, Any]) -> list[str] | None:
+    """`POST /api/v1/copilot/manual/start` 的参数 → `copilot manual start …`；不合法返回 None。"""
+    token, option, job_ids = body.get("token"), body.get("option"), body.get("job_ids", [])
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{12}", token):
+        return None
+    if not isinstance(option, str) or not _MANUAL_OPTION_RE.fullmatch(option):
+        return None
+    if not isinstance(job_ids, list) or len(job_ids) > MANUAL_JOB_IDS_LIMIT:
+        return None
+    if not all(isinstance(i, int) and not isinstance(i, bool) and 0 < i < 2**31 for i in job_ids):
+        return None
+    return ["copilot", "manual", "start", token, option, *(str(i) for i in job_ids)]
 
 
 def _resolve_under(base_dir: Path, candidate: Path) -> Path | None:
@@ -1382,6 +1401,103 @@ class _APIRequestHandler(BaseHTTPRequestHandler):
             hub.unsubscribe(sub)
             self.ctx.sse_closed()
 
+    def _handle_copilot_post(self, raw_path: str, body: dict[str, Any]) -> bool:
+        """`POST /api/v1/copilot/*`；处理了返回 True，不认识的路径返回 False 交回 `_handle_post`。"""
+        handler = {
+            "/api/v1/copilot/preview": self._post_copilot_preview,
+            "/api/v1/copilot/go": self._post_copilot_go,
+            "/api/v1/copilot/auto": self._post_copilot_auto,
+            "/api/v1/copilot/mark": self._post_copilot_mark,
+            "/api/v1/copilot/manual/parse": self._post_manual_parse,
+            "/api/v1/copilot/manual/match": self._post_manual_match,
+            "/api/v1/copilot/manual/start": self._post_manual_start,
+        }.get(raw_path)
+        if handler is None:
+            return False
+        handler(body)
+        return True
+
+    def _post_copilot_preview(self, body: dict[str, Any]) -> None:
+        stage = body.get("stage")
+        request_id = body.get("request_id")
+        if not isinstance(stage, str) or not stage.strip():
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少 stage 参数。")
+            return
+        if not isinstance(request_id, str) or not is_safe_request_id(request_id.strip()):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少合法的 request_id（UUID）。")
+            return
+        res = self.ctx.run_copilot_preview(stage.strip(), request_id.strip())
+        self._send_json(HTTPStatus.OK, res)
+
+    def _post_copilot_go(self, body: dict[str, Any]) -> None:
+        token = body.get("token")
+        if not isinstance(token, str) or not token.strip():
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少预览 token。")
+            return
+        argv = ["copilot", "go", token.strip()]
+        cand_id = body.get("candidate_id")
+        if cand_id is not None and str(cand_id).strip():
+            if not str(cand_id).strip().isdigit():
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "candidate_id 必须是正整数。")
+                return
+            argv.append(str(cand_id).strip())
+        res = self.ctx.run_action(argv)
+        self.server.sse_hub.notify_changed()
+        self._send_json(HTTPStatus.OK, res)
+
+    def _post_copilot_auto(self, body: dict[str, Any]) -> None:
+        if isinstance(body.get("enabled"), bool):
+            enabled = body["enabled"]
+        elif isinstance(body.get("paused"), bool):
+            enabled = not body["paused"]
+        else:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "需要布尔值 enabled 或 paused。")
+            return
+        res = self.ctx.run_action(["copilot", "auto", "on" if enabled else "off"])
+        self.server.sse_hub.notify_changed()
+        self._send_json(HTTPStatus.OK, res)
+
+    def _post_copilot_mark(self, body: dict[str, Any]) -> None:
+        stage = body.get("stage")
+        cleared = body.get("cleared")
+        if not isinstance(stage, str) or not stage.strip() or not isinstance(cleared, bool):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "需要 stage 与布尔值 cleared。")
+            return
+        if cleared:
+            argv = ["copilot", "mark-cleared", stage.strip()]
+            mode = body.get("mode")
+            if mode is not None and str(mode).strip():
+                mode_s = str(mode).strip().lower()
+                if mode_s not in ("normal", "raid", "all"):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "mode 仅支持 normal / raid / all。")
+                    return
+                argv.append(mode_s)
+        else:
+            argv = ["copilot", "unmark", stage.strip()]
+        res = self.ctx.run_action(argv)
+        self._send_json(HTTPStatus.OK, res)
+
+    def _post_manual_parse(self, body: dict[str, Any]) -> None:
+        code = body.get("code")
+        if not isinstance(code, str) or not code.strip() or len(code) > 64:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少作业代码。")
+            return
+        self._send_json(HTTPStatus.OK, self.ctx.run_action(
+            ["copilot", "manual", "parse", code.strip()], timeout=MANUAL_ACTION_TIMEOUT))
+
+    def _post_manual_match(self, body: dict[str, Any]) -> None:
+        self._send_json(HTTPStatus.OK, self.ctx.run_action(
+            ["copilot", "manual", "match"], timeout=MANUAL_MATCH_TIMEOUT))
+
+    def _post_manual_start(self, body: dict[str, Any]) -> None:
+        argv = manual_start_argv(body)
+        if argv is None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "需要 token、option 和可选的 job_ids（正整数列表）。")
+            return
+        res = self.ctx.run_action(argv)
+        self.server.sse_hub.notify_changed()
+        self._send_json(HTTPStatus.OK, res)
+
     def _handle_post(self) -> None:
         parsed = urlparse(self.path)
         raw_path = parsed.path
@@ -1477,68 +1593,7 @@ class _APIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
 
-        if raw_path == "/api/v1/copilot/preview":
-            stage = body.get("stage")
-            request_id = body.get("request_id")
-            if not isinstance(stage, str) or not stage.strip():
-                self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少 stage 参数。")
-                return
-            if not isinstance(request_id, str) or not is_safe_request_id(request_id.strip()):
-                self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少合法的 request_id（UUID）。")
-                return
-            res = self.ctx.run_copilot_preview(stage.strip(), request_id.strip())
-            self._send_json(HTTPStatus.OK, res)
-            return
-
-        if raw_path == "/api/v1/copilot/go":
-            token = body.get("token")
-            if not isinstance(token, str) or not token.strip():
-                self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少预览 token。")
-                return
-            argv = ["copilot", "go", token.strip()]
-            cand_id = body.get("candidate_id")
-            if cand_id is not None and str(cand_id).strip():
-                if not str(cand_id).strip().isdigit():
-                    self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "candidate_id 必须是正整数。")
-                    return
-                argv.append(str(cand_id).strip())
-            res = self.ctx.run_action(argv)
-            self.server.sse_hub.notify_changed()
-            self._send_json(HTTPStatus.OK, res)
-            return
-
-        if raw_path == "/api/v1/copilot/auto":
-            if isinstance(body.get("enabled"), bool):
-                enabled = body["enabled"]
-            elif isinstance(body.get("paused"), bool):
-                enabled = not body["paused"]
-            else:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "需要布尔值 enabled 或 paused。")
-                return
-            res = self.ctx.run_action(["copilot", "auto", "on" if enabled else "off"])
-            self.server.sse_hub.notify_changed()
-            self._send_json(HTTPStatus.OK, res)
-            return
-
-        if raw_path == "/api/v1/copilot/mark":
-            stage = body.get("stage")
-            cleared = body.get("cleared")
-            if not isinstance(stage, str) or not stage.strip() or not isinstance(cleared, bool):
-                self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "需要 stage 与布尔值 cleared。")
-                return
-            if cleared:
-                argv = ["copilot", "mark-cleared", stage.strip()]
-                mode = body.get("mode")
-                if mode is not None and str(mode).strip():
-                    mode_s = str(mode).strip().lower()
-                    if mode_s not in ("normal", "raid", "all"):
-                        self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "mode 仅支持 normal / raid / all。")
-                        return
-                    argv.append(mode_s)
-            else:
-                argv = ["copilot", "unmark", stage.strip()]
-            res = self.ctx.run_action(argv)
-            self._send_json(HTTPStatus.OK, res)
+        if raw_path.startswith("/api/v1/copilot/") and self._handle_copilot_post(raw_path, body):
             return
 
         if raw_path == "/api/v1/schedule":

@@ -2,7 +2,9 @@
 //  CopilotPage.swift
 //  Wado's MAA
 //
-//  自动抄作业（K13），一页三栏：关卡列表｜候选作业（单选，练度不够的标红不可选）｜准备开打 + 开打。
+//  抄作业页：右上角切「自动 / 手动」（每台 Mac 自己记）。
+//  自动（K13），一页三栏：关卡列表｜候选作业（单选，练度不够的标红不可选）｜准备开打 + 开打。
+//  手动见 `ManualCopilotView`。自动抄作业开不开放在设置页（`CopilotAutoToggleRow`）。
 //  「开打」不绑回车，点了还要过一次确认框。
 //  开打后的进度看顶部状态条和日志（`RunProgress`），这里不再手动刷新。
 //
@@ -10,7 +12,45 @@
 import SwiftUI
 import WadosMAAShared
 
+enum CopilotMode: String {
+    case auto, manual
+}
+
 struct CopilotPage: View {
+    @Environment(RunData.self) private var data
+    @AppStorage("CopilotPageMode") private var mode = CopilotMode.auto
+
+    var body: some View {
+        Group {
+            switch mode {
+            case .auto: AutoCopilotView(mode: $mode)
+            case .manual: ManualCopilotView(mode: $mode)
+            }
+        }
+        .onAppear {
+            // 首页点了某关跳过来：那是自动模式的选关。
+            if data.copilotFocus != nil { mode = .auto }
+        }
+    }
+}
+
+/// 页头右边的「自动 / 手动」。
+struct CopilotModePicker: View {
+    @Binding var mode: CopilotMode
+
+    var body: some View {
+        Picker("模式", selection: $mode) {
+            Text("自动").tag(CopilotMode.auto)
+            Text("手动").tag(CopilotMode.manual)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+    }
+}
+
+struct AutoCopilotView: View {
+    @Binding var mode: CopilotMode
     @Environment(RemoteStore.self) private var store
     @Environment(RunData.self) private var data
     @Environment(\.wmAccent) private var accent
@@ -31,7 +71,8 @@ struct CopilotPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                PageHeader(title: "自动抄作业", caption: caption) {
+                PageHeader(title: "抄作业", caption: caption) {
+                    CopilotModePicker(mode: $mode)
                     Button("规则") { showRules.toggle() }
                         .buttonStyle(WMButtonStyle())
                         .popover(isPresented: $showRules, arrowEdge: .bottom) { CopilotRules().environment(store) }
@@ -74,11 +115,11 @@ struct CopilotPage: View {
         return all.filter { $0.status != "cleared" } + all.filter { $0.status == "cleared" }
     }
 
-    /// 未通的关数边栏角标已经有了，这里只说活动；MAA 还没适配的关不列出来，只报个数。
+    /// 未通的关数边栏角标已经有了，这里只说活动；还不能自动前往的关不列出来，只报个数（手动模式能打）。
     private var caption: String? {
         let unadapted = data.copilot?.unadapted ?? 0
         let parts = [
-            data.copilot?.inActivity == true ? (unadapted > 0 ? "\(unadapted) 关待 MAA 适配" : "活动进行中") : nil,
+            data.copilot?.inActivity == true ? (unadapted > 0 ? "\(unadapted) 关只能手动抄" : "活动进行中") : nil,
             store.copilotAutoPaused ? "自动已暂停" : nil,
         ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -349,12 +390,36 @@ struct CopilotPage: View {
     }
 }
 
-/// 抄作业页右上角「规则」：自动抄作业开不开（`copilot auto on|off`），每天试几次、多久再找、
-/// 离早晚场多近就不开新的一关。数值改了就写，可撤销；开关一拨就调命令。
-struct CopilotRules: View {
+/// 设置页「抄作业」里的开关：自动抄作业开不开（`copilot auto on|off`），一拨就调命令。
+struct CopilotAutoToggleRow: View {
     @Environment(RemoteStore.self) private var store
     /// 刚拨、命令还没回来时先显示拨到的位置。
     @State private var pendingAuto: Bool?
+
+    var body: some View {
+        FormRow(
+            title: "自动抄作业",
+            help: "活动期间自动找作业、自动开打。关掉后正在打的这一关打完就停；手动抄作业不受影响"
+        ) {
+            Toggle("自动抄作业", isOn: Binding(
+                get: { pendingAuto ?? !store.copilotAutoPaused },
+                set: { on in
+                    pendingAuto = on
+                    Task {
+                        await store.perform(["copilot", "auto", on ? "on" : "off"])
+                        pendingAuto = nil
+                    }
+                }
+            ))
+            .toggleStyle(.switch).labelsHidden()
+            .disabled(pendingAuto != nil)
+        }
+    }
+}
+
+/// 自动模式右上角「规则」：每天试几次、多久再找、离早晚场多近就不开新的一关。数值改了就写，可撤销。
+struct CopilotRules: View {
+    @Environment(RemoteStore.self) private var store
 
     static let keys: Set<String> = [
         "auto_copilot_max_attempts_per_day", "activity_search_retry_minutes", "auto_copilot_min_lead_minutes",
@@ -363,26 +428,6 @@ struct CopilotRules: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            FormGroup {
-                FormRow(
-                    title: "自动抄作业",
-                    help: "活动期间自动找作业、自动开打。关掉后正在打的这一关打完就停；手动抄作业不受影响"
-                ) {
-                    Toggle("自动抄作业", isOn: Binding(
-                        get: { pendingAuto ?? !store.copilotAutoPaused },
-                        set: { on in
-                            pendingAuto = on
-                            Task {
-                                await store.perform(["copilot", "auto", on ? "on" : "off"])
-                                pendingAuto = nil
-                            }
-                        }
-                    ))
-                    .toggleStyle(.switch).labelsHidden()
-                    .disabled(pendingAuto != nil)
-                }
-            }
-            .padding(.top, -20)
             FormGroup {
                 ConfigFieldRow(key: "auto_copilot_max_attempts_per_day") { value in
                     Int(value.number ?? 0) == 0 ? "不限次数" : nil
@@ -397,7 +442,7 @@ struct CopilotRules: View {
                     lead(value, "不能开打")
                 }
             }
-            .padding(.top, -8)
+            .padding(.top, -20)
         }
         .padding(16)
         .frame(width: 460)
@@ -424,7 +469,7 @@ enum CopilotText {
     }
 
     static func state(_ row: CopilotStageRow) -> String {
-        if unsupported(row) { return "暂不支持自动前往" }
+        if unsupported(row) { return "只能手动抄" }
         return status(row).isEmpty ? "" : status(row)
     }
 
@@ -435,7 +480,7 @@ enum CopilotText {
     }
 
     static func detail(_ row: CopilotStageRow) -> String {
-        if unsupported(row) { return "暂不支持自动前往" }
+        if unsupported(row) { return "只能手动抄" }
         return reason(row) ?? (row.status == "cleared" ? "已通" : "可以去搜作业")
     }
 }

@@ -1869,6 +1869,322 @@ def copilot_go(token: str, chosen: str = "") -> tuple[bool, str, dict[str, Any]]
 
 
 # ---------------------------------------------------------------------------
+# 抄作业手动模式（2026-12-06，docs/specs/COPILOT_MANUAL_MODE.md）
+# 人把游戏停在自动战斗接受的界面，这里只解析 / 匹配作业、过手动闸门、交给 worker。
+# 不导航、不开关游戏；单份作业停在关卡详情页，作业集停在能看到那些关的地图上。
+# ---------------------------------------------------------------------------
+
+MANUAL_SCREENS = {
+    "single": "关卡详情页（右下角有「开始行动」）",
+    "list": "能看到这些关卡名的活动地图",
+}
+MANUAL_MATCH_OPTIONS = 8
+
+
+def _upcoming_unskipped(config: Config, minutes: int, at: datetime) -> PlanPhase | None:
+    """`minutes` 分钟内要开、而且**没点「跳过」**的那一场；没有返回 None。"""
+    if minutes <= 0:
+        return None
+    for phase, target in maa_common.upcoming_sessions(config, at):
+        if (target - at).total_seconds() / 60 > minutes:
+            continue
+        if effective_plan(at=target, phase=phase).get("skip"):
+            continue
+        return phase
+    return None
+
+
+def manual_blackout_reason(config: Config, at: datetime | None = None) -> str | None:
+    """手动模式的日常避让：同样提前 `copilot_blackout_minutes`，但当天那一场已点「跳过」就不算。"""
+    minutes = max(0, int(config.get("copilot_blackout_minutes", 25)))
+    phase = _upcoming_unskipped(config, minutes, at or now_beijing())
+    if phase is None:
+        return None
+    return (
+        f"{session_label(config, phase)} 就要开始了（不到 {minutes} 分钟），"
+        "等日常结束后再抄，或者先跳过这一场日常。"
+    )
+
+
+def manual_depot_reason(at: datetime | None = None) -> str | None:
+    """手动模式只在仓库对表开着时才避让 04:20–05:00。"""
+    reason = depot_window_reason(at)
+    return reason if reason and maa_schedule.depot_enabled() else None
+
+
+def manual_dispatch_blocker(config: Config, at: datetime | None = None) -> str:
+    """手动模式现在能不能开打；能返回空串。和 `dispatch_blocker()` 的区别：要求游戏**开着**。"""
+    moment = at or now_beijing()
+    for reason in (
+        manual_blackout_reason(config, moment),
+        manual_depot_reason(moment),
+        maa_upstream.client_outdated_reason(config),
+    ):
+        if reason:
+            return reason
+    if is_run_locked():
+        return f"{lock_holder_text(run_lock_holder()) or '另一个任务'}正在用游戏，等它结束"
+    online, _detail = maa_playcover.game_is_online(config)
+    if not online:
+        return "明日方舟没有在运行：先打开游戏，停在要打的界面再开始"
+    return ""
+
+
+def _manual_roster() -> tuple[dict[str, Any] | None, str]:
+    """练度只用来标缺口：森空岛刷新失败就退回上次的快照，不挡手动模式。"""
+    import maa_skland
+
+    try:
+        maa_skland.refresh_roster()
+    except Exception:  # noqa: BLE001 — (c) 手动模式练度只标缺口，刷新失败退回上次的快照
+        return maa_copilot.load_roster(), "森空岛的练度这次没刷新，缺口按上次的数据标。"
+    return maa_copilot.load_roster(), ""
+
+
+def _manual_context(config: Config) -> dict[str, Any]:
+    """当期活动、本机关卡索引、本期已通关的关（账本或森空岛整区通关）。"""
+    from maa_plan_card import current_activity_key, gamedata_activity
+
+    activity_key = current_activity_key(config)
+    prefix = maa_copilot._activity_prefix(activity_key)
+    index = maa_copilot.load_stage_index(config)
+    roster, note = _manual_roster()
+    ledger = maa_copilot.load_ledger(maa_copilot.ledger_path(activity_key)) if activity_key else None
+    if not isinstance(ledger, dict) or ledger.get("activity_key") != activity_key:
+        ledger = None
+    codes = maa_copilot.activity_stage_codes(index, prefix)
+    cleared = {
+        code for code in codes
+        if (resolved := maa_copilot.resolve_copilot_stage(code, index)) is not None
+        and not maa_copilot.ledger_pending_modes(ledger, roster, code, resolved[0], ["normal"])
+    }
+    return {
+        "activity_key": activity_key, "prefix": prefix, "index": index, "roster": roster,
+        "codes": codes, "cleared": cleared, "notes": [note] if note else [],
+        "activity": gamedata_activity(),
+    }
+
+
+def _manual_option(
+    kind: str, key: str, title: str, jobs: list[dict[str, Any]], ctx: dict[str, Any],
+    set_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """一个可选项：单份作业或一张作业表。默认勾上练度完全满足、本期还没通的关（每关一份）。"""
+    seen: set[str] = set()
+    selected: list[int] = []
+    for job in jobs:
+        job["cleared"] = job["stage"] in ctx["cleared"]
+        usable = not job["problem"] and (kind == "single" or (job["perfect"] and not job["cleared"]))
+        if usable and job["stage"] not in seen:
+            seen.add(job["stage"])
+            selected.append(job["id"])
+    return {"key": key, "kind": kind, "title": title, "set": set_summary,
+            "screen": MANUAL_SCREENS[kind], "jobs": jobs, "selected": selected}
+
+
+def _manual_save(ctx: dict[str, Any], options: list[dict[str, Any]]) -> dict[str, Any]:
+    """把选项存成一次预览（30 分钟有效），返回给 App 的那份（不带作业原文）。"""
+    now = now_beijing()
+    token = _new_search_token()
+    state = {
+        "token": token, "status": "manual", "activity_key": ctx["activity_key"],
+        "prefix": ctx["prefix"], "options": options, "created_at": now.isoformat(),
+        "expires_at": (now + maa_copilot.PREVIEW_TTL).isoformat(),
+    }
+    maa_copilot.ensure_private_dirs()
+    _prune_previews(now)
+    atomic_write_json(_preview_path(token), state)
+    os.chmod(_preview_path(token), 0o600)
+    shown = [
+        {**option, "jobs": [{k: v for k, v in job.items() if k != "candidate"} for job in option["jobs"]]}
+        for option in options
+    ]
+    return {"token": token, "expires_at": state["expires_at"], "options": shown,
+            "notes": ctx["notes"], "blocker": manual_dispatch_blocker(load_config(), now)}
+
+
+def copilot_manual_parse(code: str) -> tuple[bool, str, dict[str, Any]]:
+    """`copilot manual parse <作业代码>`：取单份作业或作业集，标出每份能不能打、缺什么。"""
+    parsed = maa_copilot.parse_copilot_code(code)
+    if parsed is None:
+        return refuse("bad_code", "这不是作业代码，请粘贴作业站上复制的神秘代码。", {})
+    kind, ident = parsed
+    config = load_config()
+    try:
+        if kind == "set":
+            summary = maa_copilot.fetch_copilot_set(ident)
+            items = maa_copilot.fetch_copilots_by_ids(summary["copilot_ids"])
+        else:
+            summary = None
+            items = {ident: maa_copilot.fetch_copilot_item(ident)}
+    except RuntimeError as exc:
+        return refuse("fetch_failed", "作业没取到：作业可能已下架，或者现在连不上作业站。", {}, detail=str(exc))
+    ctx = _manual_context(config)
+    jobs = [maa_copilot.manual_job(items[i], ctx["index"], ctx["roster"], config)
+            for i in (summary["copilot_ids"] if summary else [ident]) if i in items]
+    if summary is not None and len(jobs) < len(summary["copilot_ids"]):
+        ctx["notes"].append(f"作业集里有 {len(summary['copilot_ids']) - len(jobs)} 份作业已下架。")
+    if not jobs:
+        return refuse("fetch_failed", "作业集里的作业都取不到了。", {})
+    if summary is None:
+        option = _manual_option("single", f"c{ident}", jobs[0]["title"], jobs, ctx)
+    else:
+        option = _manual_option("list", f"s{ident}", summary["name"], jobs, ctx,
+                                {k: v for k, v in summary.items() if k != "copilot_ids"})
+    data = _manual_save(ctx, [option])
+    head = f"作业集「{summary['name']}」共 {len(jobs)} 份作业。" if summary else f"作业「{jobs[0]['title']}」。"
+    return done("manual_parsed", head, data)
+
+
+def _manual_singles(config: Config, ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """没有合适的作业集时，本期每个还没通的关挑一份练度完全满足、最热的单份作业。"""
+    act_id = str((ctx["activity"] or {}).get("id") or "")
+    if not act_id:
+        return []
+    best: dict[str, dict[str, Any]] = {}
+    for item in maa_copilot.fetch_activity_copilots(act_id):
+        job = maa_copilot.manual_job(item, ctx["index"], ctx["roster"], config)
+        if job["stage"] not in ctx["codes"] or job["stage"] in ctx["cleared"]:
+            continue
+        if job["perfect"] and not job["problem"] and job["views"] > best.get(job["stage"], {}).get("views", -1):
+            best[job["stage"]] = job
+    return [best[code] for code in ctx["codes"] if code in best]
+
+
+def _manual_add_singles(config: Config, ctx: dict[str, Any], options: list[dict[str, Any]]) -> None:
+    """作业集一组都勾不上时，在最前面补一组「按关挑的单份作业」。网络失败抛 RuntimeError。"""
+    if any(option["selected"] for option in options):
+        return
+    singles = _manual_singles(config, ctx)
+    if singles:
+        options.insert(0, _manual_option("list", "singles", "按关挑的单份作业", singles, ctx))
+
+
+def copilot_manual_match() -> tuple[bool, str, dict[str, Any]]:
+    """`copilot manual match`：按活动名搜作业集，按「能打几关」排好；都不合适就按关挑单份作业。"""
+    config = load_config()
+    ctx = _manual_context(config)
+    activity = ctx["activity"]
+    if activity is None or not ctx["prefix"]:
+        return refuse("no_activity", "现在没有活动，没有可以匹配的作业。可以直接粘贴作业代码。", {})
+    try:
+        sets = maa_copilot.search_copilot_sets(str(activity.get("name") or ""))
+        items = maa_copilot.fetch_copilots_by_ids(i for s in sets for i in s["copilot_ids"])
+        jobs = {i: maa_copilot.manual_job(item, ctx["index"], ctx["roster"], config) for i, item in items.items()}
+        ranked = [r for r in maa_copilot.rank_copilot_sets(sets, jobs, ctx["codes"], ctx["cleared"]) if r["ready"]]
+        options = [
+            _manual_option("list", f"s{r['set']['id']}", r["set"]["name"], r["jobs"], ctx, r["set"])
+            for r in ranked[:MANUAL_MATCH_OPTIONS]
+        ]
+        _manual_add_singles(config, ctx, options)
+    except RuntimeError as exc:
+        return refuse("fetch_failed", "现在连不上作业站，稍后再试。", {}, detail=str(exc))
+    if not options:
+        return refuse("no_match", "还没有找到练度够用的作业，过几个小时作业多了再试，或者粘贴作业代码。", {})
+    data = _manual_save(ctx, options)
+    return done("manual_matched", f"找到 {len(options)} 组可用的作业。", data)
+
+
+def _manual_entries(option: dict[str, Any], jobs: list[dict[str, Any]], activity_key: str, prefix: str) -> list[dict[str, Any]]:
+    """要打的条目。作业集按作业顺序，标了突袭的在普通之后加一条突袭；单份作业只打详情页当前的难度。"""
+    entries: list[dict[str, Any]] = []
+    for job in jobs:
+        if option["kind"] == "single":
+            modes = ["raid"] if job["modes"] == ["raid"] else ["normal"]
+        else:
+            modes = list(job["modes"])
+        in_activity = bool(prefix) and str(job["stage"]).startswith(f"{prefix}-")
+        for mode in modes:
+            entries.append({
+                "stage": job["stage"], "stage_id": job["stage_id"], "mode": mode,
+                "candidate": job["candidate"], "activity_key": activity_key if in_activity else "",
+            })
+    return entries
+
+
+def _load_manual_preview(token: str) -> dict[str, Any] | None:
+    if not maa_copilot.SEARCH_TOKEN_RE.fullmatch(token or ""):
+        return None
+    preview = load_json(_preview_path(token), {})
+    if not isinstance(preview, dict) or preview.get("status") != "manual":
+        return None
+    try:
+        expires = datetime.fromisoformat(str(preview.get("expires_at")))
+    except (TypeError, ValueError):
+        return None
+    return preview if now_beijing() <= expires else None
+
+
+def _manual_wanted(option: dict[str, Any], chosen: tuple[str, ...]) -> list[int] | None:
+    """勾选的作业编号（没传就用默认勾选）；有不是数字的返回 None。"""
+    if not chosen:
+        return list(dict.fromkeys(option["selected"]))
+    if not all(c.isdigit() for c in chosen):
+        return None
+    return list(dict.fromkeys(int(c) for c in chosen))
+
+
+def _manual_pick(option: dict[str, Any], chosen: tuple[str, ...]) -> tuple[list[dict[str, Any]], str]:
+    """按勾选挑作业；不合规返回 `([], 原因)`。"""
+    wanted = _manual_wanted(option, chosen)
+    if wanted is None:
+        return [], "勾选的作业编号不对。"
+    by_id = {int(job["id"]): job for job in option["jobs"]}
+    jobs = [by_id[i] for i in wanted if i in by_id]
+    if not jobs or len(jobs) != len(wanted):
+        return [], "没有勾选要打的作业。"
+    bad = next((job for job in jobs if job["problem"]), None)
+    if bad is not None:
+        return [], f"{bad['stage'] or bad['id']} 不能打：{bad['problem']}"
+    if option["kind"] == "single" and len(jobs) != 1:
+        return [], "单份作业一次只打一份。"
+    return jobs, ""
+
+
+def _manual_start_message(config: Config, option: dict[str, Any], jobs: list[dict[str, Any]], now: datetime) -> str:
+    stages = "、".join(dict.fromkeys(j["stage"] for j in jobs))
+    notes = [f"▶️ 开打 {stages}，先别动游戏。"]
+    lead = int(config.get("auto_copilot_min_lead_minutes", DEFAULT_MIN_LEAD_MINUTES))
+    soon = _upcoming_unskipped(config, lead, now)
+    if soon is not None:
+        notes.append(f"{session_label(config, soon)} 快到了，打不完会和日常撞上。")
+    if option["kind"] == "single" and jobs[0]["modes"] == ["normal", "raid"]:
+        notes.append("这份作业也适配突袭，打完切到突袭难度的详情页再开一次。")
+    return "".join(notes)
+
+
+def copilot_manual_start(token: str, key: str, *chosen: str) -> tuple[bool, str, dict[str, Any]]:
+    """`copilot manual start <预览> <选项> [作业 id…]`：过手动闸门，交给 worker 打。"""
+    preview = _load_manual_preview(token)
+    if preview is None:
+        return refuse("preview_expired", "这次的作业已经过期，请重新粘贴或匹配一次。", {})
+    option = next((o for o in preview.get("options", []) if o.get("key") == key), None)
+    if option is None:
+        return refuse("bad_option", "没找到选中的作业，请重新选一次。", {})
+    jobs, why = _manual_pick(option, chosen)
+    if why:
+        return refuse("bad_selection", why, {})
+    config = load_config()
+    blocker = manual_dispatch_blocker(config)
+    if blocker:
+        return refuse("blocked", f"现在不能开打：{blocker}。", {"blocked": blocker})
+    entries = _manual_entries(option, jobs, str(preview.get("activity_key") or ""), str(preview.get("prefix") or ""))
+    now = now_beijing()
+    search = _new_search_token()
+    state = {
+        "token": search, "status": "queued", "manual": True, "manual_kind": option["kind"],
+        "screen": option["screen"], "stage": entries[0]["stage"], "entries": entries,
+        "targets": [{"stage": j["stage"], "stage_id": j["stage_id"], "modes": j["modes"]} for j in jobs],
+        "created_at": now.isoformat(), "expires_at": (now + maa_copilot.SEARCH_TTL).isoformat(),
+        "execution_requested_at": now.isoformat(), "source": action_source(), "activity_key": "",
+    }
+    atomic_write_json(_search_path(search), state)
+    dispatch_batch(search)
+    return done("copilot_started", _manual_start_message(config, option, jobs, now),
+                {"token": search, "stages": list(dict.fromkeys(j["stage"] for j in jobs))})
+
+
+# ---------------------------------------------------------------------------
 # 配置与持久默认值（K3 / K5）—— 只给 Wado's MAA 用
 # ---------------------------------------------------------------------------
 
@@ -2253,6 +2569,23 @@ def plan_auto_stage(phase: str) -> tuple[bool, str, dict[str, Any]]:
     return done("stage_auto", _confirmation(plan, was_running, phase), {"stage": stage})
 
 
+def dispatch_copilot_gui(argv: list[str]) -> tuple[bool, str, dict[str, Any]] | None:
+    """`dispatch_gui` 里抄作业那几条（`copilot …` 去掉第一个词）；不是这类命令返回 None。"""
+    if argv == ["stages"]:
+        return copilot_stages()
+    if argv[:1] == ["preview"] and len(argv) == 2:
+        return copilot_preview(argv[1])
+    if argv[:1] == ["go"] and len(argv) in (2, 3):
+        return copilot_go(argv[1], argv[2] if len(argv) == 3 else "")
+    if argv[:2] == ["manual", "parse"] and len(argv) == 3:
+        return copilot_manual_parse(argv[2])
+    if argv == ["manual", "match"]:
+        return copilot_manual_match()
+    if argv[:2] == ["manual", "start"] and 4 <= len(argv) <= 4 + maa_copilot.MANUAL_JOB_LIMIT:
+        return copilot_manual_start(argv[2], argv[3], *argv[4:])
+    return None
+
+
 def dispatch_gui(argv: list[str]) -> tuple[bool, str, dict[str, Any]] | None:
     """只给 Wado's MAA 用的命令：回执多带一个 `data`（结构化结果）。
 
@@ -2276,12 +2609,8 @@ def dispatch_gui(argv: list[str]) -> tuple[bool, str, dict[str, Any]] | None:
         return plan_auto_stage(argv[2])
     if argv == ["run", "choices"]:
         return run_choices()
-    if argv == ["copilot", "stages"]:
-        return copilot_stages()
-    if argv[:2] == ["copilot", "preview"] and len(argv) == 3:
-        return copilot_preview(argv[2])
-    if argv[:2] == ["copilot", "go"] and len(argv) in (3, 4):
-        return copilot_go(argv[2], argv[3] if len(argv) == 4 else "")
+    if argv[:1] == ["copilot"]:
+        return dispatch_copilot_gui(argv[1:])
     if argv[:2] == ["run", "local"] and 4 <= len(argv) <= 5:
         return run_local(argv[2], argv[3], *argv[4:])
     if argv == ["schedule", "show"]:

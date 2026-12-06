@@ -746,6 +746,249 @@ def pick_perfect_candidate(
 
 
 # ---------------------------------------------------------------------------
+# 手动模式（2026-12-06，docs/specs/COPILOT_MANUAL_MODE.md）：
+# 作业代码、作业集、批量取作业、按「能打几关」给作业集排序
+# ---------------------------------------------------------------------------
+
+# 一次最多处理的作业数（一个作业集 / 一次匹配）、匹配时最多看的作业集数。
+MANUAL_JOB_LIMIT = 40
+MANUAL_SET_LIMIT = 30
+# prts 作业内容 `difficulty` 的位标记（上游 `CopilotModel.DifficultyFlags`）。
+DIFFICULTY_NORMAL = 1
+DIFFICULTY_RAID = 2
+_CODE_ID_RE = re.compile(r"^[0-9]{1,9}$")
+# 上游 `TryParseCopilotCode()` 的前缀，长的在前（免得 `prts://s` 被 `prts://` 抢先）。
+_CODE_PREFIXES: tuple[tuple[str, Literal["copilot", "set"]], ...] = (
+    ("prts://s", "set"),
+    ("prts://", "copilot"),
+    ("maa://", "copilot"),
+    ("s", "set"),
+    ("", "copilot"),
+)
+
+
+def parse_copilot_code(text: str) -> tuple[Literal["copilot", "set"], int] | None:
+    """作业站代码 → `(类型, id)`；不是作业代码返回 None。
+
+    照上游：`prts://s123` / `s123` 是作业集，`prts://123` / `maa://123` / `123` 是单份作业。
+    """
+    raw = str(text or "").strip()
+    lowered = raw.lower()
+    for prefix, kind in _CODE_PREFIXES:
+        if lowered.startswith(prefix):
+            rest = raw[len(prefix):]
+            if _CODE_ID_RE.fullmatch(rest) and int(rest) > 0:
+                return kind, int(rest)
+            return None
+    return None
+
+
+def difficulty_modes(content: dict[str, Any]) -> list[str]:
+    """作业适配的难度：空 / 0 当普通（同上游），2 只有突袭，3 两个都打。"""
+    try:
+        flags = int(content.get("difficulty") or 0)
+    except (TypeError, ValueError):
+        flags = 0
+    modes: list[str] = []
+    if flags & DIFFICULTY_NORMAL or not flags & DIFFICULTY_RAID:
+        modes.append("normal")
+    if flags & DIFFICULTY_RAID:
+        modes.append("raid")
+    return modes
+
+
+def http_post_json(url: str, payload: dict[str, Any], timeout: int = 30) -> Any:
+    """prts 的 POST 接口（作业集搜索只收 POST）。"""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"User-Agent": "Hermes-MAA/1.0", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read(8 * 1024 * 1024).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"网络错误: {exc.reason}") from exc
+
+
+def _set_summary(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    ids = [int(i) for i in raw.get("copilot_ids") or [] if isinstance(i, int) and i > 0]
+    try:
+        set_id = int(raw.get("id") or 0)
+    except (TypeError, ValueError):
+        return None
+    if set_id <= 0 or not ids:
+        return None
+    return {
+        "id": set_id,
+        "name": str(raw.get("name") or f"作业集 {set_id}")[:80],
+        "creator": str(raw.get("creator") or "")[:40],
+        "description": str(raw.get("description") or "")[:200],
+        "copilot_ids": ids[:MANUAL_JOB_LIMIT],
+    }
+
+
+def fetch_copilot_set(set_id: int, timeout: int = 30) -> dict[str, Any]:
+    """`/set/get?id=` → 作业集摘要（含作业 id 列表）。不存在、空集合都抛 RuntimeError。"""
+    payload = http_get_json(f"{PRTS_BASE}/set/get?id={int(set_id)}", timeout)
+    summary = _set_summary(payload.get("data") if isinstance(payload, dict) else None)
+    if summary is None:
+        raise RuntimeError(f"作业集 {set_id} 不存在、已下架或是空的")
+    return summary
+
+
+def search_copilot_sets(keyword: str, timeout: int = 30) -> list[dict[str, Any]]:
+    """按关键词（活动名）搜作业集，`POST /set/query`。"""
+    payload = http_post_json(
+        f"{PRTS_BASE}/set/query",
+        {"keyword": keyword, "limit": MANUAL_SET_LIMIT, "page": 1},
+        timeout,
+    )
+    inner = payload.get("data") if isinstance(payload, dict) else None
+    rows = inner.get("data") if isinstance(inner, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("prts 作业集搜索返回格式异常")
+    return [summary for row in rows if (summary := _set_summary(row)) is not None]
+
+
+def fetch_copilot_item(copilot_id: int, timeout: int = 30) -> dict[str, Any]:
+    """`/copilot/get/<id>` → 原始作业条目（`content` 仍是 JSON 字符串）。"""
+    payload = http_get_json(f"{PRTS_BASE}/copilot/get/{int(copilot_id)}", timeout)
+    inner = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(inner, dict) or not inner.get("content"):
+        raise RuntimeError(f"作业 {copilot_id} 不存在或已下架")
+    inner.setdefault("id", int(copilot_id))
+    return inner
+
+
+def fetch_copilots_by_ids(ids: Iterable[int], timeout: int = 30) -> dict[int, dict[str, Any]]:
+    """批量取作业（`/copilot/query?copilot_ids=…`，一次 50 份），按 id 索引；查不到的不在结果里。"""
+    wanted = list(dict.fromkeys(int(i) for i in ids))[: MANUAL_SET_LIMIT * MANUAL_JOB_LIMIT]
+    found: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(wanted), 50):
+        chunk = wanted[start:start + 50]
+        inner = prts_query(
+            {"copilot_ids": ",".join(str(i) for i in chunk), "limit": len(chunk)}, timeout
+        )
+        for item in inner.get("data") or []:
+            if isinstance(item, dict) and int(item.get("id") or 0) in chunk:
+                found[int(item["id"])] = item
+    return found
+
+
+def fetch_activity_copilots(act_id: str, timeout: int = 30) -> list[dict[str, Any]]:
+    """一期活动在作业站上的全部作业（`level_keyword=<活动 id>`，最多 6 页、按热度）。
+
+    服务端索引退化时 `level_keyword` 会静默返回全量（见 `fetch_stage_copilots()`），这时返回空表，
+    不拿全量冒充本期作业。
+    """
+    full_total = int(prts_query({"limit": 1}, timeout=timeout).get("total", 0) or 0)
+    items: list[dict[str, Any]] = []
+    for page in range(1, 7):
+        inner = prts_query(
+            {"level_keyword": act_id, "limit": 50, "page": page, "order_by": "hot"}, timeout=timeout
+        )
+        if int(inner.get("total", 0) or 0) >= full_total:
+            return []
+        items.extend(item for item in inner.get("data") or [] if isinstance(item, dict))
+        if not inner.get("has_next"):
+            break
+    return items
+
+
+def _job_problem(
+    stage_name: str, resolved: tuple[str, str] | None, item: dict[str, Any],
+    candidate: dict[str, Any] | None, config: Config,
+) -> str:
+    """这份作业为什么不能打；能打返回空串。"""
+    if not stage_name:
+        return "作业里没写关卡"
+    if resolved is None:
+        return f"本机的地图数据里还没有 {stage_name}，MAA 暂时打不了这关"
+    if item.get("available") is False:
+        return "作业已下架"
+    if candidate is None:
+        required = str(parse_content(item).get("minimum_required") or "")
+        if core_too_old(required, config):
+            return f"作业要求 MAA {required} 以上"
+        return "作业内容无效（没有干员）"
+    return ""
+
+
+def _job_doc_title(content: dict[str, Any], copilot_id: int) -> str:
+    doc = content.get("doc")
+    title = doc.get("title") if isinstance(doc, dict) else None
+    return str(title or f"作业 {copilot_id}")[:120]
+
+
+def manual_job(
+    item: dict[str, Any], index: dict[str, Any], roster: dict[str, Any] | None, config: Config
+) -> dict[str, Any]:
+    """一份作业在手动模式里的样子：关卡、适配难度、练度缺口、能不能打（`problem` 空 = 能打）。
+
+    `candidate` 原样留给 worker（`execution_uri()` / `_prepare_list_file()` 要 id 和 `stage_name`）。
+    """
+    content = parse_content(item)
+    copilot_id = int(item.get("id") or 0)
+    stage_name = str(content.get("stage_name") or "").strip()
+    resolved = resolve_copilot_stage(stage_name, index) if stage_name else None
+    stage_id, stage = resolved if resolved is not None else ("", stage_name)
+    candidate = evaluate_candidate(item, roster, config)
+    scored = candidate or {"id": copilot_id, "stage_name": stage_name}
+    return {
+        "id": copilot_id,
+        "title": _job_doc_title(content, copilot_id),
+        "uploader": str(item.get("uploader") or "")[:40],
+        "stage": stage,
+        "stage_id": stage_id,
+        "modes": difficulty_modes(content),
+        "gaps": list(scored.get("gaps") or []),
+        "soft_gaps": list(scored.get("soft_gaps") or []),
+        "perfect": candidate is not None and is_perfect(candidate),
+        "views": int(item.get("views") or 0),
+        "problem": _job_problem(stage_name, resolved, item, candidate, config),
+        "candidate": scored,
+    }
+
+
+def rank_copilot_sets(
+    sets: list[dict[str, Any]],
+    jobs: dict[int, dict[str, Any]],
+    activity_codes: Iterable[str],
+    cleared: Iterable[str],
+) -> list[dict[str, Any]]:
+    """作业集按「能打几关」排序，只留本期活动的作业。
+
+    排序：练度完全满足、还没通的关多的在前；再看完全满足的关数、缺口总数、热度。
+    一关都不涉及本期活动的作业集丢掉。
+    """
+    codes = set(activity_codes)
+    done = set(cleared)
+    ranked: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+    for summary in sets:
+        mine = [jobs[i] for i in summary["copilot_ids"] if i in jobs and jobs[i]["stage"] in codes]
+        if not mine:
+            continue
+        ready = {job["stage"] for job in mine if job["perfect"] and not job["problem"]}
+        fresh = ready - done
+        gaps = sum(len(job["gaps"]) + len(job["soft_gaps"]) for job in mine)
+        views = sum(job["views"] for job in mine)
+        option = {"set": {k: v for k, v in summary.items() if k != "copilot_ids"},
+                  "jobs": mine, "ready": len(ready), "fresh": len(fresh)}
+        ranked.append(((len(fresh), len(ready), -gaps, views), option))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [option for _key, option in ranked]
+
+
+# ---------------------------------------------------------------------------
 # 目标集合（四期 2b）：当期活动前缀在本地索引里的全部关，按打的顺序排好
 # ---------------------------------------------------------------------------
 
