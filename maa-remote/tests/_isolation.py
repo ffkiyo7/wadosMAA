@@ -27,21 +27,16 @@ MaaResource 路径这些常量，晚一步就已经指向线上了。
 
 两个异常都继承 `BaseException`：脚本里大量 `except Exception` 吞不掉它们，
 用例一定会红。
-
-唯一故意留的口子：本解释器没有 PyYAML 时，`yaml_python()` 借 Hermes venv 的解释器
-**只做 YAML 解析**（子进程从 stdin 读文本，不读任何状态文件）。
 """
 
 from __future__ import annotations
 
 import atexit
-import functools
 import importlib.util
 import os
 import pwd
 import shutil
 import site
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -273,17 +268,3 @@ def guard_devices() -> list:
 needs_tomllib = unittest.skipUnless(
     importlib.util.find_spec("tomllib") is not None, "需要 Python 3.11+ 的 tomllib"
 )
-
-
-@functools.lru_cache(maxsize=None)
-def yaml_python() -> Path | None:
-    """能 `import yaml` 的解释器：优先本解释器，其次 Hermes venv；都没有返回 None。"""
-    if importlib.util.find_spec("yaml") is not None:
-        return Path(sys.executable)
-    candidate = REAL_HOME / ".hermes" / "hermes-agent" / "venv" / "bin" / "python"
-    if not candidate.is_file():
-        return None
-    probe = subprocess.run(
-        [str(candidate), "-c", "import yaml"], capture_output=True, check=False
-    )
-    return candidate if probe.returncode == 0 else None

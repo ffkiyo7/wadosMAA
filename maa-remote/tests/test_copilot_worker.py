@@ -1582,7 +1582,6 @@ class CopilotDowngradeGuardTests(unittest.TestCase):
         targets = [
             *sorted((ROOT / "scripts").glob("*.py")),
             ROOT / "state" / "config.json",
-            ROOT / "skills" / "games" / "maa-operator" / "SKILL.md",
             ROOT / "README.md",
             ROOT / "docs" / "DEV_GUIDE.md",
         ]

@@ -26,7 +26,7 @@
 1. **C 自动定关打分**：库存都够时改按「库存能撑天数」排序（基线：糖组 ~148 天、化合切削液 ~231 天、RMA70-12 ~110 天；一图流 / 企鹅物流接口口径见 `maa-remote/docs/spikes/yituliu-2026-09-08.md`）。
 2. **D 抄作业收敛**（需先和用户确认，12-06 已上线自动/手动并存）：是否仍删除活动上线自动抄作业、自动暂停与让路，保留手动派发；并处理抄作业导航通用化（进度未知不当未通、区域入口不靠固定裁剪）。
 3. **L0 直接读 `asst.log` 回调**（约 2.5–3 天，方案见 `maa-remote/docs/spikes/ASST_LOG_CALLBACK_2026-11-28.md`）：先影子对照，替代正则解析；顺带修代理失误批次数少算与掉落识别失败未告警。
-4. **减法收尾**：清理残留 Discord 代码、`deploy.py` 旧 Hermes 模式与 `SKILL.md`、`roguelike.json` 残留、7900 字节回执上限、Mac App `RemoteConfig.autoPython` 回落 Hermes venv；#62 稳定后删旧摆窗救法。
+4. **减法收尾**：清理残留 Discord 代码、`roguelike.json` 残留、7900 字节回执上限、Mac App `RemoteConfig.autoPython` 回落 Hermes venv；#62 稳定后删旧摆窗救法。
 5. **11-25 Review 残项**：`docs/REVIEW_2026-11-25.md` 中未修项（G1/G2/G4–G7/G10/G11、X2–X12、§5 公开仓脱敏）与主关空跑补跑未检查登录态。
 
 ## 常用运维与回滚

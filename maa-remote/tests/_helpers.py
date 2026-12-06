@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
-import unittest
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -21,42 +20,29 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 # 必须先于任何 scripts/ 模块：把 HOME 换成临时目录，碰真实 home / 外网当场炸。
-import _isolation  # noqa: E402
+import _isolation  # noqa: E402, F401
 import maa_clearing  # noqa: E402
 import maa_common  # noqa: E402
 import maa_copilot  # noqa: E402
 import maa_daily  # noqa: E402
 import maa_farming  # noqa: E402
 import maa_gamedata  # noqa: E402
-import deploy  # noqa: E402
 
 
 BEIJING = ZoneInfo("Asia/Shanghai")
-
-# deploy 校验 config.yaml 要 PyYAML。本解释器没有时 `parse_yaml()` 会去找
-# `deploy.HERMES_VENV_PYTHON`——那是临时 HOME 下的路径，不存在；`start_module_patches()`
-# 把它指到 `_isolation.yaml_python()` 找到的解释器（只做解析，不读状态）。都没有就跳过，
-# 不能让「缺 PyYAML 的 RuntimeError」冒充用例期望的 RuntimeError 混过去。
-_YAML_PYTHON = _isolation.yaml_python()
-needs_yaml = unittest.skipUnless(
-    _YAML_PYTHON is not None, "需要 PyYAML：本解释器和 Hermes venv 都没有"
-)
 
 
 def start_module_patches() -> list:
     """启动每个测试模块都要的模块级桩，返回 patcher 列表（交给 `stop_patches()`）。
 
-    - PyYAML：见 `_YAML_PYTHON`。
     - 整套单测**一条都不许碰网**（DEV_GUIDE §9）。`maa_farming` 的抓取层默认把缓存写进
-      线上 `~/.hermes/state/maa/farming/`，所以一条漏了打桩的用例既会打一图流，
+      线上 `~/.wados-maa/state/maa/farming/`，所以一条漏了打桩的用例既会打一图流，
       又会往运行时状态里塞一份带假时间戳的缓存。这里把网络出口整个封死，
       需要自己造响应的用例（`FarmingFetchTests`）再在 `with` 里覆盖它。
     - 游戏数据同理：不许抓 ArknightsGameData，也不许读写线上 `copilot/gamedata.json`。
       默认给一份月行水上（SR）的小地形，要别的地形的用例自己 patch `load_layout`。
     """
     patches = []
-    if _YAML_PYTHON is not None:
-        patches.append(patch.object(deploy, "HERMES_VENV_PYTHON", _YAML_PYTHON))
     patches.append(patch.object(
         maa_farming,
         "_http_json",

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "about": "最后一次真机跑通时各组件的版本。只做记录和漂移检测（deploy.py --check 的 versions 键），不锁版本。更新流程见 docs/DEV_GUIDE.md §7.1。",
+  "about": "最后一次真机跑通时各组件的版本。只做记录和漂移检测（deploy.py --standalone --check 的 versions 键），不锁版本。更新流程见 docs/DEV_GUIDE.md §7.1。",
   "components": {
     "maa-cli": {
       "version": "v0.7.5",
@@ -23,11 +23,6 @@
       "verified_at": "2026-11-04",
       "source": "docs/DEV_GUIDE.md §0.5（VERN 协议版本；2026-11-04 游戏没在跑，未真机读回）",
       "checked_by_deploy": false
-    },
-    "Hermes": {
-      "version": "f6b3e394b7c9e5219fbea7281f65e01b48402631",
-      "verified_at": "2026-11-04",
-      "source": "git -C ~/.hermes/hermes-agent rev-parse HEAD"
     },
     "BetterDisplay": {
       "version": "5.0.1",
