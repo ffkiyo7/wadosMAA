@@ -167,7 +167,6 @@ struct AdvancedSection: View {
                             Text("线上").tag(true)
                         }
                         .pickerStyle(.segmented).labelsHidden().fixedSize()
-                        .help("切到线上之前先读 PLAN_MACGUI 的 S7")
                     }
                     FormRow(title: "HERMES_HOME", sub: RemoteConfig.hermesHome.path) {
                         TextField("HERMES_HOME", text: $hermesHome, prompt: Text("开发副本"))

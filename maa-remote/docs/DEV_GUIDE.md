@@ -610,22 +610,22 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 当时由 `maa_schedule.py` 对齐早晚场时间。当时在册：`3ba48fb85d0b`（活动作业监控）、`b2f15f13589f`（仓库对表）、`03d5e98ce8d4`（计划卡·早，**没有 workdir**，待 `hermes cron update` 补 `--workdir ~/.hermes/state/maa/am` 或重建；不改也能按小时兜底成 `am`）、`50cd1fb095f2`（日常早）、`4f48cf619d9f`（日常晚）。以 `hermes cron list` 为准。
 
 ## 8. 不可破坏的不变量
-改任何代码前先读这张表。由 `tests/test_structure.py` 守着：每条的「落点」必须用反引号写明一个真实存在的测试（`test_*` 函数、`*Tests` 类或 `tests/test_*.py`），测试改名、删了却没改这里会红；现有 14 条缺测试，登记在白名单 `invariants.missing_tests` 里，只减不增（§9「结构护栏」）。**编号固定**（代码、测试、GUI 和其他文档按编号引用），删掉的编号不复用。来由在 [incidents/](./incidents/README.md)，表里标「来由」的那一列。
+改任何代码前先读这张表。由 `tests/test_structure.py` 守着：每条的「落点」必须用反引号写明一个真实存在的测试（`test_*` 函数、`*Tests` 类或 `tests/test_*.py`），测试改名、删了却没改这里会红；白名单 `invariants.missing_tests` 只减不增，现已清零（§9「结构护栏」）。**编号固定**（代码、测试、GUI 和其他文档按编号引用），删掉的编号不复用。来由在 [incidents/](./incidents/README.md)，表里标「来由」的那一列。
 
 ### 8.1 日常执行与任务文件
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
-| 1 | `stone = 0`，永不提供任何入口 | `render_daily_toml` 字面量 + `normalize_plan` 强制 + 技能第 3 条 | — |
+| 1 | `stone = 0`，永不提供任何入口 | `render_daily_toml` 字面量 + `normalize_plan` 强制 + `test_task_order_and_screenshot_guardrail` / `test_no_downgrade_switch_is_ever_editable` | — |
 | 2 | `medicine = 0`，只用 `medicine_expire_days` 吃临期药；设置填 0 原样写 0（MaaCore 里 0 = 不吃临期药），不抬成 1 | 同上；`set_medicine()` 返回 `ok:false`；`test_zero_expire_days_eats_no_expiring_medicine_at_all` | — |
-| 3 | `series = 0`（MaaCore 选当前理智支持的最大连战） | `render_daily_toml` 字面量 | — |
+| 3 | `series = 0`（MaaCore 选当前理智支持的最大连战） | `render_daily_toml` 字面量 + `test_task_order_and_screenshot_guardrail` / `test_the_safety_literals_are_untouched_by_reporting` | — |
 | 4 | 基建 `mode = 0` 实时排班、七类设施，不用无人机 / 不补碎片订单 / 宿舍不刷信赖；宿舍确认条由用户资源 `InfrastDormDoubleConfirmButton` 接管，所在的 `resource/tasks/tasks.json` 必须被 `--check` 逐字节守住、不得进豁免名单 | `render_daily_toml` + `infrast-smoke.toml` + `test_deploy_check_skips_daily_toml_but_still_guards_tasks_json` | [2026-09-01](./incidents/2026-09-01-infrast-dorm-confirm-unverified.md) |
-| 5 | 截图在 `maa run` 之后、关游戏之前；CloseDown 不进任务链 | `execute()` 步骤 9/10 | — |
-| 5b | 日常战报截图必须 OCR 确认在主页；抄作业不受此约束 | `capture_home_screenshot()` / `verify_home_screenshot()` | — |
-| 5c | `Custom` 的 `task_names` 每项都带 `Home@` 前缀 | `HOME_TASK_NAMES` + `daily.toml` 注释 | [2026-08-02](./incidents/2026-08-02-home-quickswitch-custom-error.md) |
-| 9 | 原始 CLI 文本不进 Discord | `progress_content` / `extract_summary` / `_copilot_summary` 是唯一出口 | — |
-| 10 | 开跑后快照即冻结，改计划不影响本场 | `runs/<date>-<phase>.json` + 内存 plan | — |
-| 11 | 所有 maa-cli 子进程显式注入 `MAA_CONFIG_DIR`（macOS 默认目录不是 `~/.config/maa-cli`） | `maa_subprocess_env()` | — |
-| 12 | 日常 `maa run` 剔除代理；`maa update` / brew 保留代理 | `maa_subprocess_env(keep_proxy=…)` | [2026-08-16](./incidents/2026-08-16-maa-update-without-proxy.md) |
+| 5 | 截图在 `maa run` 之后、关游戏之前；CloseDown 不进任务链 | `execute()` 步骤 9/10 + `test_daily_screenshot_runs_before_close_game` / `test_task_order_and_screenshot_guardrail` | — |
+| 5b | 日常战报截图必须 OCR 确认在主页；抄作业不受此约束 | `capture_home_screenshot()` / `verify_home_screenshot()` + `test_real_home_capture_is_accepted` / `test_home_gate_does_not_touch_copilot` | — |
+| 5c | `Custom` 的 `task_names` 每项都带 `Home@` 前缀 | `HOME_TASK_NAMES` + `daily.toml` 注释 + `test_task_order_and_screenshot_guardrail` | [2026-08-02](./incidents/2026-08-02-home-quickswitch-custom-error.md) |
+| 9 | 原始 CLI 文本不进通知与战报正文 | `progress_content` / `extract_summary` / `_copilot_summary` + `test_progress_and_summary_translate_cli_events` | — |
+| 10 | 开跑后快照即冻结，改计划不影响本场 | `runs/<date>-<phase>.json` + 内存 plan + `test_plan_snapshot_is_frozen_after_start` | — |
+| 11 | 所有 maa-cli 子进程显式注入 `MAA_CONFIG_DIR`（macOS 默认目录不是 `~/.config/maa-cli`） | `maa_subprocess_env()` + `test_every_maa_subprocess_passes_explicit_env` | — |
+| 12 | 日常 `maa run` 剔除代理；`maa update` / brew 保留代理 | `maa_subprocess_env(keep_proxy=…)` + `test_maa_update_keeps_proxy_when_requested` / `test_upstream_proxy_fills_in_only_for_update_calls` | [2026-08-16](./incidents/2026-08-16-maa-update-without-proxy.md) |
 | 44 | `drops` 上限只在有实测缺口时写，itemId 过 `SAFE_ITEM_ID_RE`；第二个 Fight 块永不带 `drops`、只在第一块有上限时渲染；`medicine/stone/series` 由 `_fight_block()` 一处写死；战报第二块 key 是 `Fight2` | `render_daily_toml()` / `_drops_table()` / `_fight_block()` / `farming_sections()` + `FarmingDropsTests` | — |
 | 51 | 配置里的字符串列表写进任务文件前必须过白名单（`SAFE_MALL_ITEM_RE`，不合规静默丢弃不抛）；布尔走 `_toml_bool()`。渲染器不接受没校验过的外部字符串 | `_mall_item_list()` / `_toml_bool()` + `AwardAndMallOptionTests` | — |
 | 59 | 主页入口永不切界面主题，纯源石兑换弹窗只点 ✗：9 个 `<入口>-Entry` 的 `onErrorNext` 不含 `SwitchTheme`；`OriginiteExchangeCancel` 的 `specificRect` 整个在 x ≤ 940；`<入口>Sanrio` 带 `rectMove` 把点击收进模板中间、离边 ≥ 1/5（终端离上沿 ≥ 25px） | `config/maa-cli/resource/tasks/tasks.json` + `test_sanrio_theme_entries_never_switch_theme_and_ship_their_templates` / `test_originite_exchange_popup_is_only_ever_cancelled` | [2026-11-02](./incidents/2026-11-02-home-theme-template.md)、[2026-11-05](./incidents/2026-11-05-originite-exchange-popup.md)、[2026-11-10](./incidents/2026-11-10-sanrio-home-layout-shift.md) |
@@ -649,7 +649,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 ### 8.3 Discord 与按钮（及解耦后通知出口）
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
-| 6 | 按钮脚本必须 < 20s 返回 | `run_now()` / `copilot_*` 用 `Popen`；活动关探测 0.7s | — |
+| 6 | 动作派发脚本异步启动长任务，不阻塞调用方 | `run_local()` / `run_start()` / `dispatch_batch()` / `start_copilot_search()` / `upstream_update()` 用 `Popen` + `test_action_long_runs_spawn_via_popen` | — |
 | 7 | **切线后退役（编号不复用）**：独立模式不再写 `buttons.json`；过渡期 `buttons.json` 只能 merge，计划卡只碰 `hermes:btn:maa:` 前缀 | `maa_plan_card.main()` | — |
 | 8 | **切线后退役（改由结构化白名单替代，编号不复用）**：过渡期下拉值经 `select_args` 查表，不直通 argv；场次写死在登记表 argv 里 | adapter 补丁 + `_stage_select()` + `_copilot_card_components()` + `test_every_control_carries_its_own_phase` | — |
 | 14 | **切线后退役（编号不复用）**：过渡期抄作业按钮前缀 `hermes:btn:maa-copilot:`，过期由 `prune_expired_searches()` 清 | `maa_copilot.BUTTON_PREFIX` | — |
@@ -662,7 +662,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
 | 13 | 抄作业与日常互斥（`run.lock`），场次前 `copilot_blackout_minutes` 内拒绝派发。闸门只有一份 `dispatch_blocker()`，三处各查一次：`start_copilot_search()`（被挡什么都不写）、`cmd_search()`（被挡改 `scheduled` 写原因）、`cmd_run_batch()`（抢到锁后只查三条时间闸门） | `dispatch_blocker()` + worker `run_lock(blocking=False)` + `test_the_gate_has_exactly_one_implementation` / `ManualCopilotPathTests` | — |
-| 23 | Depot 不在计划卡链路内跑，独立定时任务只做 7 天到期检查；日常抢锁失败必须写 `last_lock_conflict_*`、发 Discord、写一行 `lock_conflict` 索引（#74）、返回失败；`merge_last_run()` 必须持专用锁 | `maa_depot.main()` / `report_lock_conflict()` / `last_run_lock()` | — |
+| 23 | Depot 不在计划卡链路内跑，独立定时任务只做 7 天到期检查；日常抢锁失败必须写 `last_lock_conflict_*`、发通知、写一行 `lock_conflict` 索引（#74）、返回失败；`merge_last_run()` 必须持专用锁 | `maa_depot.main()` / `report_lock_conflict()` / `last_run_lock()` + `test_cron_entry_checks_due_without_starting_depot_early` / `test_conflict_is_recorded_without_overwriting_the_active_status` / `test_last_run_merge_holds_its_dedicated_lock` | — |
 | 24 | 每条自动链路在拿到锁之后、`launch_game()` 之前探测游戏进程，在跑就跳过并发 Discord、写 `last_run`（日常 `skipped`/`game_busy`；Depot `skipped_busy` 不动 `snapshot_at`；抄作业放回 `scheduled`）。`now` 永不跳过。探测永不抛、预算 `game_probe_timeout`，不复用 `wait_for_game()` / `settle_game_window()`，实现只有一份 | `game_is_online()` + `report_game_busy()` + `AUTO_PHASES` + `test_there_is_exactly_one_probe_implementation` | — |
 | 36 | 每开新一关前查距下一场是否够 `auto_copilot_min_lead_minutes`；三条时间闸门（blackout / Depot 窗口 / 时间预算）只有一份，在 `maa_action.py` | `min_lead_reason()` / `_copilot_blackout_reason()` / `depot_window_reason()` + `CopilotTimeBudgetTests` | — |
 | 60 | 上游更新只有一份（`maa_upstream.run_update()`），全库只有它调 `maa update` / `hot-update` / `brew upgrade`，期间持 `run.lock`。开跑前 `hard_block()` 只在钉住项被改、或上次更新不自洽时拒跑；开发副本只检查不更新 | `run_update()` / `hard_block()` / `update_gate()` + `tests/test_upstream.py` | [2026-08-26](./incidents/2026-08-26-maaresource-out-of-sync.md)、[2026-09-07](./incidents/2026-09-07-hot-update-libgit2-proxy.md) |
@@ -695,7 +695,7 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 ### 8.7 理智让路与 Depot
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
-| 22 | Depot 只有退出成功、任务 Completed、有 `done=true` 非空库存且清理成功才替换真值 | `run_depot()` / `parse_depot_output()` | — |
+| 22 | Depot 只有退出成功、任务 Completed、有 `done=true` 非空库存且清理成功才替换真值 | `run_depot()` / `parse_depot_output()` + `test_parser_accepts_only_the_final_complete_depot_callback` / `test_failed_real_scan_never_calls_the_snapshot_writer` | — |
 | 26 | 刷理智与剿灭是两个独立开关；理智让路只摘刷理智、永远保留剿灭；估算失败照常刷 | `render_daily_toml` 的两个 `if` + `attach_sanity_yield()` + `SanityYieldTests` | — |
 | 27 | 理智让路的判据只有「估算理智 < 默认关 `apCost`」；任何读不出 → `farming = True`；让路必须写明理由 | `attach_sanity_yield()` + `test_an_unreadable_estimate_farms_as_usual` / `test_a_throwing_probe_never_takes_the_farming_block_away` | — |
 | 53 | 练度后备快照读不到的字段一律按「不满足」（`source == "operbox"` 时技能与模组记硬缺口）；落单独文件、取 `fetched_at` 新的一份；OperBox 失败不影响 Depot | `load_roster()` / `check_op_requirements()` / `skland_unavailable()` / `run_operbox()` + `OperBoxFallbackTests` / `OperBoxRosterTests` | — |
@@ -705,8 +705,8 @@ hermes cron create "0 14 * * *"  --name "MAA 日常·晚" --script maa_daily.py 
 | # | 不变量 | 落点 | 来由 |
 |---|---|---|---|
 | 15 | 三个降级开关（忽略练度 / 理智药 / 助战）一个都不许出现，连字面量都不许进脚本；只接受 `ratio == 1.0` 且无软硬缺口的作业 | `_fight_one()` + `pick_perfect_candidate()` + `CopilotDowngradeGuardTests` | — |
-| 16 | 森空岛 / 鹰角 token 永不经 Discord、argv、agent；`copilot/` 下文件 0600 | `maa_skland.py` | — |
-| 17 | 抄作业关卡只接受本地 `stage_index` 精确查表，不猜别名 | `valid_copilot_stage()` | — |
+| 16 | 森空岛 / 鹰角 token 永不经通知、argv、agent；`copilot/` 下文件 0600 | `maa_skland.py` + `test_skland_files_are_0600_after_link` / `test_skland_cli_never_accepts_token_in_argv` | — |
+| 17 | 抄作业关卡只接受本地 `stage_index` 精确查表，不猜别名 | `valid_copilot_stage()` + `test_valid_copilot_stage_uses_exact_stage_index_lookup` | — |
 | 18 | 自动与 `copilot find` / `copilot go` 都只接受完全满足的作业（手动模式 §5.8 照官方自动战斗：缺练度只标出来、不挡，见 #83），搜索绕过 12h 缓存；每关开打前复核活动 key（`current_activity_key()`，和排轮同一来源，见 #80）与实时理智 | `pick_perfect_candidate()` + `_recheck_before_stage()` + `ManualCopilotPathTests` | — |
 | 20 | 收掉未打完的一轮必须连续 2 次空快照，收掉了才发一条静默通知；活动结束本身不发（截止提醒见 #81） | `EMPTY_OBSERVATIONS_BEFORE_IDLE` + `test_the_activity_ending_needs_two_empty_snapshots` / `test_retiring_an_unfinished_round_at_the_end_still_says_so` | — |
 | 21 | 森空岛失败文案必须带原始错误 | `fetch_roster()` 的 `detail` + `test_link_guidance_keeps_the_original_failure_cause` | — |
