@@ -122,7 +122,6 @@
       "maa_farming.candidate_stages": {"complexity": 34, "lines": 79},
       "maa_farming.farming_note": {"complexity": 22, "lines": 44},
       "maa_farming.farming_result": {"complexity": 51, "lines": 196},
-      "maa_gamedata.extract_layout": {"complexity": 24, "lines": 35},
       "maa_ios_resign._build_and_install": {"complexity": 24, "lines": 122},
       "maa_plan_card._open_side_stories": {"complexity": 20, "lines": 50},
       "maa_plan_card._stage_choices": {"complexity": 16, "lines": 30},

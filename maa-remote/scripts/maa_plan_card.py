@@ -1023,13 +1023,16 @@ def _scheduled_stages() -> dict[str, str]:
     }
 
 
-def _cleared_text(stage: str, modes: Sequence[str], prefix: str) -> str:
-    """突袭功能关掉时，活动关的「已通」只覆盖普通难度——卡上必须写明白，
+def _cleared_text(
+    stage: str, modes: Sequence[str], prefix: str, *, has_raid: bool | None = None
+) -> str:
+    """突袭功能关掉时，带突袭的活动关「已通」只覆盖普通难度——卡上必须写明白，
     否则看到 ✅ 会以为突袭也打过了（`copilot_raid_switch_task` 为空）。"""
     import maa_clearing
 
     raid_off = (
         "raid" not in modes
+        and has_raid is not False
         and bool(prefix)
         and maa_clearing.stage_nav_prefix(stage) == prefix
     )
@@ -1037,14 +1040,20 @@ def _cleared_text(stage: str, modes: Sequence[str], prefix: str) -> str:
 
 
 def _pending_status(
-    stage: str, stage_id: str, modes: Sequence[str], pending: list[str], ctx: dict[str, Any]
+    stage: str,
+    stage_id: str,
+    modes: Sequence[str],
+    pending: list[str],
+    ctx: dict[str, Any],
+    *,
+    has_raid: bool | None = None,
 ) -> tuple[str, str]:
     """已适配的关此刻的状态：已通 / 排程 / 今日上限 / 突袭待补 / 练度不够 / 锁着 / 待抄。"""
     failure = ctx["stage_state"].get(stage)
     gaps = list(failure.get("gaps") or []) if isinstance(failure, dict) else []
     capped = maa_copilot.daily_capped_modes(ctx["ledger"], stage, pending, ctx["config"], ctx["at"])
     if not pending:
-        return "cleared", _cleared_text(stage, modes, ctx["prefix"])
+        return "cleared", _cleared_text(stage, modes, ctx["prefix"], has_raid=has_raid)
     if stage in ctx["scheduled"]:
         return "scheduled", f"⏳ 排程 {ctx['scheduled'][stage]}"
     if capped:
@@ -1079,7 +1088,8 @@ def _stage_row(stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         # 与其发一个点了必失败的选项，不如在一览里说清楚。
         status, text = "not_indexed", "⛔ 不在本地关卡索引里"
     else:
-        modes = maa_clearing.required_modes(stage, ctx["prefix"], ctx["config"])
+        has_raid = maa_copilot.stage_has_raid(resolved[0], ctx["index"], ctx["layout"])
+        modes = maa_clearing.required_modes(stage, ctx["prefix"], ctx["config"], has_raid=has_raid)
         pending = maa_copilot.ledger_pending_modes(ledger, roster, stage, resolved[0], modes)
         # 和 watcher 同一把尺子（`collect_targets()`）：森空岛区域进度能精确到
         # 「链上前 N 关」时，手打过的关普通难度算过了。森空岛不分突袭，突袭仍看记账。
@@ -1090,7 +1100,7 @@ def _stage_row(stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
             pending = [mode for mode in pending if mode != "normal"]
         entry = (ledger.get("stages") or {}).get(stage)
         marked = isinstance(entry, dict) and any(entry.get(mode) for mode in ("normal", "raid"))
-        status, text = _pending_status(stage, resolved[0], modes, pending, ctx)
+        status, text = _pending_status(stage, resolved[0], modes, pending, ctx, has_raid=has_raid)
     return {
         "stage": stage,
         "code": resolved[1] if resolved else "",

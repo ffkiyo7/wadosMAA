@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal, TypedDict, cast
 
+import maa_gamedata
 import maa_upstream
 from maa_common import (
     BEIJING,
@@ -75,8 +76,85 @@ class StaleActivityError(RuntimeError):
 # Stage index (local Tile-Pos is the authoritative code -> stageId mapping)
 # ---------------------------------------------------------------------------
 
+STAGE_INDEX_SCHEMA = 2
+_NATURAL_NUM_RE = re.compile(r"(\d+)")
+
+
+def _natural_stage_key(stage_id: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural sort key so `act56side_01` sorts after `act1dp_s01` / `act9side_01`."""
+    parts: list[tuple[int, int | str]] = []
+    for token in _NATURAL_NUM_RE.split(str(stage_id or "")):
+        if not token:
+            continue
+        if token.isdigit():
+            parts.append((1, int(token)))
+        else:
+            parts.append((0, token))
+    return tuple(parts)
+
+
+def _activity_start(stage_id: str, activities: dict[str, Any]) -> int | None:
+    act_id = maa_gamedata.act_id_of(stage_id)
+    info = activities.get(act_id) if act_id else None
+    if not isinstance(info, dict):
+        return None
+    try:
+        return int(info["start"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _prefer_stage(current: str, candidate: str, activities: dict[str, Any]) -> bool:
+    """Whether `candidate` should win over `current` when two events reuse a code."""
+    cur_start = _activity_start(current, activities)
+    new_start = _activity_start(candidate, activities)
+    if cur_start is not None and new_start is not None and cur_start != new_start:
+        return new_start > cur_start
+    return _natural_stage_key(candidate) >= _natural_stage_key(current)
+
+
+def _raid_stage_id_from_tile(path: Path) -> str:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("stageId"):
+            return str(data["stageId"]).split(maa_gamedata.RAID_VARIANT_MARK, 1)[0]
+    except (OSError, ValueError):
+        pass
+    return path.name.split(maa_gamedata.RAID_VARIANT_MARK, 1)[0]
+
+
+def _scan_tile_dir(
+    tile_dir: Path, activities: dict[str, Any]
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Scan one `Arknights-Tile-Pos` directory deterministically."""
+    layer_codes: dict[str, str] = {}
+    layer_stages: dict[str, str] = {}
+    raid_stages: set[str] = set()
+    for path in sorted(tile_dir.glob("*.json")):
+        if maa_gamedata.RAID_VARIANT_MARK in path.name:
+            base_id = _raid_stage_id_from_tile(path)
+            if base_id:
+                raid_stages.add(base_id)
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        stage_id = str(data.get("stageId") or "")
+        code = str(data.get("code") or "")
+        if not stage_id or not code:
+            continue
+        prev = layer_codes.get(code)
+        if prev is None or _prefer_stage(prev, stage_id, activities):
+            layer_codes[code] = stage_id
+        layer_stages.setdefault(stage_id, code)
+    return layer_codes, layer_stages, raid_stages
+
+
 def resource_signature(config: Config) -> str:
-    """Signature of the local Maa resource tree (version.json + dir mtime)."""
+    """Signature of the local Maa resource tree + gamedata layout."""
     parts: list[str] = []
     for res_dir in _resource_dirs(config):
         version = load_json(res_dir / "version.json", {})
@@ -89,41 +167,48 @@ def resource_signature(config: Config) -> str:
         except OSError:
             mtime = ""
         parts.append(f"{res_dir}:{last_updated}|{mtime}")
+    layout = maa_gamedata.load_layout()
+    parts.append(f"gamedata:{layout.get('sha') or ''}|{layout.get('fetched_at') or ''}")
     return "||".join(parts)
 
 
 def build_stage_index(config: Config) -> dict[str, Any]:
     """Scan Arknights-Tile-Pos and persist code->stageId / stageId->code maps.
 
-    #f# variant files (686 of them) are raid-unrelated duplicates; skip them.
-    Code collisions across events resolve to the newest (last-seen) stage.
+    #f# variant files are not added to ``codes``/``stages``, but their base
+    stageIds are recorded in ``raid_stages`` so callers know which stages
+    actually have a raid difficulty.  Code collisions resolve by activity
+    start time (newest wins), with live open activities taking final priority.
     """
+    layout = maa_gamedata.load_layout()
+    activities = layout.get("activities") if isinstance(layout, dict) else {}
+    if not isinstance(activities, dict):
+        activities = {}
     codes: dict[str, str] = {}
     stages: dict[str, str] = {}
+    raid_stages: set[str] = set()
     # Base first, hot-update overlay last: the overlay is authoritative when a
     # new event reuses a code or has not reached the bundled resource yet.
     for res_dir in reversed(_resource_dirs(config)):
-        tile_dir = res_dir / "Arknights-Tile-Pos"
-        for path in tile_dir.glob("*.json"):
-            if "#f#" in path.name:
-                continue
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(data, dict):
-                continue
-            stage_id = str(data.get("stageId") or "")
-            code = str(data.get("code") or "")
-            if not stage_id or not code:
-                continue
-            codes[code] = stage_id
+        layer_codes, layer_stages, layer_raids = _scan_tile_dir(
+            res_dir / "Arknights-Tile-Pos", activities
+        )
+        codes.update(layer_codes)
+        for stage_id, code in layer_stages.items():
             stages.setdefault(stage_id, code)
+        raid_stages.update(layer_raids)
+    # Live open activities always win code collisions when present in Tile-Pos.
+    for entry in reversed(maa_gamedata.open_activities(layout)):
+        for code, stage_id in (entry.get("codes") or {}).items():
+            if stage_id in stages:
+                codes[str(code)] = str(stage_id)
     index = {
+        "schema": STAGE_INDEX_SCHEMA,
         "built_at": now_beijing().isoformat(),
         "resource_signature": resource_signature(config),
         "codes": codes,
         "stages": stages,
+        "raid_stages": sorted(raid_stages),
     }
     atomic_write_json(STAGE_INDEX_PATH, index)
     return index
@@ -134,11 +219,38 @@ def load_stage_index(config: Config) -> dict[str, Any]:
     index = load_json(STAGE_INDEX_PATH, {})
     if (
         isinstance(index, dict)
+        and index.get("schema") == STAGE_INDEX_SCHEMA
         and index.get("resource_signature") == resource_signature(config)
         and isinstance(index.get("codes"), dict)
     ):
         return index
     return build_stage_index(config)
+
+
+def read_cached_stage_index() -> dict[str, Any] | None:
+    """只读本地已落盘的 `stage_index.json`，不触发重建（无盘面副作用）。"""
+    index = load_json(STAGE_INDEX_PATH, None)
+    return index if isinstance(index, dict) else None
+
+
+def stage_has_raid(
+    stage_id: str,
+    index: dict[str, Any] | None = None,
+    layout: dict[str, Any] | None = None,
+) -> bool | None:
+    """这关在游戏里有没有突袭变体（`#f#`）；`gamedata` 优先，`stage_index.raid_stages` 兜底。"""
+    sid = str(stage_id or "")
+    if not sid:
+        return None
+    if isinstance(layout, dict):
+        from_layout = maa_gamedata.stage_has_raid(layout, sid)
+        if from_layout is not None:
+            return from_layout
+    if isinstance(index, dict) and isinstance(index.get("raid_stages"), list):
+        stages = index.get("stages")
+        if isinstance(stages, dict) and sid in stages:
+            return sid in index["raid_stages"]
+    return None
 
 
 def _resource_dirs(config: Config) -> list[Path]:

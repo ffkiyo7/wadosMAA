@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 import maa_common
 import maa_copilot
+import maa_gamedata
 import maa_notify
 import maa_playcover
 import maa_schedule
@@ -1197,6 +1198,22 @@ def _area_codes(area: str, index: dict[str, Any]) -> list[str]:
     return [code for _num, code in sorted(codes)]
 
 
+def _required_stage_modes(
+    code: str,
+    stage_id: str,
+    prefix: str,
+    config: Config,
+    index: dict[str, Any] | None = None,
+    layout: dict[str, Any] | None = None,
+) -> tuple[str, ...]:
+    import maa_clearing
+
+    stage_index = index if index is not None else maa_copilot.read_cached_stage_index()
+    gd_layout = layout if layout is not None else maa_gamedata.load_layout()
+    has_raid = maa_copilot.stage_has_raid(stage_id, stage_index, gd_layout)
+    return maa_clearing.required_modes(code, prefix, config, has_raid=has_raid)
+
+
 def _expand_copilot_targets(
     names: list[str], config: Config, prefix: str, activity_key: str
 ) -> tuple[list[dict[str, Any]], str, str]:
@@ -1206,8 +1223,7 @@ def _expand_copilot_targets(
     - 区域代号（`YW-EX`、`YW`）：展开成这个区域的所有关，**跳过账本里已通的模式**，
       上游导航不到的关丢掉并写进提示。一轮里连着打，游戏只开一次。
     """
-    import maa_clearing
-
+    layout = maa_gamedata.load_layout()
     checker = maa_copilot.copilot_nav_checker(config, prefix)
     targets: list[dict[str, Any]] = []
     notes: list[str] = []
@@ -1223,8 +1239,8 @@ def _expand_copilot_targets(
                 where = "这一关" if len(names) == 1 else code
                 return [], f"导航不到{where}，无法抄作业：{detail}", ""
             seen.add(code)
-            targets.append({"stage": code, "stage_id": stage_id,
-                            "modes": list(maa_clearing.required_modes(code, prefix, config))})
+            modes = list(_required_stage_modes(code, stage_id, prefix, config, layout=layout))
+            targets.append({"stage": code, "stage_id": stage_id, "modes": modes})
             continue
         index = maa_copilot.load_stage_index(config)
         area = _area_codes(name, index)
@@ -1243,8 +1259,9 @@ def _expand_copilot_targets(
                 continue
             seen.add(code)
             done = ledger_stages.get(code) if isinstance(ledger_stages, dict) else None
+            stage_id = index["codes"][code]
             modes = [
-                mode for mode in maa_clearing.required_modes(code, prefix, config)
+                mode for mode in _required_stage_modes(code, stage_id, prefix, config, index, layout)
                 if not (isinstance(done, dict) and done.get(mode))
             ]
             if not modes:
@@ -1253,7 +1270,7 @@ def _expand_copilot_targets(
             if not supported:
                 notes.append(f"{code}：{detail}")
                 continue
-            targets.append({"stage": code, "stage_id": index["codes"][code], "modes": modes})
+            targets.append({"stage": code, "stage_id": stage_id, "modes": modes})
     if not targets:
         if notes:
             return [], "导航不到这些关，无法抄作业：" + "；".join(notes)[:300], ""
@@ -1349,8 +1366,8 @@ def copilot_find(stage: str, *more: str) -> tuple[bool, str]:
 MARK_MODE_ARGS = {"normal": ("normal",), "raid": ("raid",), "all": ("normal", "raid")}
 
 
-def _ledger_target(stage: str) -> tuple[str, str, str, Config] | str:
-    """`(关卡代号, 活动 key, 活动前缀, config)`，或一句拒绝理由。
+def _ledger_target(stage: str) -> tuple[str, str, str, str, Config] | str:
+    """`(关卡代号, stageId, 活动 key, 活动前缀, config)`，或一句拒绝理由。
 
     活动 key 的取法与 `start_copilot_search()` 完全一致：当期活动关落活动账本，
     非活动关（主线 / 资源本）落 `ledger-standalone.json`。取错文件就等于写进
@@ -1360,32 +1377,32 @@ def _ledger_target(stage: str) -> tuple[str, str, str, Config] | str:
     resolved = valid_copilot_stage(stage, config)
     if resolved is None:
         return f"关卡 {stage[:40]} 不在本地关卡索引里；只接受当期活动关、主线或资源关。"
-    _stage_id, code = resolved
+    stage_id, code = resolved
     from maa_plan_card import current_activity_key  # 和抄作业卡认同一期活动
 
     activity_key = current_activity_key(config)
     prefix = maa_copilot._activity_prefix(activity_key)
     if not (prefix and code.startswith(f"{prefix}-")):
         activity_key = ""
-    return code, activity_key, prefix, config
+    return code, stage_id, activity_key, prefix, config
 
 
 def copilot_mark_cleared(stage: str, mode_arg: str = "") -> tuple[bool, str]:
     """「SR-7 我自己打过了」→ 写进账本，自动排轮从此跳过这一关。
 
-    不传模式时按 D7 取这一关**要打的模式**（突袭功能关着就只有普通）；
+    不传模式时按 D7 取这一关**要打的模式**（突袭功能关着或该关无突袭时只有普通）；
     `normal` / `raid` / `all` 可以指定。只补空位，重复标记幂等。
     """
     target = _ledger_target(stage)
     if isinstance(target, str):
         return False, target
-    code, activity_key, prefix, config = target
+    code, stage_id, activity_key, prefix, config = target
     import maa_clearing
 
     mode_key = str(mode_arg or "").strip().lower()
     if mode_key and mode_key not in MARK_MODE_ARGS:
         return False, "模式只接受 normal / raid / all，不传则按当前规则取这一关要打的模式。"
-    modes = MARK_MODE_ARGS.get(mode_key) or maa_clearing.required_modes(code, prefix, config)
+    modes = MARK_MODE_ARGS.get(mode_key) or _required_stage_modes(code, stage_id, prefix, config)
     with state_lock():
         ledger, _note = maa_copilot.ensure_ledger(activity_key)
         marked = maa_copilot.mark_stage_cleared(ledger, code, modes)
@@ -1409,7 +1426,7 @@ def copilot_unmark(stage: str) -> tuple[bool, str]:
     target = _ledger_target(stage)
     if isinstance(target, str):
         return False, target
-    code, activity_key, _prefix, _config = target
+    code, _stage_id, activity_key, _prefix, _config = target
     with state_lock():
         ledger = maa_copilot.load_ledger(maa_copilot.ledger_path(activity_key))
         cleared = maa_copilot.unmark_stage_cleared(ledger, code) if ledger else []

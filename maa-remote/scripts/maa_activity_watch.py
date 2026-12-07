@@ -185,7 +185,12 @@ def collect_targets(
             roster,
             code,
             stage_id,
-            maa_clearing.required_modes(code, prefix, config),
+            maa_clearing.required_modes(
+                code,
+                prefix,
+                config,
+                has_raid=maa_copilot.stage_has_raid(stage_id, index, layout),
+            ),
         )
         if stage_id in skland_done:
             # 森空岛的区域进度能精确到「链上前 N 关」时，用户手打过的关也算过了。

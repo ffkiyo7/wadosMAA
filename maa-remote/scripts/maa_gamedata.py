@@ -69,14 +69,25 @@ def _fetch(url: str, timeout: int) -> Any:
     return json.loads(raw.decode("utf-8"))
 
 
-def extract_layout(stage_table: Any, zone_table: Any) -> dict[str, Any]:
-    """原表 → 只含活动关的瘦身版 `{"stages": {...}, "zones": {...}}`。"""
+def _raid_base_ids(raw_stages: Any) -> set[str]:
+    """`stage_table.stages` 里带 `#f#` 突袭变体的基础 `stageId` 集合。"""
+    if not isinstance(raw_stages, dict):
+        return set()
+    return {
+        str(stage_id).split(RAID_VARIANT_MARK, 1)[0]
+        for stage_id, info in raw_stages.items()
+        if isinstance(info, dict) and RAID_VARIANT_MARK in str(stage_id)
+    }
+
+
+def _extract_stages(raw_stages: Any) -> dict[str, Any]:
     stages: dict[str, Any] = {}
-    raw_stages = stage_table.get("stages") if isinstance(stage_table, dict) else None
-    for stage_id, info in (raw_stages or {}).items():
-        if not isinstance(info, dict) or RAID_VARIANT_MARK in str(stage_id):
-            continue
-        if not act_id_of(stage_id):
+    if not isinstance(raw_stages, dict):
+        return stages
+    raid_ids = _raid_base_ids(raw_stages)
+    for stage_id, info in raw_stages.items():
+        sid = str(stage_id)
+        if not isinstance(info, dict) or RAID_VARIANT_MARK in sid or not act_id_of(sid):
             continue
         unlock = [
             str(cond.get("stageId") or "")
@@ -87,23 +98,36 @@ def extract_layout(stage_table: Any, zone_table: Any) -> dict[str, Any]:
             ap_cost = int(info.get("apCost") or 0)
         except (TypeError, ValueError):
             ap_cost = 0
-        stages[str(stage_id)] = {
+        stages[sid] = {
             "code": str(info.get("code") or ""),
             "zone_id": str(info.get("zoneId") or ""),
             "story": bool(info.get("isStoryOnly")),
             "ap_cost": ap_cost,
             "unlock": unlock,
+            "has_raid": sid in raid_ids,
         }
+    return stages
+
+
+def _extract_zones(raw_zones: Any) -> dict[str, Any]:
     zones: dict[str, Any] = {}
-    raw_zones = zone_table.get("zones") if isinstance(zone_table, dict) else None
-    for zone_id, info in (raw_zones or {}).items():
+    if not isinstance(raw_zones, dict):
+        return zones
+    for zone_id, info in raw_zones.items():
         if not isinstance(info, dict) or not act_id_of(zone_id):
             continue
         zones[str(zone_id)] = {
             "name": str(info.get("zoneNameSecond") or info.get("zoneNameFirst") or ""),
             "index": int(info.get("zoneIndex") or 0),
         }
-    return {"stages": stages, "zones": zones}
+    return zones
+
+
+def extract_layout(stage_table: Any, zone_table: Any) -> dict[str, Any]:
+    """原表 → 只含活动关的瘦身版 `{"stages": {...}, "zones": {...}}`。"""
+    raw_stages = stage_table.get("stages") if isinstance(stage_table, dict) else None
+    raw_zones = zone_table.get("zones") if isinstance(zone_table, dict) else None
+    return {"stages": _extract_stages(raw_stages), "zones": _extract_zones(raw_zones)}
 
 
 def extract_activities(activity_table: Any) -> dict[str, Any]:
@@ -343,6 +367,14 @@ def open_activities(
 def stage_info(layout: dict[str, Any], stage_id: str) -> dict[str, Any] | None:
     info = (layout.get("stages") or {}).get(str(stage_id or ""))
     return info if isinstance(info, dict) else None
+
+
+def stage_has_raid(layout: dict[str, Any], stage_id: str) -> bool | None:
+    """这关在游戏数据里有没有突袭变体（`#f#`）；旧缓存无此字段或查不到返回 `None`。"""
+    info = stage_info(layout, stage_id)
+    if info is None or not isinstance(info.get("has_raid"), bool):
+        return None
+    return info["has_raid"]
 
 
 def zone_name(layout: dict[str, Any], zone_id: str) -> str:

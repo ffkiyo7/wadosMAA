@@ -95,18 +95,25 @@ def raid_enabled(config: Config | None) -> bool:
 
 
 def required_modes(
-    stage: str, activity_prefix: str, config: Config | None = None
+    stage: str,
+    activity_prefix: str,
+    config: Config | None = None,
+    *,
+    has_raid: bool | None = None,
 ) -> tuple[str, ...]:
     """这一关要打**哪些模式**才算通关（D7）。
 
-    当期活动关（前缀相同：数字关、EX、S）是 `normal + raid`——prts 的
-    `content.difficulty` 全为空（地基事实 F），判不出「这份作业支不支持突袭」，
-    所以同一份作业先普通后突袭都打一遍。资源本 / 主线没有突袭，只有 `normal`。
+    当期活动关且**游戏数据里存在突袭变体（`#f#`）**（如 EX 关、带突袭的 S 关、故事集）
+    才需要 `normal + raid`——prts 的 `content.difficulty` 全为空（地基事实 F），
+    判不出「这份作业支不支持突袭」，所以同一份作业先普通后突袭都打一遍。
+    SideStory 普通数字关、资源本、主线没有突袭（`has_raid is False`），只有 `normal`。
 
     **突袭功能关掉时（`copilot_raid_switch_task` 为空）活动关也只返回
     `("normal",)`**：排轮与手动路径都不再产生 `raid` 条目，这一关只要普通模式
     拿到 `Copilot Completed` 就算通关。
     """
+    if has_raid is False:
+        return ("normal",)
     prefix = str(activity_prefix or "")
     if prefix and stage_nav_prefix(stage) == prefix:
         return ("normal", "raid") if raid_enabled(config) else ("normal",)

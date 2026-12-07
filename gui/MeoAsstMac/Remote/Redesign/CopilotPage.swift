@@ -271,7 +271,7 @@ struct AutoCopilotView: View {
                 }
                 GridRow {
                     Text("方式").foregroundStyle(WM.f3)
-                    Text((preview?.modes ?? []).joined(separator: "、").isEmpty ? "—" : (preview?.modes ?? []).joined(separator: "、"))
+                    Text(modeText(preview?.modes))
                 }
             }
             .font(.system(size: 12)).monospacedDigit()
@@ -301,7 +301,7 @@ struct AutoCopilotView: View {
                 HStack(spacing: 8) {
                     if row.status != "cleared" {
                         Button("我打过了") { Task { await mark(row.stage, cleared: true) } }
-                            .help("记为普通和突袭都已通关，自动抄作业不再排这一关")
+                            .help("记为已通关，自动抄作业不再排这一关")
                     }
                     if row.ledgerCleared == true {
                         Button("撤销通关记录") { Task { await mark(row.stage, cleared: false) } }
@@ -315,6 +315,11 @@ struct AutoCopilotView: View {
         }
         .padding(16)
         .wmCard()
+    }
+
+    private func modeText(_ modes: [String]?) -> String {
+        guard let modes, !modes.isEmpty else { return "—" }
+        return modes.map { $0 == "raid" ? "突袭" : "普通" }.joined(separator: " + ")
     }
 
     private var selectedRow: CopilotStageRow? {

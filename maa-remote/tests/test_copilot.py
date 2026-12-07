@@ -201,7 +201,58 @@ class StageIndexTests(unittest.TestCase):
             self.assertEqual(index["codes"]["1-7"], "main_01-07")
             self.assertEqual(index["codes"]["TO-9"], "act53side_09")
             self.assertEqual(index["stages"]["main_01-07"], "1-7")
+            self.assertEqual(index["raid_stages"], ["main_01-07"])
             self.assertEqual(len(index["codes"]), 2)
+            self.assertTrue(maa_copilot.stage_has_raid("main_01-07", index))
+            self.assertFalse(maa_copilot.stage_has_raid("act53side_09", index))
+
+    def test_build_stage_index_resolves_code_collisions_to_newer_or_open_activity(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            res = Path(raw)
+            tile = res / "Arknights-Tile-Pos"
+            tile.mkdir(parents=True)
+            # Old event act1dp and new event act56side both reuse DS-1 / DS-2.
+            for stage_id, code in (
+                ("act1dp_s01", "DS-1"),
+                ("act1dp_s02", "DS-2"),
+                ("act56side_01", "DS-1"),
+                ("act56side_02", "DS-2"),
+                ("act56side_03", "DS-3"),
+            ):
+                (tile / f"{stage_id}-activities.json").write_text(
+                    json.dumps({"code": code, "stageId": stage_id}), encoding="utf-8"
+                )
+            layout = {
+                "stages": {
+                    "act1dp_s01": {"code": "DS-1", "zone_id": "act1dp_zone1", "story": False, "has_raid": False},
+                    "act1dp_s02": {"code": "DS-2", "zone_id": "act1dp_zone2", "story": False, "has_raid": False},
+                    "act56side_01": {"code": "DS-1", "zone_id": "act56side_zone1", "story": False, "has_raid": False},
+                    "act56side_02": {"code": "DS-2", "zone_id": "act56side_zone1", "story": False, "has_raid": False},
+                    "act56side_03": {"code": "DS-3", "zone_id": "act56side_zone1", "story": False, "has_raid": False},
+                },
+                "zones": {},
+                "activities": {
+                    "act1dp": {"name": "逐影集趣", "replicate": False, "start": 1789891200, "end": 1790711999, "reward_end": 1790971199},
+                    "act56side": {"name": "星星不愿入睡", "replicate": False, "start": 1796198400, "end": 1797364799, "reward_end": 1797623999},
+                },
+                "zone_activity": {
+                    "act1dp_zone1": "act1dp",
+                    "act1dp_zone2": "act1dp",
+                    "act56side_zone1": "act56side",
+                },
+            }
+            with patch.object(maa_copilot, "STAGE_INDEX_PATH", Path(raw) / "idx.json"), \
+                 patch.object(maa_copilot.maa_gamedata, "load_layout", return_value=layout):
+                index = maa_copilot.build_stage_index({"maa_resource_dir": str(res)})
+            self.assertEqual(index["codes"]["DS-1"], "act56side_01")
+            self.assertEqual(index["codes"]["DS-2"], "act56side_02")
+            self.assertEqual(index["codes"]["DS-3"], "act56side_03")
+            # Even with empty gamedata, natural order prefers act56side over act1dp.
+            with patch.object(maa_copilot, "STAGE_INDEX_PATH", Path(raw) / "idx2.json"), \
+                 patch.object(maa_copilot.maa_gamedata, "load_layout", return_value={}):
+                index_no_gd = maa_copilot.build_stage_index({"maa_resource_dir": str(res)})
+            self.assertEqual(index_no_gd["codes"]["DS-1"], "act56side_01")
+            self.assertEqual(index_no_gd["codes"]["DS-2"], "act56side_02")
 
     def test_stage_sanity_cost_uses_stage_id_then_rerun_code_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

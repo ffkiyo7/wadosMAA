@@ -101,6 +101,20 @@ class CopilotModeTests(unittest.TestCase):
         # 不传 config 一律 fail-closed。
         self.assertEqual(maa_clearing.required_modes("SR-8", "SR"), ("normal",))
 
+    def test_required_modes_skips_raid_when_stage_has_no_raid_variant(self) -> None:
+        self.assertEqual(
+            maa_clearing.required_modes("DS-2", "DS", RAID_ON, has_raid=False),
+            ("normal",),
+        )
+        self.assertEqual(
+            maa_clearing.required_modes("DS-EX-1", "DS", RAID_ON, has_raid=True),
+            ("normal", "raid"),
+        )
+        self.assertEqual(
+            maa_clearing.required_modes("DS-EX-1", "DS", RAID_OFF, has_raid=True),
+            ("normal",),
+        )
+
     def test_entry_round_trip_keeps_the_raid_suffix(self) -> None:
         self.assertEqual(maa_clearing.make_entry("SR-5", "raid"), "SR-5#raid")
         self.assertEqual(maa_clearing.make_entry("SR-5", "normal"), "SR-5")
@@ -399,6 +413,8 @@ def _yw(code: str, mode: str = "normal") -> dict:
 class CopilotGameDataTests(unittest.TestCase):
     def test_extract_keeps_activity_stages_and_drops_raid_variants(self) -> None:
         stage_table = {"stages": {
+            "act52side_01": {"code": "YW-1", "zoneId": "act52side_zone1",
+                             "isStoryOnly": False, "apCost": 9, "unlockCondition": []},
             "act52side_ex01": {"code": "YW-EX-1", "zoneId": "act52side_zone2",
                                "isStoryOnly": False, "apCost": 10,
                                "unlockCondition": [{"stageId": "act52side_st03"}]},
@@ -406,13 +422,19 @@ class CopilotGameDataTests(unittest.TestCase):
             "main_01-07": {"code": "1-7", "zoneId": "main_1"},
         }}
         zone_table = {"zones": {
+            "act52side_zone1": {"zoneNameSecond": "愚人号", "zoneIndex": 0},
             "act52side_zone2": {"zoneNameSecond": "“我们的伊比利亚”", "zoneIndex": 1},
             "main_1": {"zoneNameSecond": "黑暗时代·下"},
         }}
         layout = maa_gamedata.extract_layout(stage_table, zone_table)
-        self.assertEqual(list(layout["stages"]), ["act52side_ex01"])
+        self.assertEqual(list(layout["stages"]), ["act52side_01", "act52side_ex01"])
         self.assertEqual(layout["stages"]["act52side_ex01"]["ap_cost"], 10)
         self.assertEqual(layout["stages"]["act52side_ex01"]["unlock"], ["act52side_st03"])
+        self.assertFalse(layout["stages"]["act52side_01"]["has_raid"])
+        self.assertTrue(layout["stages"]["act52side_ex01"]["has_raid"])
+        self.assertIs(maa_gamedata.stage_has_raid(layout, "act52side_01"), False)
+        self.assertIs(maa_gamedata.stage_has_raid(layout, "act52side_ex01"), True)
+        self.assertIsNone(maa_gamedata.stage_has_raid(layout, "missing_stage"))
         self.assertEqual(maa_gamedata.zone_name(layout, "act52side_zone2"), "“我们的伊比利亚”")
         self.assertNotIn("main_1", layout["zones"])
 
@@ -624,6 +646,43 @@ class CopilotReachableTargetTests(unittest.TestCase):
         kept, reason = watch._reachable_targets(targets, {}, None, SR_INDEX)
         self.assertEqual([t["stage"] for t in kept], ["SR-1"])
         self.assertIn("前置关 SR-2", reason)
+
+    def test_normal_stage_without_raid_never_shows_raid_pending_or_raid_off_hint(self) -> None:
+        import maa_plan_card
+
+        index = {
+            "codes": {"DS-2": "act56side_02", "DS-EX-1": "act56side_ex01"},
+            "stages": {"act56side_02": "DS-2", "act56side_ex01": "DS-EX-1"},
+            "raid_stages": ["act56side_ex01"],
+        }
+        ledger = {
+            "stages": {
+                "DS-2": {"normal": "2026-12-06T14:36:29+08:00", "raid": None, "attempts": []},
+                "DS-EX-1": {"normal": "2026-12-06T14:36:29+08:00", "raid": None, "attempts": []},
+            }
+        }
+        base_ctx = {
+            "at": datetime(2026, 12, 7, 17, 0, tzinfo=BEIJING),
+            "index": index,
+            "prefix": "DS",
+            "nav_of": lambda _s: (True, ""),
+            "drops": {},
+            "stage_state": {},
+            "ledger": ledger,
+            "roster": None,
+            "scheduled": {},
+            "layout": {},
+            "skland_done": {},
+        }
+        row_normal = maa_plan_card._stage_row("DS-2", {**base_ctx, "config": RAID_ON})
+        self.assertEqual(row_normal["status"], "cleared")
+        self.assertEqual(row_normal["status_text"], "✅ 已通")
+        row_normal_off = maa_plan_card._stage_row("DS-2", {**base_ctx, "config": RAID_OFF})
+        self.assertEqual(row_normal_off["status_text"], "✅ 已通")
+        row_ex_on = maa_plan_card._stage_row("DS-EX-1", {**base_ctx, "config": RAID_ON})
+        self.assertEqual(row_ex_on["status"], "raid_pending")
+        row_ex_off = maa_plan_card._stage_row("DS-EX-1", {**base_ctx, "config": RAID_OFF})
+        self.assertEqual(row_ex_off["status_text"], "✅ 已通（突袭功能未启用）")
 
 
 
