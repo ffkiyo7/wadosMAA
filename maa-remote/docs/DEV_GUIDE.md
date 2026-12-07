@@ -306,7 +306,7 @@ launchctl kickstart -k gui/$(id -u)/io.github.ffkiyo7.wados-maa.daemon
 | 33 | 只有退出码 0 且无失败标记且有 `Copilot Completed` 才算通关，否则 `unknown` 按失败处理；判据输入是「这一关自己的输出」：标记 flush 后按字节偏移切片 | `copilot_outcome()` + `_fight_one()` / `_log_since()` + `CopilotVictoryJudgementTests` / `CopilotLogMarkerTests`（真实子进程共享 fd） | [2026-09-09](./incidents/2026-09-09-copilot-log-marker-flush.md) |
 | 34 | 突袭用 `#raid` 后缀，每关先普通后突袭；除 `--raid` 取值外一律用 `split_entry()` 去后缀；`--raid raid` 只挑作业不切难度，`copilot_raid_switch_task` 为空 = 突袭关闭 | `split_entry()` / `make_entry()` / `required_modes()` / `raid_enabled()` + `CopilotModeTests` 等 | [2026-09-09](./incidents/2026-09-09-raid-switch-failed.md) |
 | 35 | 一关失败继续下一关，只有 `nav` 失败停整轮；战报逐关列结果；普通没过就跳过同关突袭 | `_batch_run_locked()` + `CopilotBatchExecutionTests` | — |
-| 37 | 非当期活动的关只跑上游 `tasks/Stages/<前缀>.json` 有顶层键的；当期活动关只要这期有一个普通关键（锚点）且游戏数据有这关即可（导航见 #57）。都不读不建用户目录，读失败一律视为无键；导航不过去的关只在一览标 ⛔ | `copilot_nav_checker()` / `nav_checker()` / `read_nav_keys()` / `pick_anchor()` / `collect_targets()` + `CopilotTargetSetTests` / `CopilotListPrepTests` | — |
+| 37 | 非当期活动的关只跑上游 `tasks/Stages/<前缀>.json` 有顶层键的；当期活动关只要这期有一个普通关键（锚点）且游戏数据有这关即可（导航见 #57）。都不自写导航、不读不建用户目录，读失败一律视为无键；当官方 MaaCore 尚未发版包含当期 `<前缀>.json` 时，仅允许从上游 `dev-v2` 只读同步原版文件到隔离缓存（经本机 `baseTask` / 模板 / 任务依赖校验），运行时临时挂载 `--user-resource`，官方发版收录后自动退让清理；导航不过去的关只在一览标 ⛔ | `copilot_nav_checker()` / `nav_checker()` / `read_nav_keys()` / `pick_anchor()` / `collect_targets()` / `sync_activity_stage_nav()` / `stage_overlay_config()` + `CopilotTargetSetTests` / `CopilotListPrepTests` / `StageNavOverlayTests` | — |
 | 52 | 空 `activity_key` 永不动活动账本，非活动关记 `ledger-standalone.json`；`ledger_path()` 与 `ensure_ledger()` 用同一个 key | `ledger_path()` / `ensure_ledger()` / `_batch_run_locked()` + `LedgerTests` / `CopilotBatchExecutionTests` | [2026-09-09](./incidents/2026-09-09-standalone-ledger.md) |
 | 55 | **保留核心**：森空岛读不到不自动排轮；开打前环境故障写 `prefight_error`，按北京日计数达 `auto_copilot_max_prefight_failures_per_day` 当天停排只发一条（理智不够不计）；暂停开关 `copilot/auto_pause.json` 只管 watcher 的轮、不中断正在打的那关；`copilot auto on` 清掉当天停排。**切线后退役**：固定 Discord 按钮 id | `run_once()` / `_count_prefight_failure()` / `_prefight_blocked()` + `PrefightError` + `copilot_auto()` + `ActivityWatchTickTests` / `CopilotAutoPauseCommandTests` | [2026-10-11](./incidents/2026-10-11-yw4-prefight-loop.md) |
 | 56 | **完整保留**：森空岛每日体检挂在计划卡后（含无 Discord 独立模式）：每北京日探一次，失败一天最多一条、恢复前天天发，经 `maa_notify.py` 推送；发送失败不记「已查」；体检异常不许拖垮计划卡；`refresh_roster()` 成功就清 `last_error` | `daily_health_check()` / `_skland_health_notice()` + `SklandDailyHealthTests` / `PlanCardNoDiscordTests` | — |
@@ -378,7 +378,7 @@ python3 tools/evidence_pack.py --home ~/.wados-maa <场次id>     # 脱敏打包
 8. **maa-cli 任务文件使用 `[[tasks]]` 数组**（非 `[tasks.X]` map）。
 9. **日常 `maa run` 剔除代理、`maa update` 必须保留代理**：[2026-08-16](./incidents/2026-08-16-maa-update-without-proxy.md)。
 10. **抄作业接管弹窗与剧情跳过**：MaaCore 不处理接管弹窗且跳过模板失配，均由看门狗 OCR 点击处理（§5.5）。
-11. **MAA 未写导航定义的活动关**：上游只写部分推荐关，不自写导航定义；走手动抄作业或等热更新（#37/#57）。
+11. **MAA 未写导航定义的活动关**：上游只写部分推荐关，不自写导航定义；`MaaResource` 排除了 `tasks/Stages/`，当期导航若已合入上游 `dev-v2` 但尚未发版，由 `sync_activity_stage_nav()` 只读同步原版文件到隔离缓存并校验依赖，官方发版后自动退让；仍未合入的走手动抄作业（#37/#57）。
 12. *（模拟器时期已退役）* 见 [2026-08-04](./incidents/2026-08-04-bluestacks-cleanup-wiped.md)。
 13. **代理指挥失误报成「掉落理智」且 Fight 仍判 Completed**，`Fight <关> N times` 为发起批次数（§4 恢复策略，[2026-08-07](./incidents/2026-08-07-proxy-failure-sanity-refund.md)、[2026-09-09](./incidents/2026-09-09-am-fight-dry-fallback.md)）。
 14. *（模拟器时期已退役）* MaaTouch 握手超时见 [2026-08-08](./incidents/2026-08-08-maatouch-sigsegv.md)。

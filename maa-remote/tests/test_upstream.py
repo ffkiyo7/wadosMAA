@@ -321,5 +321,139 @@ class PlanCardAndActionTests(unittest.TestCase):
         self.assertIsNone(maa_action.dispatch_gui(["upstream", "status", "--bogus"]))
 
 
+class StageNavOverlayTests(unittest.TestCase):
+    DS_NAV = {
+        "DS-6": {
+            "algorithm": "JustReturn",
+            "sub": ["DS-6@DS-OpenOpt"],
+            "next": ["DS-6@SideStoryStage", "DS-6@SwipeToStage"],
+        },
+        "DS-6@SideStoryStage": {"text": ["DS-6"]},
+        "DS-OpenOpt": {"algorithm": "JustReturn", "next": ["DS-Open"]},
+        "DS-Open": {
+            "baseTask": "SS-Open",
+            "template": ["StageSideStory.png"],
+            "next": ["#self", "SideStoryStage"],
+        },
+    }
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.data_dir = self.root / "com.loong.maa"
+        self.res_dir = self.data_dir / "resource"
+        (self.res_dir / "tasks" / "Stages").mkdir(parents=True)
+        (self.res_dir / "template" / "SideStory").mkdir(parents=True)
+        (self.res_dir / "tasks" / "tasks.json").write_text(
+            json.dumps({"SideStoryStage": {}, "SwipeToStage": {}}), encoding="utf-8"
+        )
+        (self.res_dir / "tasks" / "Stages" / "base.json").write_text(
+            json.dumps({"SS-Open": {}}), encoding="utf-8"
+        )
+        (self.res_dir / "template" / "SideStory" / "StageSideStory.png").write_bytes(b"png")
+        self.overlay_root = self.root / "state" / "upstream_resource"
+        self.overlay_dir = self.overlay_root / "tasks" / "Stages"
+        self.patches = [
+            patch.object(maa_upstream, "MAA_DATA_DIR", self.data_dir),
+            patch.object(maa_upstream, "UPSTREAM_STAGE_OVERLAY_ROOT", self.overlay_root),
+            patch.object(maa_upstream, "UPSTREAM_STAGE_OVERLAY_DIR", self.overlay_dir),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self.temp.cleanup()
+
+    def _open_ds(self) -> list[dict]:
+        return [{"family": "DS", "name": "星星不愿入睡"}]
+
+    def test_sync_fetches_valid_dev_nav_and_prunes_once_official_ships(self) -> None:
+        import maa_clearing
+        import maa_copilot
+        import maa_gamedata
+
+        with patch.object(maa_gamedata, "open_activities", return_value=self._open_ds()), \
+                patch.object(maa_upstream, "_fetch_stage_nav_json", return_value=(self.DS_NAV, "")):
+            res = maa_upstream.sync_activity_stage_nav({})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["fetched"], ["DS"])
+        self.assertTrue((self.overlay_dir / "DS.json").is_file())
+
+        # _resource_dirs appends overlay after official so nav_checker / pick_anchor recognize DS
+        with patch.object(maa_copilot, "DEFAULT_RESOURCE_DIR", self.res_dir):
+            dirs = maa_copilot._resource_dirs({})
+            self.assertEqual(dirs[-1], self.overlay_root)
+            self.assertTrue(maa_clearing.nav_checker(dirs)("DS-6")[0])
+            self.assertEqual(maa_clearing.pick_anchor(dirs, "DS")[0], "DS-6")
+
+        # Once official ships DS.json, overlay becomes inactive and gets pruned on sync
+        (self.res_dir / "tasks" / "Stages" / "DS.json").write_text(
+            json.dumps(self.DS_NAV), encoding="utf-8"
+        )
+        self.assertEqual(maa_upstream.active_stage_overlays({}), [])
+        with patch.object(maa_gamedata, "open_activities", return_value=self._open_ds()), \
+                patch.object(maa_upstream, "_fetch_stage_nav_json") as fetch:
+            pruned = maa_upstream.sync_activity_stage_nav({})
+        fetch.assert_not_called()
+        self.assertEqual(pruned["pruned"], ["DS"])
+        self.assertFalse((self.overlay_dir / "DS.json").exists())
+
+    def test_sync_rejects_incompatible_template_or_base_task(self) -> None:
+        import maa_gamedata
+
+        bad_tpl = json.loads(json.dumps(self.DS_NAV))
+        bad_tpl["DS-Open"]["template"] = ["BrandNewV624Only.png"]
+        with patch.object(maa_gamedata, "open_activities", return_value=self._open_ds()), \
+                patch.object(maa_upstream, "_fetch_stage_nav_json", return_value=(bad_tpl, "")):
+            res = maa_upstream.sync_activity_stage_nav({})
+        self.assertFalse(res["ok"])
+        self.assertIn("模板", res["detail"])
+        self.assertFalse((self.overlay_dir / "DS.json").exists())
+
+        bad_base = json.loads(json.dumps(self.DS_NAV))
+        bad_base["DS-Open"]["baseTask"] = "MissingBaseTask"
+        with patch.object(maa_gamedata, "open_activities", return_value=self._open_ds()), \
+                patch.object(maa_upstream, "_fetch_stage_nav_json", return_value=(bad_base, "")):
+            res2 = maa_upstream.sync_activity_stage_nav({})
+        self.assertFalse(res2["ok"])
+        self.assertIn("baseTask", res2["detail"])
+        self.assertFalse((self.overlay_dir / "DS.json").exists())
+
+    def test_404_is_quiet_and_not_an_error(self) -> None:
+        import maa_gamedata
+
+        with patch.object(maa_gamedata, "open_activities", return_value=self._open_ds()), \
+                patch.object(maa_upstream, "_fetch_stage_nav_json", return_value=(None, "")):
+            res = maa_upstream.sync_activity_stage_nav({})
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["changed"])
+        self.assertEqual(res["detail"], "")
+
+    def test_stage_overlay_config_passthrough_and_temp_mount(self) -> None:
+        src_cfg = self.root / "maa-cli"
+        (src_cfg / "tasks").mkdir(parents=True)
+        (src_cfg / "tasks" / "daily.toml").write_text('stage = "DS-8"\n', encoding="utf-8")
+        (src_cfg / "cli.toml").write_text('[core]\nchannel = "Beta"\n', encoding="utf-8")
+        env = {"MAA_CONFIG_DIR": str(src_cfg)}
+
+        # Without overlay: passthrough, no --user-resource
+        with maa_upstream.stage_overlay_config({}, env) as (run_env, extra):
+            self.assertEqual(run_env, env)
+            self.assertEqual(extra, [])
+
+        # With active overlay: isolated temp dir + --user-resource, source untouched
+        self.overlay_dir.mkdir(parents=True, exist_ok=True)
+        (self.overlay_dir / "DS.json").write_text(json.dumps(self.DS_NAV), encoding="utf-8")
+        with maa_upstream.stage_overlay_config({}, env) as (run_env, extra):
+            self.assertEqual(extra, ["--user-resource"])
+            temp_cfg = Path(run_env["MAA_CONFIG_DIR"])
+            self.assertNotEqual(temp_cfg, src_cfg)
+            self.assertTrue((temp_cfg / "tasks" / "daily.toml").is_file())
+            self.assertTrue((temp_cfg / "resource" / "tasks" / "Stages" / "DS.json").is_file())
+        self.assertFalse((src_cfg / "resource").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

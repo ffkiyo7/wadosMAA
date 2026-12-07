@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal, TypedDict, cast
 
+import maa_upstream
 from maa_common import (
     BEIJING,
     BUTTONS_PATH,
@@ -141,12 +142,14 @@ def load_stage_index(config: Config) -> dict[str, Any]:
 
 
 def _resource_dirs(config: Config) -> list[Path]:
-    """MaaResource hot-update overlay first, bundled resource second."""
+    """MaaResource hot-update overlay first, bundled resource second, dev-v2 nav fallback last."""
     configured = config.get("maa_resource_dir")
     base = Path(str(configured or DEFAULT_RESOURCE_DIR))
     candidates = [base]
     if configured is None:
         candidates.insert(0, base.parent / "MaaResource" / "resource")
+        if maa_upstream.active_stage_overlays(config):
+            candidates.append(maa_upstream.UPSTREAM_STAGE_OVERLAY_ROOT)
     result: list[Path] = []
     for path in candidates:
         if path not in result:

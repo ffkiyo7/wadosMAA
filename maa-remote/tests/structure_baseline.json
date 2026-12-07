@@ -111,7 +111,7 @@
       "maa_daily.proxy_wipe_note": {"complexity": 22, "lines": 31},
       "maa_daily.render_daily_toml": {"complexity": 13, "lines": 139},
       "maa_daily.report_payload": {"complexity": 20, "lines": 95},
-      "maa_daily.run_maa": {"complexity": 39, "lines": 204},
+      "maa_daily.run_maa": {"complexity": 39, "lines": 201},
       "maa_daily.run_maa_resilient": {"complexity": 41, "lines": 176},
       "maa_depot.consumption_rates_window": {"complexity": 17, "lines": 48},
       "maa_depot.parse_depot_output": {"complexity": 16, "lines": 39},

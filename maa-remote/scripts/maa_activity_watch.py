@@ -644,6 +644,9 @@ def _resource_check(
             record.pop("checked_at", None)
             return False
         error = "" if result.get("ok") else str(result.get("detail") or "资源更新失败")[-300:]
+    elif not error:
+        nav_sync = maa_upstream.sync_activity_stage_nav(config, at)
+        pulled = bool(nav_sync.get("changed"))
     if error:
         _resource_failed(config, state, record, error, at)
         return False

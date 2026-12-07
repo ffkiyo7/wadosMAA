@@ -2084,27 +2084,24 @@ def run_maa(
     # maa-cli 0.7.5's --log-file redirects logs away from stderr.  Capture the
     # live streams ourselves and tee both to disk so Discord progress remains
     # observable without sacrificing the full local log.
-    command = [maa, "run", "daily", "-v", "--batch"]
     env = maa_subprocess_env(config)
     env["MAA_LOG_PREFIX"] = "Never"
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=env,
-    )
-    assert process.stdout is not None and process.stderr is not None
     stderr_recent: deque[str] = deque(maxlen=12)
     stderr_lines: list[str] = []
     stdout_recent: deque[str] = deque(maxlen=12)
     stdout_lines: list[str] = []
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_lock = threading.Lock()
-    with log_path.open("a" if append else "w", encoding="utf-8", buffering=1) as log_handle:
+    with (
+        maa_upstream.stage_overlay_config(config, env) as (run_env, extra_args),
+        log_path.open("a" if append else "w", encoding="utf-8", buffering=1) as log_handle,
+    ):
+        process = subprocess.Popen(
+            [maa, "run", "daily", "-v", "--batch", *extra_args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", bufsize=1, env=run_env,
+        )
+        assert process.stdout is not None and process.stderr is not None
         stderr_thread = threading.Thread(
             target=_reader,
             args=(process.stderr, stderr_recent, stderr_lines, log_handle, log_lock),

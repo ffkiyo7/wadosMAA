@@ -72,6 +72,8 @@ def start_module_patches() -> list:
                      side_effect=AssertionError("单测不许查 App Store：自行打桩")),
         patch.object(maa_upstream, "resource_remote_head",
                      side_effect=AssertionError("单测不许问 MaaResource 提交号：自行打桩")),
+        patch.object(maa_upstream, "_fetch_stage_nav_json",
+                     side_effect=AssertionError("单测不许拉上游 Stages JSON：自行打桩")),
         patch.object(maa_gamedata, "_remote_head",
                      side_effect=AssertionError("单测不许问游戏数据提交号：自行打桩")),
     ]

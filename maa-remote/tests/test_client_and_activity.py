@@ -483,6 +483,17 @@ class ResourceCheckTests(unittest.TestCase):
         self._check(state, local="b" * 40, at=self.at + timedelta(hours=8))
         self.assertNotIn("failing_since", state["resource_check"])
 
+    def test_same_resource_commit_still_syncs_missing_dev_stage_nav(self) -> None:
+        state: dict = {}
+        with patch.object(
+            maa_upstream, "sync_activity_stage_nav",
+            return_value={"ok": True, "changed": True, "fetched": ["DS"], "pruned": [], "detail": ""},
+        ) as sync:
+            pulled, _head, run, _n = self._check(state, local="b" * 40)
+        self.assertTrue(pulled)
+        run.assert_not_called()
+        sync.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

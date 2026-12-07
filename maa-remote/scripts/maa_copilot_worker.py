@@ -35,6 +35,7 @@ import maa_copilot
 import maa_gamedata
 import maa_notify
 import maa_playcover
+import maa_upstream
 from maa_daily import GAME_EXITED_CODE, GAME_EXITED_NOTE, HOME_TASK_NAMES, PROGRESS_SCHEMA_VERSION
 from maa_common import (
     BUTTONS_PATH,
@@ -723,6 +724,7 @@ def _isolated_config(
     overlay_tasks: dict[str, dict[str, Any]] | None = None,
     *,
     no_battle: bool = True,
+    config: Config | None = None,
 ):
     """临时 `MAA_CONFIG_DIR`，把不进战斗的覆盖与任务文件隔离在本进程内。
 
@@ -741,6 +743,7 @@ def _isolated_config(
         for name in ("cli.toml", "asst.toml"):
             if (source / name).is_file():
                 shutil.copy2(source / name, root / name)
+        maa_upstream.copy_active_stage_overlays(config or {}, root / "resource")
         # Keep upstream recognition, but no click, subtask, or continuation into battle.
         ready = {
             "baseTask": "BattleStartPre", "algorithm": "OcrDetect", "action": "DoNothing",
@@ -760,10 +763,10 @@ def _isolated_config(
 
 
 @contextmanager
-def _navigation_config(stage: str, env: dict[str, str]):
+def _navigation_config(stage: str, env: dict[str, str], config: Config | None = None):
     """Isolate the no-battle override from daily runs and subsequent Copilot."""
     with _isolated_config(
-        env, {"copilot-nav.toml": NAV_TOML_TEMPLATE.format(stage=stage)}
+        env, {"copilot-nav.toml": NAV_TOML_TEMPLATE.format(stage=stage)}, config=config
     ) as nav_env:
         yield nav_env
 
@@ -776,7 +779,7 @@ def _navigate_to_stage(
     if not supported:
         return False, detail
     maa_bin = str(config.get("maa_bin", "/opt/homebrew/bin/maa"))
-    with _navigation_config(stage, env) as nav_env:
+    with _navigation_config(stage, env, config=config) as nav_env:
         nav_result = subprocess.run(
             [maa_bin, "run", "copilot-nav", "--user-resource", "-v", "--batch"],
             capture_output=True, text=True, check=False, timeout=900, env=nav_env,
@@ -807,7 +810,7 @@ def switch_to_raid(
         return False, f"{stage} {RAID_DISABLED_NOTICE}"
     maa_bin = str(config.get("maa_bin", "/opt/homebrew/bin/maa"))
     body = RAID_SWITCH_TOML_TEMPLATE.format(task=json.dumps(task, ensure_ascii=False))
-    with _isolated_config(env, {"copilot-raid.toml": body}) as raid_env:
+    with _isolated_config(env, {"copilot-raid.toml": body}, config=config) as raid_env:
         result = subprocess.run(
             [maa_bin, "run", "copilot-raid", "--user-resource", "-v", "--batch"],
             capture_output=True, text=True, check=False, timeout=300, env=raid_env,
@@ -839,7 +842,7 @@ def settle_after_battle(
     timeout = max(60, int(config.get("copilot_settle_timeout", 240)))
     try:
         with _isolated_config(
-            env, {"copilot-settle.toml": body}, overlay_tasks=SETTLE_OVERLAY_TASKS
+            env, {"copilot-settle.toml": body}, overlay_tasks=SETTLE_OVERLAY_TASKS, config=config
         ) as settle_env:
             result = subprocess.run(
                 [maa_bin, "run", "copilot-settle", "--user-resource", "-v", "--batch"],
@@ -2076,7 +2079,9 @@ def _run_tasks(
     maa_bin = str(config.get("maa_bin", "/opt/homebrew/bin/maa"))
     labels = re.findall(r'^name = "([^"]+)"', body, flags=re.MULTILINE)
     try:
-        with _isolated_config(env, {f"{name}.toml": body}, overlay_tasks=overlay) as run_env:
+        with _isolated_config(
+            env, {f"{name}.toml": body}, overlay_tasks=overlay, config=config
+        ) as run_env:
             result = subprocess.run(
                 [maa_bin, "run", name, "--user-resource", "-v", "--batch"],
                 capture_output=True, text=True, check=False, timeout=timeout, env=run_env,
@@ -2340,7 +2345,9 @@ def _run_copilot_list(
         if progress is not None
         else None
     )
-    with _isolated_config(env, {"copilot-list.toml": body}, no_battle=False) as list_env:
+    with _isolated_config(
+        env, {"copilot-list.toml": body}, no_battle=False, config=config
+    ) as list_env:
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"# {now_beijing().isoformat()} copilot-list "
                          + " ".join(maa_clearing.make_entry(str(e.get("stage")), str(e.get("mode")))

@@ -34,10 +34,14 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
+import tempfile
+import urllib.error
+import urllib.request
 
 from maa_common import (
     BEIJING,
@@ -65,6 +69,14 @@ from maa_common import (
 
 UPSTREAM_PATH = STATE_DIR / "upstream.json"
 UPSTREAM_SCHEMA_VERSION = 1
+UPSTREAM_STAGE_OVERLAY_ROOT = STATE_DIR / "upstream_resource"
+UPSTREAM_STAGE_OVERLAY_DIR = UPSTREAM_STAGE_OVERLAY_ROOT / "tasks" / "Stages"
+UPSTREAM_STAGE_NAV_URL = (
+    "https://raw.githubusercontent.com/MaaAssistantArknights/"
+    "MaaAssistantArknights/dev-v2/resource/tasks/Stages/{prefix}.json"
+)
+UPSTREAM_STAGE_NAV_TIMEOUT = 20
+UPSTREAM_STAGE_NAV_MAX_BYTES = 256 * 1024
 CLIENT_PATH = STATE_DIR / "client.json"
 CLIENT_SCHEMA_VERSION = 1
 # Apple 的公开查询接口：国区按 bundle id 查 App Store 上架的版本号，不用登录。
@@ -100,6 +112,7 @@ _VERSION_RE = re.compile(r"(?im)^(maa-cli|MaaCore|maa)\s+(v?\d+\.\d+\.\d+\S*)")
 _TOML_SECTION_RE = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
 _TOML_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=\s*(.+?)\s*(?:#.*)?$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_STAGE_PREFIX_RE = re.compile(r"^[A-Za-z]{1,8}$")
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +602,251 @@ def update_hot_resources(config: Config) -> dict[str, Any]:
     return step
 
 
+# ---------------------------------------------------------------------------
+# 当期活动导航兜底（上游已合入 dev-v2 但尚未发版 Release 时，只读拉原版 Stages/<前缀>.json）
+# ---------------------------------------------------------------------------
+
+
+def _official_resource_dirs(config: Config) -> list[Path]:
+    """上游官方资源目录（热更新层在前，本体在后）；自定义 `maa_resource_dir` 时只看它。"""
+    configured = config.get("maa_resource_dir")
+    if configured is not None:
+        return [Path(str(configured))]
+    return [MAA_DATA_DIR / "MaaResource" / "resource", MAA_DATA_DIR / "resource"]
+
+
+def _official_has_stage_nav(config: Config, prefix: str) -> bool:
+    if not _STAGE_PREFIX_RE.fullmatch(prefix):
+        return False
+    return any(
+        (res_dir / "tasks" / "Stages" / f"{prefix}.json").is_file()
+        for res_dir in _official_resource_dirs(config)
+    )
+
+
+def _local_task_keys(resource_dirs: list[Path]) -> set[str]:
+    keys: set[str] = set()
+    for res_dir in resource_dirs:
+        tasks_dir = res_dir / "tasks"
+        if not tasks_dir.is_dir():
+            continue
+        for path in tasks_dir.rglob("*.json"):
+            data = load_json(path, None)
+            if isinstance(data, dict):
+                keys.update(str(k) for k in data)
+    return keys
+
+
+def _local_templates(resource_dirs: list[Path]) -> set[str]:
+    found: set[str] = set()
+    for res_dir in resource_dirs:
+        tpl_dir = res_dir / "template"
+        if not tpl_dir.is_dir():
+            continue
+        for path in tpl_dir.rglob("*"):
+            if path.is_file():
+                found.add(path.name)
+                found.add(path.relative_to(tpl_dir).as_posix())
+    return found
+
+
+def _iter_str_refs(value: Any) -> list[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    if isinstance(value, list):
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _validate_stage_nav_task(
+    prefix: str, key: Any, body: Any, known_keys: set[str], known_templates: set[str]
+) -> str:
+    if not isinstance(body, dict):
+        return f"{prefix}.json 的 {key} 不是对象"
+    base = body.get("baseTask")
+    if isinstance(base, str) and base.strip() and base.strip() not in known_keys:
+        return f"{prefix}.json 依赖本机缺失的 baseTask：{base.strip()}"
+    for tpl in _iter_str_refs(body.get("template")):
+        if tpl not in known_templates:
+            return f"{prefix}.json 依赖本机缺失的模板：{tpl}"
+    for field in ("next", "sub"):
+        for ref in _iter_str_refs(body.get(field)):
+            if not ref.startswith("#") and ref not in known_keys and ref.rsplit("@", 1)[-1] not in known_keys:
+                return f"{prefix}.json 依赖本机缺失的任务：{ref}"
+    return ""
+
+
+def validate_stage_nav_payload(
+    prefix: str, data: Any, resource_dirs: list[Path]
+) -> str:
+    """校验上游 `Stages/<prefix>.json` 结构及对本机官方资源的依赖。通过返回空串。"""
+    if not _STAGE_PREFIX_RE.fullmatch(prefix):
+        return f"非法活动前缀：{prefix!r}"
+    if not isinstance(data, dict) or not data:
+        return f"{prefix}.json 不是非空对象"
+    anchor_re = re.compile(rf"^{re.escape(prefix)}-\d{{1,2}}$")
+    has_anchor = any(
+        anchor_re.fullmatch(str(key)) and isinstance(body, dict) and bool(body.get("next"))
+        for key, body in data.items()
+    )
+    if not has_anchor:
+        return f"{prefix}.json 里没有可用的 {prefix}-<数字> 锚点任务"
+    known_keys = _local_task_keys(resource_dirs) | {str(k) for k in data}
+    known_templates = _local_templates(resource_dirs)
+    for key, body in data.items():
+        err = _validate_stage_nav_task(prefix, key, body, known_keys, known_templates)
+        if err:
+            return err
+    return ""
+
+
+def _fetch_stage_nav_json(prefix: str) -> tuple[dict[str, Any] | None, str]:
+    """从上游 `dev-v2` 拉取原版 `Stages/<prefix>.json`。404 视为尚未合入，返回 `(None, "")`。"""
+    url = UPSTREAM_STAGE_NAV_URL.format(prefix=prefix)
+    request = urllib.request.Request(url, headers={"User-Agent": "maa-remote"})
+    try:
+        with urllib.request.urlopen(request, timeout=UPSTREAM_STAGE_NAV_TIMEOUT) as response:
+            raw = response.read(UPSTREAM_STAGE_NAV_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, ""
+        return None, f"拉取 {prefix}.json 失败：HTTP {exc.code}"
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        return None, f"拉取 {prefix}.json 失败：{type(exc).__name__}: {exc}"
+    if len(raw) > UPSTREAM_STAGE_NAV_MAX_BYTES:
+        return None, f"{prefix}.json 超过大小上限"
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, f"{prefix}.json 解析失败：{exc}"
+    if not isinstance(parsed, dict):
+        return None, f"{prefix}.json 顶层不是对象"
+    return parsed, ""
+
+
+def prune_stage_overlays(config: Config) -> list[str]:
+    """官方资源已收录同名 `Stages/<prefix>.json` 时清理本地兜底缓存（自动退让）。"""
+    if config.get("maa_resource_dir") is not None or not UPSTREAM_STAGE_OVERLAY_DIR.is_dir():
+        return []
+    pruned: list[str] = []
+    for path in sorted(UPSTREAM_STAGE_OVERLAY_DIR.glob("*.json")):
+        if _official_has_stage_nav(config, path.stem):
+            path.unlink(missing_ok=True)
+            pruned.append(path.stem)
+    return pruned
+
+
+def active_stage_overlays(config: Config) -> list[Path]:
+    """当前生效的兜底 `Stages/<prefix>.json`（官方尚未包含，且非自定义 resource 目录）。"""
+    if config.get("maa_resource_dir") is not None or not UPSTREAM_STAGE_OVERLAY_DIR.is_dir():
+        return []
+    return [
+        path
+        for path in sorted(UPSTREAM_STAGE_OVERLAY_DIR.glob("*.json"))
+        if _STAGE_PREFIX_RE.fullmatch(path.stem) and not _official_has_stage_nav(config, path.stem)
+    ]
+
+
+def copy_active_stage_overlays(config: Config, target_resource_dir: Path) -> list[str]:
+    """把当前生效的兜底 `Stages/*.json` 拷入临时 `resource/tasks/Stages/` 目录。"""
+    overlays = active_stage_overlays(config)
+    if not overlays:
+        return []
+    dst_dir = target_resource_dir / "tasks" / "Stages"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in overlays:
+        shutil.copy2(src, dst_dir / src.name)
+    return [src.stem for src in overlays]
+
+
+@contextmanager
+def stage_overlay_config(
+    config: Config, env: dict[str, str]
+) -> Iterator[tuple[dict[str, str], list[str]]]:
+    """有活跃兜底导航时构造临时 `MAA_CONFIG_DIR` 并返回 `["--user-resource"]`；否则原样透传。"""
+    if not active_stage_overlays(config):
+        yield env, []
+        return
+    source = Path(env["MAA_CONFIG_DIR"])
+    with tempfile.TemporaryDirectory(prefix="maa-stage-overlay-") as raw:
+        root = Path(raw)
+        for name in ("profiles", "tasks", "resource"):
+            if (source / name).is_dir():
+                shutil.copytree(source / name, root / name)
+        for name in ("cli.toml", "asst.toml"):
+            if (source / name).is_file():
+                shutil.copy2(source / name, root / name)
+        copy_active_stage_overlays(config, root / "resource")
+        yield {**env, "MAA_CONFIG_DIR": str(root)}, ["--user-resource"]
+
+
+def sync_activity_stage_nav(config: Config, at: datetime | None = None) -> dict[str, Any]:
+    """当期活动在官方资源缺 `Stages/<prefix>.json` 时，从上游 `dev-v2` 拉原版到隔离缓存。"""
+    pruned = prune_stage_overlays(config)
+    if config.get("maa_resource_dir") is not None:
+        return {"ok": True, "changed": bool(pruned), "fetched": [], "pruned": pruned, "detail": ""}
+    import maa_gamedata
+
+    prefixes: list[str] = []
+    for entry in maa_gamedata.open_activities(maa_gamedata.load_layout(), at):
+        family = str(entry.get("family") or "").strip()
+        if _STAGE_PREFIX_RE.fullmatch(family) and family not in prefixes:
+            prefixes.append(family)
+    fetched: list[str] = []
+    notes: list[str] = []
+    official_dirs = _official_resource_dirs(config)
+    for prefix in prefixes:
+        if _official_has_stage_nav(config, prefix):
+            continue
+        data, err = _fetch_stage_nav_json(prefix)
+        if err:
+            notes.append(err)
+            continue
+        if data is None:
+            continue
+        bad = validate_stage_nav_payload(prefix, data, official_dirs)
+        if bad:
+            notes.append(bad)
+            continue
+        if load_json(UPSTREAM_STAGE_OVERLAY_DIR / f"{prefix}.json", None) != data:
+            atomic_write_json(UPSTREAM_STAGE_OVERLAY_DIR / f"{prefix}.json", data)
+            fetched.append(prefix)
+    return {
+        "ok": not notes,
+        "changed": bool(fetched or pruned),
+        "fetched": fetched,
+        "pruned": pruned,
+        "detail": "；".join(notes),
+    }
+
+
+def _apply_stage_nav_sync(
+    config: Config, started: datetime, result: dict[str, Any]
+) -> None:
+    """更新成功后顺带同步当期活动导航兜底；同步失败不拖垮主更新结果。"""
+    sync = sync_activity_stage_nav(config, started)
+    steps = result.get("steps")
+    if isinstance(steps, dict):
+        steps["stage_nav"] = {
+            "ok": bool(sync["ok"]),
+            "changed": bool(sync["changed"]),
+            "fetched": list(sync["fetched"]),
+            "pruned": list(sync["pruned"]),
+            "detail": str(sync["detail"])[-300:],
+        }
+    parts: list[str] = []
+    if sync["fetched"]:
+        parts.append(f"已从上游 dev-v2 同步活动导航：{', '.join(sync['fetched'])}")
+    if sync["pruned"]:
+        parts.append(f"官方已收录，清理兜底导航：{', '.join(sync['pruned'])}")
+    if sync["detail"]:
+        parts.append(str(sync["detail"]))
+    if parts:
+        joined = "\n".join(parts)
+        prev = str(result.get("detail") or "")
+        result["detail"] = f"{prev}\n{joined}".strip()[-1000:]
+
+
 # 不升级 maa-cli 时的占位结果（活动监控每小时那一趟、开跑前自愈只动 MaaCore + 资源）。
 CLI_SKIPPED: dict[str, Any] = {"ok": True, "changed": False, "detail": ""}
 
@@ -668,6 +926,8 @@ def _run_locked(
     }
     _write_upstream({**base, "state": "running"})
     result = _update_steps(config, include_cli=include_cli)
+    if result["ok"]:
+        _apply_stage_nav_sync(config, started, result)
     finished = now_beijing()
     result["summary"] = format_update_summary(result)
     _write_upstream({
