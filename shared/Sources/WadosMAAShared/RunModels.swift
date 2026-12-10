@@ -219,7 +219,44 @@ public struct CopilotPreview: Decodable, Sendable {
 
 // MARK: - 手动抄作业
 
-/// 手动模式里的一份作业（`copilot manual parse|match` 回执）。`problem` 非空 = 不能打。
+/// 作业里的一名干员及其练度状态。
+public struct CopilotOperator: Decodable, Sendable, Identifiable, Hashable {
+    public let name: String
+    public let charId: String
+    public let skinId: String
+    /// `ok` / `gap` / `missing`。
+    public let state: String
+    public let gap: String
+
+    public var id: String { charId.isEmpty ? name : charId }
+    public var isMissing: Bool { state == "missing" }
+    public var isGap: Bool { state == "gap" }
+
+    public init(name: String, charId: String, skinId: String = "", state: String = "ok", gap: String = "") {
+        self.name = name
+        self.charId = charId
+        self.skinId = skinId
+        self.state = state
+        self.gap = gap
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, state, gap
+        case charId = "char_id"
+        case skinId = "skin_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        charId = try c.decodeIfPresent(String.self, forKey: .charId) ?? ""
+        skinId = try c.decodeIfPresent(String.self, forKey: .skinId) ?? ""
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "ok"
+        gap = try c.decodeIfPresent(String.self, forKey: .gap) ?? ""
+    }
+}
+
+/// 手动模式里的一份作业（`copilot manual parse|match|stage` 回执）。`problem` 非空 = 不能打。
 public struct CopilotManualJob: Decodable, Sendable, Identifiable, Hashable {
     public let id: Int
     public let title: String
@@ -228,19 +265,24 @@ public struct CopilotManualJob: Decodable, Sendable, Identifiable, Hashable {
     public let stage: String
     /// `normal` / `raid`。
     public let modes: [String]
+    /// 本期这关实际还要打的难度。
+    public let runs: [String]?
     public let gaps: [String]?
     public let softGaps: [String]?
     public let perfect: Bool
     public let views: Int?
     public let problem: String?
     public let cleared: Bool?
+    public let opers: [CopilotOperator]?
 
     public var usable: Bool { (problem ?? "").isEmpty }
+    public var isRunnable: Bool { perfect && usable && cleared != true && !(runs ?? modes).isEmpty }
     public var raid: Bool { modes.contains("raid") }
     public var allGaps: [String] { (gaps ?? []) + (softGaps ?? []) }
+    public var operatorList: [CopilotOperator] { opers ?? [] }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, uploader, stage, modes, gaps, perfect, views, problem, cleared
+        case id, title, uploader, stage, modes, runs, gaps, perfect, views, problem, cleared, opers
         case softGaps = "soft_gaps"
     }
 }
@@ -252,32 +294,113 @@ public struct CopilotManualSet: Decodable, Sendable, Hashable {
     public let description: String?
 }
 
+/// 活动分区里的一关状态（网格格子的通关态与上次失败标记）。
+public struct CopilotManualAreaStage: Decodable, Sendable, Identifiable, Hashable {
+    public let stage: String
+    /// `full` 全通、`normal` 普通已通/突袭待补、`none` 未通。
+    public let clearState: String
+    public let lastFailed: Bool
+    public let pending: [String]
+
+    public var id: String { stage }
+    public var isFullCleared: Bool { clearState == "full" }
+    public var isNormalCleared: Bool { clearState == "normal" }
+
+    enum CodingKeys: String, CodingKey {
+        case stage, pending
+        case clearState = "clear_state"
+        case lastFailed = "last_failed"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stage = try c.decode(String.self, forKey: .stage)
+        clearState = try c.decodeIfPresent(String.self, forKey: .clearState) ?? "none"
+        lastFailed = try c.decodeIfPresent(Bool.self, forKey: .lastFailed) ?? false
+        pending = try c.decodeIfPresent([String].self, forKey: .pending) ?? []
+    }
+}
+
+/// 当期活动的一个分区（普通 / EX / S）。
+public struct CopilotManualArea: Decodable, Sendable, Identifiable, Hashable {
+    public let key: String
+    public let title: String
+    public let done: Int
+    public let todo: Int
+    public let total: Int
+    public let options: [String]
+    public let stages: [CopilotManualAreaStage]
+
+    public var id: String { key }
+
+    enum CodingKeys: String, CodingKey {
+        case key, title, done, todo, total, options, stages
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        title = try c.decode(String.self, forKey: .title)
+        total = try c.decodeIfPresent(Int.self, forKey: .total) ?? 0
+        todo = try c.decodeIfPresent(Int.self, forKey: .todo) ?? 0
+        done = try c.decodeIfPresent(Int.self, forKey: .done) ?? max(0, total - todo)
+        options = try c.decodeIfPresent([String].self, forKey: .options) ?? []
+        stages = try c.decodeIfPresent([CopilotManualAreaStage].self, forKey: .stages) ?? []
+    }
+}
+
 /// 一个可选项：单份作业（`single`）或一张作业表（`list`）。
 public struct CopilotManualOption: Decodable, Sendable, Identifiable, Hashable {
     public let key: String
     public let kind: String
     public let title: String
     public let set: CopilotManualSet?
+    public let area: String?
     /// 开打前游戏要停的界面。
     public let screen: String
     public let jobs: [CopilotManualJob]
     /// 默认勾选的作业。
     public let selected: [Int]
+    public let runsCount: Int?
 
     public var id: String { key }
     public var isList: Bool { kind == "list" }
+
+    enum CodingKeys: String, CodingKey {
+        case key, kind, title, set, area, screen, jobs, selected
+        case runsCount = "runs_count"
+    }
 }
 
 public struct CopilotManualPreview: Decodable, Sendable {
     public let token: String
     public let expiresAt: String?
     public let options: [CopilotManualOption]
+    public let areas: [CopilotManualArea]?
     public let notes: [String]?
     /// 现在不能开打的原因；空串 = 能开打。
     public let blocker: String?
+    public let cachedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case token, options, notes, blocker
+        case token, options, areas, notes, blocker
+        case expiresAt = "expires_at"
+        case cachedAt = "cached_at"
+    }
+}
+
+/// 单关候选回执（`POST /api/v1/copilot/manual/stage`）。
+public struct CopilotManualStagePreview: Decodable, Sendable {
+    public let token: String
+    public let expiresAt: String?
+    public let stage: String
+    public let option: String
+    public let jobs: [CopilotManualJob]
+    public let notes: [String]?
+    public let blocker: String?
+
+    enum CodingKeys: String, CodingKey {
+        case token, stage, option, jobs, notes, blocker
         case expiresAt = "expires_at"
     }
 }

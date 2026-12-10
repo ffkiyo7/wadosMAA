@@ -85,7 +85,6 @@ actor DemoTransport: BackendTransport {
     private var pmFight = true
     private var amTime = "08:00"
     private var pmTime = "22:00"
-    private var copilotPaused = false
     private var verdict: String
     private var resourceUpdating: Bool
     private var resourceFinishesAt: Date?
@@ -184,19 +183,15 @@ actor DemoTransport: BackendTransport {
     func send(
         _ method: HTTPMethod, _ path: String, body: [String: any Sendable]?, timeout: TimeInterval
     ) async throws -> RemoteReceipt {
-        if path == "/api/v1/copilot/preview" {
-            try await Task.sleep(for: .milliseconds(1400))
-            return previewReceipt(stage: body?["stage"] as? String ?? "TL-10")
+        if path == "/api/v1/copilot/manual/match" {
+            try await Task.sleep(for: .milliseconds(600))
+            return manualMatchReceipt()
         }
-        if path == "/api/v1/copilot/manual/parse" || path == "/api/v1/copilot/manual/match" {
-            try await Task.sleep(for: .milliseconds(1200))
-            let code = body?["code"] as? String ?? ""
-            return manualReceipt(single: path.hasSuffix("parse") && code.range(of: #"s\d+$"#, options: .regularExpression) == nil)
+        if path == "/api/v1/copilot/manual/stage" {
+            try await Task.sleep(for: .milliseconds(450))
+            return manualStageReceipt(stage: body?["stage"] as? String ?? "DS-EX-3")
         }
         try await Task.sleep(for: .milliseconds(350))
-        if method == .delete {
-            return ok("preview_canceled", "已取消")
-        }
         switch path {
         case "/api/v1/run/cancel": return cancelRun()
         case "/api/v1/run/local": return startLocal(body)
@@ -215,11 +210,6 @@ actor DemoTransport: BackendTransport {
         case "/api/v1/plan/fight":
             pmFight = body?["fight"] as? Bool ?? pmFight
             return ok("fight_set", "已保存")
-        case "/api/v1/copilot/auto":
-            copilotPaused = !(body?["enabled"] as? Bool ?? !copilotPaused)
-            return ok("auto_set", copilotPaused ? "自动抄作业已暂停" : "自动抄作业已打开")
-        case "/api/v1/copilot/mark": return markStage(body)
-        case "/api/v1/copilot/go": return startCopilot()
         case "/api/v1/copilot/manual/start": return startCopilot()
         case "/api/v1/schedule": return setSchedule(body)
         case "/api/v1/defaults": return setDefaults(body)
@@ -301,16 +291,6 @@ actor DemoTransport: BackendTransport {
         startedAt = Date()
         step = 0
         copilotDone = 0
-    }
-
-    private func markStage(_ body: [String: any Sendable]?) -> RemoteReceipt {
-        guard let stage = body?["stage"] as? String, let cleared = body?["cleared"] as? Bool,
-            let index = stageRows.firstIndex(where: { $0["stage"] as? String == stage })
-        else { return RemoteReceipt(ok: false, code: "bad_args", message: "参数不对", detail: nil, data: nil) }
-        stageRows[index]["status"] = cleared ? "cleared" : "todo"
-        stageRows[index]["status_text"] = cleared ? "✅ 已通" : "🕐 待抄"
-        stageRows[index]["ledger_cleared"] = cleared
-        return ok("marked", cleared ? "已记为通关" : "已撤销")
     }
 
     private func setSchedule(_ body: [String: any Sendable]?) -> RemoteReceipt {
@@ -421,7 +401,7 @@ actor DemoTransport: BackendTransport {
             "today_plan": planObject(),
             "schedule": scheduleObject(),
             "upstream": upstreamObject(),
-            "copilot_auto_paused": copilotPaused,
+            "copilot_auto_paused": false,
             "activity": NSNull(),
             "scheduler": NSNull(),
             "resign": resignObject(),
@@ -716,76 +696,144 @@ actor DemoTransport: BackendTransport {
         return object
     }
 
-    /// 手动抄作业：`single` 给一份作业，否则给两张作业表。
-    private func manualReceipt(single: Bool) -> RemoteReceipt {
-        func job(_ id: Int, _ stage: String, _ title: String, raid: Bool = false, gaps: [String] = [], cleared: Bool = false)
-            -> [String: Any]
-        {
-            [
-                "id": id, "title": title, "uploader": "演示", "stage": stage, "stage_id": "demo_\(stage)",
-                "modes": raid ? ["normal", "raid"] : ["normal"], "gaps": gaps, "soft_gaps": [String](),
-                "perfect": gaps.isEmpty, "views": 3000 + id * 7, "problem": "", "cleared": cleared,
-            ]
-        }
-        let full: [[String: Any]] = [
-            job(11, "TL-1", "低配三人"), job(12, "TL-2", "挂机过", cleared: true), job(13, "TL-3", "稳过", raid: true),
-            job(14, "TL-4", "单核", gaps: ["银灰 精二"]), job(15, "TL-5", "四人"),
-        ]
-        let options: [[String: Any]] = single
-            ? [[
-                "key": "c13", "kind": "single", "title": "稳过", "set": NSNull(),
-                "screen": "关卡详情页（右下角有「开始行动」）", "jobs": [job(13, "TL-3", "稳过", raid: true)], "selected": [13],
-            ]]
-            : [
-                [
-                    "key": "s501", "kind": "list", "title": "本期全关低配",
-                    "set": ["id": 501, "name": "本期全关低配", "creator": "演示", "description": ""],
-                    "screen": "能看到这些关卡名的活动地图", "jobs": full, "selected": [11, 13, 15],
-                ],
-                [
-                    "key": "s502", "kind": "list", "title": "前三关挂机",
-                    "set": ["id": 502, "name": "前三关挂机", "creator": "演示", "description": ""],
-                    "screen": "能看到这些关卡名的活动地图", "jobs": Array(full.prefix(3)), "selected": [11, 13],
-                ],
-            ]
-        let object: [String: Any] = [
-            "token": "0123456789ab", "expires_at": iso(Date().addingTimeInterval(1800)), "options": options,
-            "notes": [String](), "blocker": "",
-        ]
-        let data = try? JSONSerialization.data(withJSONObject: object)
-        return RemoteReceipt(ok: true, code: single ? "manual_parsed" : "manual_matched", message: "", detail: nil, data: data)
+    private static func demoOper(
+        _ name: String, _ charID: String, state: String = "ok", gap: String = ""
+    ) -> [String: Any] {
+        ["name": name, "char_id": charID, "skin_id": "", "state": state, "gap": gap]
     }
 
-    private func previewReceipt(stage: String) -> RemoteReceipt {
-        func candidate(
-            _ id: Int, _ title: String, views: Int, rating: Double, ratio: Double = 1, gaps: [String] = []
-        ) -> [String: Any] {
+    /// 当期活动匹配演示数据（对照 v5 原型）。
+    private func manualMatchReceipt() -> RemoteReceipt {
+        if scenario == .noActivity {
+            return RemoteReceipt(ok: false, code: "no_activity", message: "现在没有开放的活动。", detail: nil, data: nil)
+        }
+        let exOpers1: [[String: Any]] = [
+            Self.demoOper("塔露拉", "char_4247_oxi"),
+            Self.demoOper("冻河", "char_4244_tocka"),
+            Self.demoOper("德克萨斯", "char_102_texas"),
+            Self.demoOper("黍", "char_2025_shu"),
+            Self.demoOper("乌尔比安", "char_4145_ulpia"),
+            Self.demoOper("歌蕾蒂娅", "char_474_glady"),
+            Self.demoOper("凛御银灰", "char_1045_svash2"),
+            Self.demoOper("圣聆初雪", "char_1046_sbell2"),
+            Self.demoOper("遥", "char_4202_haruka"),
+            Self.demoOper("阿斯卡纶", "char_4132_ascln"),
+            Self.demoOper("华法琳", "char_171_bldsk"),
+        ]
+        let exOpers2 = Array(exOpers1.prefix(9))
+        let exOpers3: [[String: Any]] = [
+            Self.demoOper("乌尔比安", "char_4145_ulpia"),
+            Self.demoOper("歌蕾蒂娅", "char_474_glady"),
+            Self.demoOper("黍", "char_2025_shu"),
+            Self.demoOper("纯烬艾雅法拉", "char_1016_agoat2"),
+            Self.demoOper("蕾缪安", "char_4193_lemuen"),
+            Self.demoOper("拉普兰德", "char_140_whitew"),
+            Self.demoOper("德克萨斯", "char_102_texas"),
+            Self.demoOper("闪灵", "char_147_shining"),
+        ]
+
+        func exJobs(baseID: Int, opers: [[String: Any]]) -> [[String: Any]] {
+            (2...8).map { seq in
+                [
+                    "id": baseID + seq, "title": "EX-\(seq)", "uploader": "萨拉托加",
+                    "stage": "DS-EX-\(seq)", "stage_id": "demo_ex_\(seq)",
+                    "modes": ["normal", "raid"], "runs": seq == 2 ? ["raid"] : ["normal", "raid"],
+                    "gaps": [String](), "soft_gaps": [String](), "perfect": true,
+                    "views": 10000 - seq * 100, "problem": "", "cleared": false, "opers": opers,
+                ]
+            }
+        }
+
+        let normalStages: [[String: Any]] = (1...8).map { seq in
             [
-                "id": id, "title": title, "uploader": "演示", "ratio": ratio, "gaps": gaps,
-                "soft_gaps": [String](), "views": views, "rating_ratio": rating, "perfect": gaps.isEmpty,
+                "stage": "DS-\(seq)",
+                "clear_state": seq == 1 ? "none" : "full",
+                "last_failed": seq == 1,
+                "pending": seq == 1 ? ["normal"] : [String](),
             ]
         }
-        let noPerfect = stage == "TL-11" || stage == "TL-S-4"
-        let candidates: [[String: Any]] = noPerfect
-            ? [
-                candidate(4, "单核速通", views: 2100, rating: 0.88, ratio: 0.75, gaps: ["银灰 精二", "能天使 模组"]),
-                candidate(3, "双奶站场", views: 3600, rating: 0.91, ratio: 0.83, gaps: ["塞雷娅 专三"]),
-            ]
-            : [
-                candidate(1, "四人低配稳过", views: 12400, rating: 0.97),
-                candidate(2, "全程挂机", views: 8100, rating: 0.94),
-                candidate(3, "双奶站场", views: 3600, rating: 0.91),
-                candidate(4, "单核速通", views: 2100, rating: 0.88, ratio: 0.75, gaps: ["银灰 精二", "能天使 模组"]),
-            ]
+        let exStages: [[String: Any]] = (1...8).map { seq in
+            let state = seq == 1 ? "full" : seq == 2 ? "normal" : "none"
+            let pending = seq == 1 ? [String]() : seq == 2 ? ["raid"] : ["normal", "raid"]
+            return ["stage": "DS-EX-\(seq)", "clear_state": state, "last_failed": seq == 3, "pending": pending]
+        }
+
+        let areas: [[String: Any]] = [
+            ["key": "normal", "title": "普通", "done": 7, "todo": 1, "total": 8, "options": [String](), "stages": normalStages],
+            ["key": "ex", "title": "EX", "done": 1, "todo": 7, "total": 8, "options": ["s601-ex", "s602-ex", "s603-ex"], "stages": exStages],
+        ]
+        let options: [[String: Any]] = [
+            [
+                "key": "s601-ex", "kind": "list", "title": "EX1-8 全关卡", "area": "ex", "runs_count": 13,
+                "set": ["id": 601, "name": "EX1-8 全关卡", "creator": "萨拉托加", "description": ""],
+                "screen": "能看到这些关卡名的活动地图",
+                "jobs": exJobs(baseID: 100, opers: exOpers1), "selected": Array(102...108),
+            ],
+            [
+                "key": "s602-ex", "kind": "list", "title": "EX1-8 一摆到底", "area": "ex", "runs_count": 13,
+                "set": ["id": 602, "name": "EX1-8 一摆到底", "creator": "萧然Q", "description": ""],
+                "screen": "能看到这些关卡名的活动地图",
+                "jobs": exJobs(baseID: 200, opers: exOpers2), "selected": Array(202...208),
+            ],
+            [
+                "key": "s603-ex", "kind": "list", "title": "镀层无脑挂机", "area": "ex", "runs_count": 13,
+                "set": ["id": 603, "name": "镀层无脑挂机", "creator": "自在道分", "description": ""],
+                "screen": "能看到这些关卡名的活动地图",
+                "jobs": exJobs(baseID: 300, opers: exOpers3), "selected": Array(302...308),
+            ],
+        ]
         let object: [String: Any] = [
-            "token": "demo\(stage.replacingOccurrences(of: "-", with: ""))",
-            "stage": stage, "modes": ["normal", "raid"], "sanity_cost": 21,
-            "best_id": noPerfect ? NSNull() : 1 as Any, "blocker": NSNull(),
-            "expires_at": iso(Date().addingTimeInterval(600)),
-            "total": candidates.count, "candidates": candidates, "request_id": "demo",
+            "token": "0123456789ab", "expires_at": iso(Date().addingTimeInterval(1800)),
+            "cached_at": iso(Date()), "options": options, "areas": areas, "notes": [String](), "blocker": "",
         ]
         let data = try? JSONSerialization.data(withJSONObject: object)
-        return RemoteReceipt(ok: true, code: "previewed", message: "", detail: nil, data: data)
+        return RemoteReceipt(ok: true, code: "manual_matched", message: "找到 3 组作业集。", detail: nil, data: data)
+    }
+
+    /// 单关候选演示数据（含可用与练度不足/缺干员不可用作业）。
+    private func manualStageReceipt(stage: String) -> RemoteReceipt {
+        let jobs: [[String: Any]] = [
+            [
+                "id": 901, "title": "一摆到底版", "uploader": "萨拉托加", "stage": stage, "stage_id": "demo_\(stage)",
+                "modes": ["normal", "raid"], "runs": ["normal", "raid"], "gaps": [String](), "soft_gaps": [String](),
+                "perfect": true, "views": 12400, "problem": "", "cleared": false,
+                "opers": [
+                    Self.demoOper("塔露拉", "char_4247_oxi"), Self.demoOper("冻河", "char_4244_tocka"),
+                    Self.demoOper("乌尔比安", "char_4145_ulpia"), Self.demoOper("歌蕾蒂娅", "char_474_glady"),
+                    Self.demoOper("德克萨斯", "char_102_texas"), Self.demoOper("黍", "char_2025_shu"),
+                ],
+            ],
+            [
+                "id": 902, "title": "高配双核速刷", "uploader": "萨拉托加", "stage": stage, "stage_id": "demo_\(stage)",
+                "modes": ["normal", "raid"], "runs": ["normal", "raid"], "gaps": [String](), "soft_gaps": [String](),
+                "perfect": true, "views": 8100, "problem": "", "cleared": false,
+                "opers": [
+                    Self.demoOper("塔露拉", "char_4247_oxi"), Self.demoOper("凛御银灰", "char_1045_svash2"),
+                    Self.demoOper("遥", "char_4202_haruka"), Self.demoOper("阿斯卡纶", "char_4132_ascln"),
+                    Self.demoOper("德克萨斯", "char_102_texas"), Self.demoOper("华法琳", "char_171_bldsk"),
+                    Self.demoOper("黍", "char_2025_shu"),
+                ],
+            ],
+            [
+                "id": 903, "title": "塔露拉单核", "uploader": "玛恩纳自愿加班", "stage": stage, "stage_id": "demo_\(stage)",
+                "modes": ["normal", "raid"], "runs": ["normal", "raid"],
+                "gaps": ["能天使（未拥有）", "砾 精2 60"], "soft_gaps": [String](),
+                "perfect": false, "views": 4200, "problem": "", "cleared": false,
+                "opers": [
+                    Self.demoOper("能天使", "char_103_angel", state: "missing"),
+                    Self.demoOper("砾", "char_237_gravel", state: "gap", gap: "精2 60"),
+                    Self.demoOper("凛御银灰", "char_1045_svash2", state: "gap", gap: "3 技能专精 3"),
+                    Self.demoOper("黑角", "char_500_noirc", state: "gap", gap: "1 技能专精 1"),
+                    Self.demoOper("塔露拉", "char_4247_oxi"), Self.demoOper("克洛丝", "char_124_kroos"),
+                ],
+            ],
+        ]
+        let object: [String: Any] = [
+            "token": "abcdef012345", "expires_at": iso(Date().addingTimeInterval(1800)),
+            "stage": stage, "option": "s0", "jobs": jobs, "notes": [String](), "blocker": "",
+        ]
+        let data = try? JSONSerialization.data(withJSONObject: object)
+        return RemoteReceipt(ok: true, code: "manual_stage", message: "", detail: nil, data: data)
     }
 
     // MARK: 配置

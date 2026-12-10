@@ -64,7 +64,6 @@ struct RunChangedNotice: Identifiable, Equatable {
     var runChangedNotice: RunChangedNotice?
     var isStartRunPresented = false
     var runDetailRoute: RunRoute?
-    var copilotPath: [CopilotRoute] = []
 
     // 连接
     private(set) var config: ConnectionConfig?
@@ -76,6 +75,8 @@ struct RunChangedNotice: Identifiable, Equatable {
     // 数据
     private(set) var snapshot: RemoteSnapshot?
     private(set) var copilotStages: CopilotStages?
+    var copilotMatch: CopilotManualPreview?
+    var copilotStageCache: [String: CopilotManualStagePreview] = [:]
     private(set) var lastUpdatedAt: Date?
     private(set) var isStopping = false
     private(set) var toast: AppToast?
@@ -137,8 +138,9 @@ struct RunChangedNotice: Identifiable, Equatable {
         isDisconnected || (connection.isOnline && lanPinMismatch)
     }
 
-    /// 抄作业角标：当期还没通的关。
+    /// 抄作业角标：当期还没通的关（无活动开放时为 0）。
     var copilotRemaining: Int {
+        if let choices, choices.activity == nil { return 0 }
         guard let stages = copilotStages, stages.inActivity else { return 0 }
         return stages.stages.filter { $0.status != "cleared" }.count
     }
@@ -554,6 +556,8 @@ struct RunChangedNotice: Identifiable, Equatable {
         cache?.remove()
         snapshot = nil
         copilotStages = nil
+        copilotMatch = nil
+        copilotStageCache = [:]
         lastUpdatedAt = nil
         recentRuns = []
         choices = nil
@@ -565,12 +569,10 @@ struct RunChangedNotice: Identifiable, Equatable {
         configTasks = [:]
         configOriginals = [:]
         runDetailRoute = nil
-        copilotPath = []
     }
 
-    /// 从别处跳来看的是关卡列表；直接点 Tab 才回到上次的页面。
+    /// 切到抄作业页。
     func openCopilotList() {
-        copilotPath = []
         selectedTab = .copilot
     }
 

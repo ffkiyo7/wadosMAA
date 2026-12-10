@@ -2,352 +2,698 @@
 //  CopilotTab.swift
 //  Wado's MAA (iOS)
 //
-//  抄作业（E5、E27）：顶部切「自动 / 手动」（本机记住）。
-//  自动：未通在前，已通折叠成不可进入的关卡格；左滑标记，点手动记录可撤销。自动抄作业开关在设置页。
-//  手动见 `CopilotManualView`。
+//  抄作业（v5 原型）：仅支持当期活动匹配与单关候选。
+//  无活动开放时只提示不展示内容；有活动时展示活动头、分区胶囊、四列关卡矩阵与手风琴作业卡。
 //
 
 import SwiftUI
 import WadosMAAShared
 
-enum CopilotPageMode: String {
-    case auto, manual
-}
-
-struct CopilotRoute: Hashable {
-    let stage: String
-}
-
-extension CopilotStageRow {
-    var isCleared: Bool { status == "cleared" }
-
-    /// 已通的关不用再搜；没导航的关点进去也搜不了。
-    var canPreview: Bool { !isCleared && nav != false && status != "no_nav" && status != "not_indexed" }
-
-    var displayCode: String { code?.isEmpty == false ? code ?? stage : stage }
-
-    var statusTitle: String {
-        switch status {
-        case "cleared": "已通"
-        case "scheduled": "排程中"
-        case "gap": "练度不足"
-        case "no_nav", "not_indexed": "只能手动"
-        case "raid_pending": "突袭待补"
-        case "daily_cap": "今日已达上限"
-        case "locked": "未解锁"
-        default: "待抄"
-        }
-    }
-
-    var statusColor: Color {
-        switch status {
-        case "cleared": Palette.green
-        case "scheduled": Palette.amber
-        case "gap": Palette.red
-        case "raid_pending": Palette.blue
-        case "daily_cap": Palette.orange
-        default: Palette.secondary
-        }
-    }
-}
-
 struct CopilotTab: View {
     @Environment(AppStore.self) private var store
-    @State private var isRulesPresented = false
-    @State private var showsCleared = false
-    @State private var categoryFilter: String?
-    @AppStorage("CopilotPageMode") private var mode = CopilotPageMode.auto
 
-    private var rows: [CopilotStageRow] {
-        store.copilotStages?.stages ?? []
+    private enum MatchPhase: Equatable {
+        case idle
+        case loading
+        case loaded
+        case noActivity
+        case failed(String)
     }
 
-    private func matchesFilter(_ row: CopilotStageRow) -> Bool {
-        categoryFilter == nil || row.stageCategory == categoryFilter
+    private enum StagePhase: Equatable {
+        case idle
+        case loading
+        case loaded
+        case failed(String)
     }
 
-    private var pending: [CopilotStageRow] {
-        rows.filter { !$0.isCleared && matchesFilter($0) }
+    private struct PendingLaunch: Identifiable {
+        let id = UUID()
+        let token: String
+        let option: String
+        let jobIDs: [Int]
+        let stageTitle: String
     }
 
-    private var cleared: [CopilotStageRow] {
-        rows.filter { $0.isCleared && matchesFilter($0) }
+    @State private var matchPhase: MatchPhase = .idle
+    @State private var stagePhase: StagePhase = .idle
+    @State private var selectedAreaKey: String?
+    @State private var selectedStage: String?
+    @State private var expandedSetKey: String?
+    @State private var expandedStageJobID: Int?
+    @State private var refreshRotation: Double = 0
+    @State private var isRefreshing = false
+    @State private var isLaunching = false
+    @State private var pendingLaunch: PendingLaunch?
+    @State private var matchTask: Task<Void, Never>?
+    @State private var stageTask: Task<Void, Never>?
+
+    private var activity: RunChoices.Activity? {
+        store.choices?.activity
+    }
+
+    private var hasOpenActivity: Bool {
+        activity != nil && matchPhase != .noActivity
+    }
+
+    private var areas: [CopilotManualArea] {
+        if let areas = store.copilotMatch?.areas, !areas.isEmpty {
+            return areas
+        }
+        return fallbackAreas
+    }
+
+    private var currentArea: CopilotManualArea? {
+        if let key = selectedAreaKey, let found = areas.first(where: { $0.key == key }) {
+            return found
+        }
+        return areas.first(where: { $0.todo > 0 }) ?? areas.first
+    }
+
+    private var areaOptions: [CopilotManualOption] {
+        guard let match = store.copilotMatch, let area = currentArea else { return [] }
+        if !area.options.isEmpty {
+            let byKey = Dictionary(uniqueKeysWithValues: match.options.map { ($0.key, $0) })
+            return area.options.compactMap { byKey[$0] }
+        }
+        return match.options.filter { $0.area == area.key }
+    }
+
+    private var currentStagePreview: CopilotManualStagePreview? {
+        selectedStage.flatMap { store.copilotStageCache[$0] }
+    }
+
+    private var activeBlocker: String? {
+        let raw = selectedStage == nil ? store.copilotMatch?.blocker : currentStagePreview?.blocker
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     var body: some View {
-        @Bindable var store = store
-        NavigationStack(path: $store.copilotPath) {
+        NavigationStack {
             Group {
-                if mode == .manual {
-                    CopilotManualView()
-                } else if let tally = store.copilotTally {
-                    content(tally)
+                if !store.hasData || store.choices == nil {
+                    skeletonContent
+                } else if let activity, hasOpenActivity {
+                    activityContent(activity)
                 } else {
-                    emptyContent
+                    noActivityContent
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) { modePicker }
-            .navigationTitle(store.choices?.activity?.name ?? "抄作业")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if mode == .auto, store.copilotTally != nil {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("规则") { isRulesPresented = true }
-                    }
-                }
+            .background(Palette.background)
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle("抄作业")
+        }
+        .task(id: activity?.name) {
+            guard activity != nil else {
+                selectedStage = nil
+                selectedAreaKey = nil
+                matchPhase = .idle
+                return
             }
-            .navigationDestination(for: CopilotRoute.self) { CopilotPreviewView(stage: $0.stage) }
-            .sheet(isPresented: $isRulesPresented) {
-                CopilotRulesSheet()
+            if store.copilotMatch != nil {
+                syncDefaultAreaAndCard()
+                matchPhase = .loaded
             }
+            await loadMatch(refresh: false)
+        }
+        .onChange(of: store.activeRun == nil) { wasIdle, isNowIdle in
+            // 抄作业刚跑完时轻刷一次（命中后端缓存但重算最新通关态）。
+            if !wasIdle, isNowIdle, activity != nil, store.selectedTab == .copilot {
+                Task { await loadMatch(refresh: false) }
+            }
+        }
+        .onDisappear {
+            matchTask?.cancel()
+            stageTask?.cancel()
+            isRefreshing = false
         }
     }
 
-    private var modePicker: some View {
-        Picker("模式", selection: $mode) {
-            Text("自动").tag(CopilotPageMode.auto)
-            Text("手动").tag(CopilotPageMode.manual)
-        }
-        .pickerStyle(.segmented)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Palette.background)
-    }
+    // MARK: - 加载骨架 & 无活动态
 
-    private var emptyContent: some View {
+    private var skeletonContent: some View {
         ScrollView {
             VStack(spacing: 12) {
                 ConnectionBanner()
-                if store.hasData, let stages = store.copilotStages {
-                    Group {
-                        if stages.inActivity {
-                            ContentUnavailableView {
-                                Label("还不能自动抄", systemImage: "hourglass")
-                            } description: {
-                                if let end = store.choices?.activity?.end {
-                                    Text(BeijingDay.remaining(until: end))
-                                }
-                            } actions: {
-                                Button("手动抄作业") { mode = .manual }
-                            }
-                        } else {
-                            ContentUnavailableView("现在没有活动", systemImage: "square.on.square")
-                        }
-                    }
-                    .frame(minHeight: 420)
-                    .dimmedWhenDisconnected()
-                } else {
-                    SkeletonBlock(height: 216, isAnimated: !store.isDisconnected)
-                    SkeletonBlock(height: 320, isAnimated: !store.isDisconnected)
-                }
+                SkeletonBlock(height: 68, isAnimated: !store.isDisconnected)
+                SkeletonBlock(height: 112, isAnimated: !store.isDisconnected)
+                SkeletonBlock(height: 136, isAnimated: !store.isDisconnected)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 4)
+            .padding(.top, 8)
             .padding(.bottom, 24)
         }
         .refreshable { await store.refreshSnapshot() }
     }
 
-    private func content(_ tally: CopilotTally) -> some View {
-        ScrollViewReader { proxy in
-            stageList(tally)
-                .onChange(of: showsCleared) { _, isShown in
-                    guard isShown else { return }
-                    // 等展开的格子排好版再滚，否则定位的还是收起时的高度。
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(180))
-                        guard showsCleared else { return }
-                        withAnimation(.snappy) { proxy.scrollTo(Self.clearedHeaderID, anchor: .top) }
-                    }
+    private var noActivityContent: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                ConnectionBanner()
+                ContentUnavailableView {
+                    Label("当前没有开放的活动", systemImage: "square.on.square")
+                } description: {
+                    Text("游戏内开启活动后，可在此匹配当期作业")
                 }
+                .frame(minHeight: 440)
+                .dimmedWhenDisconnected()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 24)
+        }
+        .refreshable {
+            matchPhase = .idle
+            await store.refreshSnapshot()
         }
     }
 
-    private static let clearedHeaderID = "cleared-header"
+    // MARK: - 活动主界面（v5 原型）
 
-    private func stageList(_ tally: CopilotTally) -> some View {
-        List {
+    private func activityContent(_ activity: RunChoices.Activity) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             if store.showsConnectionBanner {
-                Section {
-                    ConnectionBanner()
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets())
-                        .listRowSeparator(.hidden)
-                }
+                ConnectionBanner()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
             }
-            Section {
-                header(tally)
-                    .dimmedWhenDisconnected()
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
-                    .listRowSeparator(.hidden)
+            activityHeader(activity)
+            if !areas.isEmpty {
+                chipBar
             }
-            if !pending.isEmpty {
-                Section {
-                    ForEach(pending) { row in
-                        stageRow(row)
-                            .dimmedWhenDisconnected()
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button("我打过了") {
-                                    Task { await store.markCopilot(stage: row.stage, cleared: true) }
-                                }
-                                .tint(Palette.green)
-                                .disabled(!store.canWrite)
-                            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let area = currentArea, !area.stages.isEmpty {
+                        stageGridCard(area)
+                    }
+                    if let stage = selectedStage {
+                        singleStageList(stage)
+                    } else {
+                        setList
+                    }
+                    if let blocker = activeBlocker {
+                        Text(blocker)
+                            .scaledFont(size: 13, weight: .semibold)
+                            .foregroundStyle(Palette.orange)
+                            .padding(.horizontal, 4)
                     }
                 }
-                .listRowBackground(rowBackground)
+                .padding(.horizontal, 16)
+                .padding(.top, 2)
+                .padding(.bottom, 28)
             }
-            if !cleared.isEmpty {
-                Section {
-                    Button {
-                        withAnimation(.snappy) { showsCleared.toggle() }
-                    } label: {
-                        HStack {
-                            Text("已通 \(cleared.count)").scaledFont(size: 16, weight: .bold)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .scaledFont(size: 12, weight: .bold)
-                                .foregroundStyle(Palette.secondary)
-                                .rotationEffect(.degrees(showsCleared ? 90 : 0))
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .dimmedWhenDisconnected()
-                    .accessibilityValue(showsCleared ? "已展开" : "已收起")
-                    .id(Self.clearedHeaderID)
-                    if showsCleared {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
-                            ForEach(cleared) { clearedCell($0) }
-                        }
-                        .padding(.vertical, 6)
-                        .dimmedWhenDisconnected()
-                    }
-                }
-                .listRowBackground(rowBackground)
-            }
+            .refreshable { await loadMatch(refresh: true) }
         }
-        .scrollContentBackground(.hidden)
-        .background(Palette.background)
-        .refreshable { await store.refreshSnapshot() }
-    }
-
-    private var rowBackground: Color {
-        store.isDisconnected ? Palette.card.opacity(0.5) : Palette.card
-    }
-
-    private func header(_ tally: CopilotTally) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 16) {
-                ActivityRings(tally: tally).frame(width: 200, height: 200)
-                VStack(spacing: 8) {
-                    filterButton("normal", title: "普通", group: tally.normal, color: Palette.teal)
-                    filterButton("ex", title: "EX", group: tally.ex, color: Palette.violet)
-                    filterButton("s", title: "S", group: tally.s, color: Palette.pink)
-                }
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text(headline(tally))
-                    .scaledFont(size: 30, weight: .heavy)
-                Spacer()
-                if let end = store.choices?.activity?.end {
-                    Text(BeijingDay.remaining(until: end))
-                        .scaledFont(size: 15, weight: .semibold)
-                        .foregroundStyle(Palette.secondary)
-                }
-            }
+        .dimmedWhenDisconnected()
+        .alert(
+            pendingLaunch.map { "开始打 \($0.stageTitle)？" } ?? "",
+            isPresented: Binding(
+                get: { pendingLaunch != nil },
+                set: { if !$0 { pendingLaunch = nil } }),
+            presenting: pendingLaunch
+        ) { launch in
+            Button("取消", role: .cancel) {}
+            Button("开始行动") { executeLaunch(launch) }
+                .keyboardShortcut(.defaultAction)
+        } message: { _ in
+            Text("⚠️ 请先将游戏切到活动页面再开始")
         }
     }
 
-    /// 列出来的都通了、还有关不能自动前往时，不说「全部通关」：那几关手动模式能打。
-    private func headline(_ tally: CopilotTally) -> String {
-        if tally.remaining > 0 { return "还差 \(tally.remaining) 关" }
-        let unadapted = store.copilotStages?.unadapted ?? 0
-        return unadapted > 0 ? "\(unadapted) 关只能手动抄" : "全部通关"
+    private func activityHeader(_ activity: RunChoices.Activity) -> some View {
+        let meta = CopilotFormat.activityMeta(activity)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(activity.name)
+                .scaledFont(size: 28, weight: .heavy)
+                .tracking(-0.4)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if !meta.range.isEmpty || meta.remaining != nil {
+                metaText(meta)
+                    .scaledFont(size: 13)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
-    private func filterButton(_ key: String, title: String, group: CopilotTally.Group, color: Color) -> some View {
+    private func metaText(_ meta: (range: String, remaining: String?, isUrgent: Bool)) -> Text {
+        switch (meta.range.isEmpty, meta.remaining) {
+        case (false, let remaining?):
+            let lead = Text("\(meta.range) · ").foregroundStyle(Palette.secondary)
+            let tail = Text(remaining)
+                .fontWeight(meta.isUrgent ? .semibold : .regular)
+                .foregroundStyle(meta.isUrgent ? Palette.orange : Palette.secondary)
+            return Text("\(lead)\(tail)")
+        case (false, nil):
+            return Text(meta.range).foregroundStyle(Palette.secondary)
+        case (true, let remaining?):
+            return Text(remaining)
+                .fontWeight(meta.isUrgent ? .semibold : .regular)
+                .foregroundStyle(meta.isUrgent ? Palette.orange : Palette.secondary)
+        case (true, nil):
+            return Text("")
+        }
+    }
+
+    // MARK: - 分区胶囊 + 右侧复用位（刷新 ↔ 清除）
+
+    private var chipBar: some View {
+        HStack(spacing: 7) {
+            ForEach(areas) { area in
+                areaChip(area, isSelected: currentArea?.key == area.key)
+            }
+            Spacer(minLength: 4)
+            barActionSlot
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+        .padding(.bottom, 10)
+    }
+
+    private func areaChip(_ area: CopilotManualArea, isSelected: Bool) -> some View {
         Button {
-            withAnimation(.snappy) { categoryFilter = categoryFilter == key ? nil : key }
-        } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title)
-                    .scaledFont(size: 14, weight: .semibold)
-                    .foregroundStyle(color)
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text("\(group.done)").scaledFont(size: 24, weight: .heavy)
-                    Text("/\(group.total)")
-                        .scaledFont(size: 15, weight: .semibold)
-                        .foregroundStyle(Palette.secondary)
-                }
-                .monospacedDigit()
+            withAnimation(.snappy) {
+                selectedAreaKey = area.key
+                selectedStage = nil
+                stagePhase = .idle
+                expandedSetKey = nil
             }
+            syncDefaultExpandedSet()
+        } label: {
+            HStack(spacing: 5) {
+                Text(area.title)
+                    .foregroundStyle(isSelected ? Palette.accent : Color.primary)
+                Text("\(area.done)/\(area.total)")
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? Palette.accent.opacity(0.78) : Palette.secondary)
+            }
+            .scaledFont(size: 13, weight: .semibold)
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(categoryFilter == key ? Palette.raised : Palette.card, in: .rect(cornerRadius: 16, style: .continuous))
-            .contentShape(.rect(cornerRadius: 16))
+            .frame(height: 34)
+            .background(isSelected ? Palette.accentSoft : Palette.card, in: .capsule)
+            .overlay {
+                Capsule().strokeBorder(isSelected ? Palette.accent : .clear, lineWidth: 1.5)
+            }
+            .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title) \(group.done)/\(group.total)")
-        .accessibilityAddTraits(categoryFilter == key ? .isSelected : [])
+        .accessibilityLabel("\(area.title) \(area.done)/\(area.total)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    @ViewBuilder private func clearedCell(_ row: CopilotStageRow) -> some View {
-        if row.ledgerCleared == true {
-            Menu {
-                Button("撤销通关记录", systemImage: "arrow.uturn.backward", role: .destructive) {
-                    Task { await store.markCopilot(stage: row.stage, cleared: false) }
+    @ViewBuilder private var barActionSlot: some View {
+        if selectedStage != nil {
+            Button {
+                withAnimation(.snappy) {
+                    selectedStage = nil
+                    stagePhase = .idle
                 }
             } label: {
-                clearedLabel(row)
+                Text("清除")
+                    .scaledFont(size: 13, weight: .semibold)
+                    .foregroundStyle(Palette.accent)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 34)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                withAnimation(.easeInOut(duration: 0.55)) {
+                    refreshRotation += 360
+                }
+                Task { await loadMatch(refresh: true) }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Palette.secondary)
+                    .rotationEffect(.degrees(refreshRotation))
+                    .frame(width: 34, height: 34)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .disabled(!store.canWrite || isRefreshing)
+            .opacity(store.canWrite ? 1 : 0.45)
+            .accessibilityLabel("刷新当期作业")
+        }
+    }
+
+    // MARK: - 四列关卡矩阵（v5 .wcard-grid）
+
+    private func stageGridCard(_ area: CopilotManualArea) -> some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 4)
+        return LazyVGrid(columns: columns, spacing: 6) {
+            ForEach(area.stages) { stage in
+                stageCell(stage)
+            }
+        }
+        .padding(10)
+        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    private func stageCell(_ stage: CopilotManualAreaStage) -> some View {
+        let isSelected = selectedStage == stage.stage
+        let background: Color =
+            if isSelected { Palette.accentSoft }
+            else if stage.lastFailed { Palette.orangeSoft }
+            else { Palette.cellBackground }
+        let foreground: Color =
+            if isSelected { Palette.accent }
+            else if stage.lastFailed { Palette.orange }
+            else if stage.isFullCleared { Palette.secondary }
+            else { Color.primary }
+        let shortCode = CopilotFormat.shortStageCode(stage.stage)
+
+        return Button {
+            selectStage(stage.stage)
+        } label: {
+            HStack(spacing: 4) {
+                StageHexIcon(state: StageClearBadgeState(clearState: stage.clearState))
+                Text(shortCode)
+                    .scaledFont(size: 13, weight: .semibold)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity)
+            .frame(height: 38)
+            .background(background, in: .rect(cornerRadius: 11, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isSelected ? Palette.accent : .clear, lineWidth: 1.5)
+            }
+            .contentShape(.rect(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(stageAccessibilityLabel(shortCode, stage))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func stageAccessibilityLabel(_ shortCode: String, _ stage: CopilotManualAreaStage) -> String {
+        let state =
+            if stage.isFullCleared { "已全通" }
+            else if stage.isNormalCleared { "普通已通，突袭待补" }
+            else { "未通" }
+        return stage.lastFailed ? "\(shortCode)，\(state)，上次失败" : "\(shortCode)，\(state)"
+    }
+
+    // MARK: - 作业集列表（默认模式）
+
+    @ViewBuilder private var setList: some View {
+        if case .loading = matchPhase, store.copilotMatch == nil {
+            SkeletonBlock(height: 116, isAnimated: !store.isDisconnected)
+            SkeletonBlock(height: 98, isAnimated: !store.isDisconnected)
+        } else if case let .failed(message) = matchPhase, store.copilotMatch == nil {
+            retryCard(message: message, buttonTitle: "重新匹配") {
+                Task { await loadMatch(refresh: true) }
+            }
+        } else if let match = store.copilotMatch {
+            if !areaOptions.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(areaOptions) { option in
+                        setCard(option, token: match.token, blocker: match.blocker)
+                    }
+                }
+            } else if currentArea?.todo == 0 {
+                statusCard("本区关卡已全部通关")
+            } else {
+                statusCard("暂无覆盖本区的作业集，可点击上方关卡查看单关作业")
+            }
+        }
+    }
+
+    private func setCard(_ option: CopilotManualOption, token: String, blocker: String?) -> some View {
+        let selectedSet = Set(option.selected)
+        let targetStages = option.jobs.filter { selectedSet.contains($0.id) }.map(\.stage)
+        let stageTitle = CopilotFormat.stageRangeTitle(targetStages)
+        let operators = CopilotFormat.mergedOperators(for: option)
+        let author = option.set?.creator ?? ""
+        let runnable = !option.selected.isEmpty && canLaunch(blocker: blocker)
+
+        return CopilotJobCard(
+            title: option.title,
+            author: author,
+            operators: operators,
+            isUsable: true,
+            isCleared: option.selected.isEmpty,
+            isExpanded: expandedSetKey == option.key,
+            ctaTitle: ctaTitle(blocker: blocker),
+            ctaEnabled: runnable,
+            isLaunching: isLaunching,
+            fallbackReason: nil,
+            onToggle: {
+                withAnimation(.snappy) {
+                    expandedSetKey = expandedSetKey == option.key ? nil : option.key
+                }
+            },
+            onLaunch: {
+                pendingLaunch = PendingLaunch(
+                    token: token, option: option.key, jobIDs: option.selected,
+                    stageTitle: stageTitle.isEmpty ? option.title : stageTitle)
+            })
+    }
+
+    // MARK: - 单关作业列表（选中关卡模式）
+
+    @ViewBuilder private func singleStageList(_ stage: String) -> some View {
+        if case .loading = stagePhase, currentStagePreview == nil {
+            SkeletonBlock(height: 112, isAnimated: !store.isDisconnected)
+            SkeletonBlock(height: 96, isAnimated: !store.isDisconnected)
+        } else if case let .failed(message) = stagePhase, currentStagePreview == nil {
+            retryCard(message: message, buttonTitle: "重试") {
+                loadStage(stage)
+            }
+        } else if let preview = currentStagePreview {
+            if preview.jobs.isEmpty {
+                statusCard("\(CopilotFormat.shortStageCode(stage)) 暂时没有可用作业")
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(preview.jobs) { job in
+                        singleJobCard(job, preview: preview)
+                    }
+                }
+            }
+        }
+    }
+
+    private func singleJobCard(_ job: CopilotManualJob, preview: CopilotManualStagePreview) -> some View {
+        let isUsable = job.perfect && job.usable
+        let isCleared = job.cleared == true
+        let operators = CopilotFormat.sortedOperators(job.operatorList)
+        let fallbackReason =
+            job.problem?.isEmpty == false ? job.problem : job.allGaps.joined(separator: "、")
+
+        return CopilotJobCard(
+            title: job.title,
+            author: job.uploader ?? "",
+            operators: operators,
+            isUsable: isUsable,
+            isCleared: isCleared,
+            isExpanded: expandedStageJobID == job.id,
+            ctaTitle: ctaTitle(blocker: preview.blocker),
+            ctaEnabled: job.isRunnable && canLaunch(blocker: preview.blocker),
+            isLaunching: isLaunching,
+            fallbackReason: fallbackReason,
+            onToggle: {
+                withAnimation(.snappy) {
+                    expandedStageJobID = expandedStageJobID == job.id ? nil : job.id
+                }
+            },
+            onLaunch: {
+                pendingLaunch = PendingLaunch(
+                    token: preview.token, option: preview.option, jobIDs: [job.id],
+                    stageTitle: CopilotFormat.shortStageCode(preview.stage))
+            })
+    }
+
+    // MARK: - 提示卡片
+
+    private func statusCard(_ text: String) -> some View {
+        Text(text)
+            .scaledFont(size: 13, weight: .regular)
+            .foregroundStyle(Palette.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 16)
+            .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    private func retryCard(message: String, buttonTitle: String, action: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(message)
+                .scaledFont(size: 13, weight: .regular)
+                .foregroundStyle(Palette.red)
+            Button(action: action) {
+                Text(buttonTitle)
+                    .scaledFont(size: 15.5, weight: .bold)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(Palette.accent, in: .capsule)
             }
             .buttonStyle(.plain)
             .disabled(!store.canWrite)
-        } else {
-            clearedLabel(row)
         }
+        .padding(15)
+        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
-    private func clearedLabel(_ row: CopilotStageRow) -> some View {
-        Text(row.displayCode)
-            .scaledFont(size: 14, weight: .semibold)
-            .foregroundStyle(Palette.green)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(
-                Palette.green.opacity(row.ledgerCleared == true ? 0.14 : 0.05),
-                in: .rect(cornerRadius: 12, style: .continuous))
-            .contentShape(.rect(cornerRadius: 12))
+    // MARK: - 开打与数据加载
+
+    private func canLaunch(blocker: String?) -> Bool {
+        let blocked = !(blocker?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return store.canWrite && store.activeRun == nil && !isLaunching && !blocked
     }
 
-    @ViewBuilder private func stageRow(_ row: CopilotStageRow) -> some View {
-        if row.canPreview {
-            NavigationLink(value: CopilotRoute(stage: row.stage)) {
-                stageLabel(row)
+    private func ctaTitle(blocker: String?) -> String {
+        if let run = store.activeRun { return "\(run.title)运行中" }
+        if let blocker, !blocker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "当前不可开打"
+        }
+        return "开始行动"
+    }
+
+    private func loadMatch(refresh: Bool) async {
+        matchTask?.cancel()
+        if store.copilotMatch == nil {
+            matchPhase = .loading
+        }
+        if refresh { isRefreshing = true }
+        let task = Task {
+            let outcome = await store.matchCurrentCopilot(refresh: refresh)
+            guard !Task.isCancelled else { return }
+            isRefreshing = false
+            switch outcome {
+            case .loaded:
+                matchPhase = .loaded
+                syncDefaultAreaAndCard()
+            case .noActivity:
+                matchPhase = .noActivity
+                selectedStage = nil
+            case let .failed(message):
+                if store.copilotMatch != nil {
+                    store.showToast(AppToast(text: message))
+                    matchPhase = .loaded
+                } else {
+                    matchPhase = .failed(message)
+                }
+            case .canceled:
+                if store.copilotMatch == nil { matchPhase = .idle }
             }
-        } else {
-            stageLabel(row)
+        }
+        matchTask = task
+        await task.value
+    }
+
+    private func selectStage(_ stage: String) {
+        if selectedStage == stage {
+            withAnimation(.snappy) {
+                selectedStage = nil
+                stagePhase = .idle
+            }
+            return
+        }
+        withAnimation(.snappy) {
+            selectedStage = stage
+            expandedStageJobID = nil
+        }
+        if let cached = store.copilotStageCache[stage] {
+            stagePhase = .loaded
+            expandedStageJobID = defaultStageJobID(for: cached)
+            return
+        }
+        loadStage(stage)
+    }
+
+    private func loadStage(_ stage: String) {
+        stageTask?.cancel()
+        stagePhase = .loading
+        stageTask = Task {
+            let outcome = await store.loadStageCopilots(stage: stage)
+            guard !Task.isCancelled, selectedStage == stage else { return }
+            switch outcome {
+            case let .loaded(preview):
+                stagePhase = .loaded
+                expandedStageJobID = defaultStageJobID(for: preview)
+            case let .failed(message):
+                stagePhase = .failed(message)
+            case .canceled:
+                stagePhase = .idle
+            }
         }
     }
 
-    private func stageLabel(_ row: CopilotStageRow) -> some View {
-        HStack(spacing: 10) {
-            Circle().fill(row.statusColor).frame(width: 12, height: 12)
-            Text(row.displayCode)
-                .scaledFont(size: 16, weight: .bold)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            Text(row.statusTitle)
-                .scaledFont(size: 15, weight: .semibold)
-                .foregroundStyle(row.statusColor)
-                .lineLimit(1)
+    private func executeLaunch(_ launch: PendingLaunch) {
+        isLaunching = true
+        Task {
+            let ok = await store.startManualCopilot(
+                token: launch.token, option: launch.option, jobIDs: launch.jobIDs)
+            isLaunching = false
+            guard ok else { return }
+            if store.activeRun != nil {
+                store.isRunSheetPresented = true
+            } else {
+                store.showToast(AppToast(text: "已开始打 \(launch.stageTitle)", actionTitle: "查看", action: .showRun))
+            }
         }
-        .frame(minHeight: 40)
-        .accessibilityElement(children: .combine)
+    }
+
+    private func syncDefaultAreaAndCard() {
+        if let key = selectedAreaKey, areas.contains(where: { $0.key == key }) {
+            // 保留用户当前选中的区
+        } else {
+            selectedAreaKey = areas.first(where: { $0.todo > 0 })?.key ?? areas.first?.key
+        }
+        syncDefaultExpandedSet()
+    }
+
+    private func syncDefaultExpandedSet() {
+        if let current = expandedSetKey, areaOptions.contains(where: { $0.key == current }) {
+            return
+        }
+        expandedSetKey = areaOptions.first?.key
+    }
+
+    private func defaultStageJobID(for preview: CopilotManualStagePreview) -> Int? {
+        preview.jobs.first(where: \.isRunnable)?.id ?? preview.jobs.first?.id
+    }
+
+    // MARK: - 兼容旧版后端（无 areas 字段时按 copilotStages 组装网格）
+
+    private var fallbackAreas: [CopilotManualArea] {
+        guard let rows = store.copilotStages?.stages, !rows.isEmpty else { return [] }
+        let defs = [("normal", "普通"), ("ex", "EX"), ("s", "S")]
+        return defs.compactMap { key, title in
+            let group = rows.filter { $0.stageCategory == key }
+            guard !group.isEmpty else { return nil }
+            let jsonStages: [[String: Any]] = group.map { row in
+                let clearState =
+                    row.status == "cleared" ? "full"
+                    : row.status == "raid_pending" ? "normal" : "none"
+                return [
+                    "stage": row.stage,
+                    "clear_state": clearState,
+                    "last_failed": false,
+                    "pending": clearState == "full" ? [] : (clearState == "normal" ? ["raid"] : ["normal"]),
+                ]
+            }
+            let done = group.filter { $0.status == "cleared" }.count
+            let options = (store.copilotMatch?.options ?? [])
+                .filter { $0.area == key }
+                .map(\.key)
+            let payload: [String: Any] = [
+                "key": key, "title": title, "done": done, "todo": group.count - done,
+                "total": group.count, "options": options, "stages": jsonStages,
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+            return try? JSONDecoder().decode(CopilotManualArea.self, from: data)
+        }
     }
 }

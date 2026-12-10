@@ -155,32 +155,11 @@ struct SettingsTab: View {
                 entryDivider
                 link(.scheduler, symbol: "clock", title: "调度器", value: schedulerValue)
                 entryDivider
-                copilotAutoRow
-                entryDivider
                 link(.signing, symbol: "checkmark.seal", title: "iOS 签名", value: signingValue)
                 entryDivider
                 link(.advanced, symbol: "gearshape", title: "高级", value: nil)
             }
         }
-    }
-
-    /// 自动抄作业开关（原在抄作业页）；手动抄作业不受它影响。
-    private var copilotAutoRow: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "doc.on.doc")
-                .scaledFont(size: 17, weight: .medium)
-                .foregroundStyle(Palette.accent)
-                .frame(width: 24)
-            Toggle(
-                isOn: Binding(
-                    get: { store.copilotAutoEnabled },
-                    set: { value in Task { await store.setCopilotAuto(value) } })
-            ) {
-                Text("自动抄作业").scaledFont(size: 16)
-            }
-        }
-        .frame(minHeight: 50)
-        .disabled(!store.canWrite)
     }
 
     private var entryDivider: some View {

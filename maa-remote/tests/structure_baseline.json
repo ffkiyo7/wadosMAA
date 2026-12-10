@@ -127,7 +127,7 @@
       "maa_plan_card._stage_choices": {"complexity": 16, "lines": 30},
       "maa_plan_card.build_embed": {"complexity": 17, "lines": 85},
       "maa_plan_card.stage_drops": {"complexity": 27, "lines": 69},
-      "maa_skland._normalize_chars": {"complexity": 21, "lines": 35},
+      "maa_skland._normalize_chars": {"complexity": 21, "lines": 32},
       "maa_tls._qr_penalty": {"complexity": 17, "lines": 41},
       "maa_tls.check_cert_expiry_and_notify": {"complexity": 41, "lines": 159},
       "maa_tls.encode_qr_matrix": {"complexity": 37, "lines": 139},

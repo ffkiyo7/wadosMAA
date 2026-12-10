@@ -169,8 +169,13 @@ def _resolve_uid(state: dict[str, Any], sign_token: str, cred: str) -> str:
     return str(uid)
 
 
+def _skin_id(raw: dict[str, Any]) -> str:
+    """森空岛 `chars[].skinId`（如 `char_4247_oxi@test#1`）；没有就空串。"""
+    return str(raw.get("skinId") or "")[:80]
+
+
 def _normalize_chars(chars: list[dict[str, Any]], battle_data: dict[str, Any]) -> dict[str, Any]:
-    """charId -> {name, level, elite, main_skill_lvl, skills, module_levels, rarity}."""
+    """charId -> {name, level, elite, main_skill_lvl, skills, module_levels, rarity, skin_id}."""
     normalized: dict[str, Any] = {}
     for raw in chars:
         if not isinstance(raw, dict):
@@ -195,13 +200,10 @@ def _normalize_chars(chars: list[dict[str, Any]], battle_data: dict[str, Any]) -
             "level": int(raw.get("level") or 0),
             "elite": int(raw.get("evolvePhase") or 0),
             "main_skill_lvl": int(raw.get("mainSkillLvl") or 0),
-            "skills": [
-                int(s.get("specializeLevel") or 0)
-                for s in skills
-                if isinstance(s, dict)
-            ],
+            "skills": [int(s.get("specializeLevel") or 0) for s in skills if isinstance(s, dict)],
             "module_levels": module_levels,
             "rarity": int(raw.get("rarity") or 0),
+            "skin_id": _skin_id(raw),  # 当前皮肤（`char_102_texas#2`），App 拼头像用
         }
     return normalized
 

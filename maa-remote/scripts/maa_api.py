@@ -65,6 +65,7 @@ PREVIEW_ACTION_TIMEOUT = 60.0
 MANUAL_ACTION_TIMEOUT = 60.0
 MANUAL_MATCH_TIMEOUT = 90.0
 MANUAL_JOB_IDS_LIMIT = 40
+MANUAL_STAGE_MAX_LEN = 32
 _MANUAL_OPTION_RE = re.compile(r"^(?:c\d{1,9}|s\d{1,9}(?:-(?:normal|ex|s))?)$")
 
 SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -124,6 +125,17 @@ def manual_start_argv(body: Mapping[str, Any]) -> list[str] | None:
     if not all(isinstance(i, int) and not isinstance(i, bool) and 0 < i < 2**31 for i in job_ids):
         return None
     return ["copilot", "manual", "start", token, option, *(str(i) for i in job_ids)]
+
+
+def manual_stage_argv(body: Mapping[str, Any]) -> list[str] | None:
+    """`POST /api/v1/copilot/manual/stage` 的参数 → `copilot manual stage <关>`；不合法返回 None。"""
+    stage = body.get("stage")
+    if not isinstance(stage, str):
+        return None
+    stage = stage.strip()
+    if not stage or len(stage) > MANUAL_STAGE_MAX_LEN or any(ch.isspace() or not ch.isprintable() for ch in stage):
+        return None
+    return ["copilot", "manual", "stage", stage]
 
 
 def _resolve_under(base_dir: Path, candidate: Path) -> Path | None:
@@ -1411,6 +1423,7 @@ class _APIRequestHandler(BaseHTTPRequestHandler):
             "/api/v1/copilot/manual/parse": self._post_manual_parse,
             "/api/v1/copilot/manual/match": self._post_manual_match,
             "/api/v1/copilot/manual/start": self._post_manual_start,
+            "/api/v1/copilot/manual/stage": self._post_manual_stage,
         }.get(raw_path)
         if handler is None:
             return False
@@ -1486,8 +1499,15 @@ class _APIRequestHandler(BaseHTTPRequestHandler):
             ["copilot", "manual", "parse", code.strip()], timeout=MANUAL_ACTION_TIMEOUT))
 
     def _post_manual_match(self, body: dict[str, Any]) -> None:
-        self._send_json(HTTPStatus.OK, self.ctx.run_action(
-            ["copilot", "manual", "match"], timeout=MANUAL_MATCH_TIMEOUT))
+        argv = ["copilot", "manual", "match", *(["--refresh"] if body.get("refresh") is True else [])]
+        self._send_json(HTTPStatus.OK, self.ctx.run_action(argv, timeout=MANUAL_MATCH_TIMEOUT))
+
+    def _post_manual_stage(self, body: dict[str, Any]) -> None:
+        argv = manual_stage_argv(body)
+        if argv is None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "bad_args", "缺少合法的 stage（关卡代号）。")
+            return
+        self._send_json(HTTPStatus.OK, self.ctx.run_action(argv, timeout=MANUAL_ACTION_TIMEOUT))
 
     def _post_manual_start(self, body: dict[str, Any]) -> None:
         argv = manual_start_argv(body)

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ import maa_action  # noqa: E402
 import maa_api  # noqa: E402
 import maa_copilot  # noqa: E402
 import maa_copilot_worker  # noqa: E402
+import maa_skland  # noqa: E402
 from _helpers import BEIJING  # noqa: E402
 
 _DEVICE_GUARDS: list = []
@@ -103,8 +105,8 @@ class ManualJobTests(unittest.TestCase):
         self.assertIn("v9.0.0", too_new["problem"])
 
 
-def ctx_with(pending: dict, codes=None, roster=None) -> dict:
-    return {"pending": pending, "codes": list(codes or pending), "roster": roster, "notes": []}
+def ctx_with(pending: dict, codes=None, roster=None, ledger=None) -> dict:
+    return {"pending": pending, "codes": list(codes or pending), "roster": roster, "notes": [], "ledger": ledger}
 
 
 class ManualMarkTests(unittest.TestCase):
@@ -161,7 +163,7 @@ class ManualAreaTests(unittest.TestCase):
     def a_set(sid: int, ids: list) -> dict:
         return {"id": sid, "name": f"集{sid}", "creator": "", "description": "", "copilot_ids": ids}
 
-    def test_cleared_areas_are_left_out_and_each_area_keeps_two_sets_that_finish_it(self) -> None:
+    def test_cleared_areas_stay_listed_and_each_area_keeps_three_sets_that_finish_it(self) -> None:
         jobs = {
             1: job(1, "DS-1"), 2: job(2, "DS-2"),
             11: job(11, "DS-EX-1", modes=("normal", "raid"), views=50),
@@ -176,15 +178,21 @@ class ManualAreaTests(unittest.TestCase):
         sets = [self.a_set(1, [1, 2, 11, 12]), self.a_set(2, [21, 22]), self.a_set(3, [31, 32]), self.a_set(4, [41, 42])]
         pending = {"DS-1": [], "DS-2": [], "DS-EX-1": ["raid"], "DS-EX-2": ["normal", "raid"]}
         options, areas = self.area_options(pending, jobs, sets)
-        self.assertEqual([a["key"] for a in areas], ["ex"])  # 普通全通：整个区不出
-        self.assertEqual([o["key"] for o in options], ["s1-ex", "s2-ex"])  # 集 3 有一关练度不够；集 4 热度低被截掉
-        self.assertEqual(areas[0]["options"], ["s1-ex", "s2-ex"])
-        self.assertEqual((areas[0]["todo"], areas[0]["total"]), (2, 2))
+        self.assertEqual([a["key"] for a in areas], ["normal", "ex"])  # 普通全通也列出来，只是没有候选
+        normal, ex = areas
+        self.assertEqual((normal["done"], normal["todo"], normal["total"], normal["options"]), (2, 0, 2, []))
+        self.assertEqual([s["clear_state"] for s in normal["stages"]], ["full", "full"])
+        self.assertEqual([o["key"] for o in options], ["s1-ex", "s2-ex", "s4-ex"])  # 集 3 有一关练度不够
+        self.assertEqual(ex["options"], ["s1-ex", "s2-ex", "s4-ex"])
+        self.assertEqual((ex["done"], ex["todo"], ex["total"]), (0, 2, 2))
+        self.assertEqual([(s["stage"], s["clear_state"], s["pending"]) for s in ex["stages"]],
+                         [("DS-EX-1", "normal", ["raid"]), ("DS-EX-2", "none", ["normal", "raid"])])
         first = options[0]
         self.assertEqual(first["area"], "ex")
         self.assertEqual([j["stage"] for j in first["jobs"]], ["DS-EX-1", "DS-EX-2"])  # 只带本区的关
         self.assertEqual([j["runs"] for j in first["jobs"]], [["raid"], ["normal", "raid"]])
         self.assertEqual(first["selected"], [11, 12])
+        self.assertEqual(first["runs_count"], 3)
 
     def test_sets_that_pick_the_same_jobs_count_once(self) -> None:
         jobs = {1: job(1, "DS-1", views=9), 2: job(2, "DS-2", views=9), 3: job(3, "DS-1", views=1), 4: job(4, "DS-2", views=1)}
@@ -203,6 +211,148 @@ class ManualAreaTests(unittest.TestCase):
         options, areas = self.area_options({"DS-1": ["normal"], "DS-2": ["normal"]}, jobs, [self.a_set(1, [1])])
         self.assertEqual(options, [])
         self.assertEqual([(a["key"], a["options"]) for a in areas], [("normal", [])])
+
+    def test_last_failed_comes_from_the_ledger(self) -> None:
+        ledger = {"stages": {
+            "DS-1": {"attempts": [{"outcome": "won"}, {"outcome": "lost"}]},
+            "DS-2": {"attempts": [{"outcome": "lost"}, {"outcome": "won"}]},
+            "DS-EX-1": {"attempts": [{"outcome": "lost"}]},
+        }}
+        ctx = ctx_with({"DS-1": ["normal"], "DS-2": ["normal"], "DS-EX-1": []}, ["DS-1", "DS-2", "DS-EX-1"],
+                       ledger=ledger)
+        _options, areas = maa_action._manual_area_options([], {}, ctx)
+        flags = {s["stage"]: s["last_failed"] for a in areas for s in a["stages"]}
+        self.assertEqual(flags, {"DS-1": True, "DS-2": False, "DS-EX-1": False})  # 全通了不再标失败
+
+
+class StageLastFailedTests(unittest.TestCase):
+    def test_only_a_pending_stage_whose_last_attempt_lost_counts(self) -> None:
+        ledger = {"stages": {"DS-1": {"attempts": [{"outcome": "won"}, {"outcome": "unknown"}]},
+                             "DS-2": {"attempts": [{"outcome": "lost"}, {"outcome": "won"}]},
+                             "DS-3": {"attempts": []}, "DS-4": "garbage"}}
+        self.assertTrue(maa_copilot.stage_last_failed(ledger, "DS-1", ["normal"]))
+        self.assertFalse(maa_copilot.stage_last_failed(ledger, "DS-1", []))
+        self.assertFalse(maa_copilot.stage_last_failed(ledger, "DS-2", ["raid"]))
+        self.assertFalse(maa_copilot.stage_last_failed(ledger, "DS-3", ["normal"]))
+        self.assertFalse(maa_copilot.stage_last_failed(ledger, "DS-4", ["normal"]))
+        self.assertFalse(maa_copilot.stage_last_failed(ledger, "DS-9", ["normal"]))
+        self.assertFalse(maa_copilot.stage_last_failed(None, "DS-1", ["normal"]))
+
+
+class SklandSkinTests(unittest.TestCase):
+    def test_the_current_skin_is_kept_next_to_the_old_fields(self) -> None:
+        chars = maa_skland._normalize_chars([
+            {"charId": "char_4247_oxi", "skinId": "char_4247_oxi@test#1", "level": 60, "evolvePhase": 2,
+             "mainSkillLvl": 7, "skills": [{"specializeLevel": 3}], "equip": [], "rarity": 5},
+            {"charId": "char_124_kroos", "level": 1},
+        ], {"char_4247_oxi": {"name": "塔露拉"}})
+        oxi = chars["char_4247_oxi"]
+        self.assertEqual(oxi["skin_id"], "char_4247_oxi@test#1")
+        self.assertEqual((oxi["name"], oxi["level"], oxi["elite"], oxi["skills"]), ("塔露拉", 60, 2, [3]))
+        self.assertEqual(chars["char_124_kroos"]["skin_id"], "")
+
+
+class JobOpersTests(unittest.TestCase):
+    NAMES = {
+        "德克萨斯": ["char_102_texas"], "塔露拉": ["char_4247_oxi"], "砾": ["char_237_gravel"],
+        "黑角": ["char_500_noirc"], "能天使": ["char_103_angel"], "克洛丝": ["char_124_kroos"],
+        "召唤物": ["token_10000_x"],
+    }
+    ROSTER = {"source": "skland", "chars": {
+        "char_102_texas": {"elite": 2, "level": 70, "main_skill_lvl": 7, "skills": [3, 2], "module_levels": [1],
+                           "skin_id": "char_102_texas#2"},
+        "char_4247_oxi": {"elite": 2, "level": 60, "main_skill_lvl": 7, "skills": [0, 0, 0], "module_levels": [],
+                          "skin_id": "char_4247_oxi@test#1"},
+        "char_237_gravel": {"elite": 1, "level": 40, "main_skill_lvl": 4, "skills": [0]},
+        "char_500_noirc": {"elite": 0, "level": 30, "main_skill_lvl": 1, "skills": []},
+        "char_124_kroos": {"elite": 1, "level": 55, "main_skill_lvl": 7, "skills": [0, 0]},
+    }}
+
+    def setUp(self) -> None:
+        item = patch.object(maa_copilot, "name_to_char_ids", lambda name, config: list(self.NAMES.get(name, [])))
+        item.start()
+        self.addCleanup(item.stop)
+
+    def opers(self, content: dict, roster=ROSTER) -> list:
+        return maa_copilot.evaluate_job_opers(content, roster, {})
+
+    @staticmethod
+    def op(name: str, skill=1, **req) -> dict:
+        return {"name": name, "skill": skill, "requirements": req}
+
+    def test_owned_unowned_short_and_unknown_operators(self) -> None:
+        result = self.opers({"opers": [
+            self.op("德克萨斯", skill=1, elite=2, level=60, skill_level=10),
+            self.op("塔露拉", skill=2, skill_level=9, module=1),
+            self.op("砾", elite=2, level=60),
+            self.op("黑角", skill=1, skill_level=4),
+            self.op("能天使"), self.op("新干员"), self.op("召唤物"),
+        ]})
+        self.assertEqual([(o["name"], o["state"], o["gap"]) for o in result], [
+            ("德克萨斯", "ok", ""),
+            ("塔露拉", "gap", "2 技能专精 2 模组 1"),
+            ("砾", "gap", "精2 60"),
+            ("黑角", "gap", "1 技能未解锁"),
+            ("能天使", "missing", ""),
+            ("新干员", "gap", "本地未收录"),
+        ])  # 召唤物不列
+        self.assertEqual((result[0]["char_id"], result[0]["skin_id"]), ("char_102_texas", "char_102_texas#2"))
+        self.assertEqual(result[1]["skin_id"], "char_4247_oxi@test#1")
+        self.assertEqual((result[4]["char_id"], result[4]["skin_id"]), ("char_103_angel", ""))
+        self.assertEqual(result[5]["char_id"], "")
+
+    def test_short_texts_for_level_and_plain_skill_levels(self) -> None:
+        result = self.opers({"opers": [self.op("克洛丝", elite=1, level=60), self.op("砾", skill_level=7)]})
+        self.assertEqual([o["gap"] for o in result], ["60级", "1 技能 7 级"])
+
+    def test_operbox_snapshots_cannot_check_skills_or_modules(self) -> None:
+        roster = dict(self.ROSTER, source=maa_copilot.OPERBOX_SOURCE)
+        result = self.opers({"opers": [self.op("德克萨斯", skill_level=8, module=1)]}, roster)
+        self.assertEqual((result[0]["state"], result[0]["gap"]), ("gap", "技能无法校验 模组无法校验"))
+
+    def test_no_roster_marks_everyone_ok(self) -> None:
+        result = self.opers({"opers": [self.op("能天使"), self.op("砾", elite=2)]}, None)
+        self.assertEqual([(o["name"], o["char_id"], o["state"], o["gap"]) for o in result],
+                         [("能天使", "char_103_angel", "ok", ""), ("砾", "char_237_gravel", "ok", "")])
+
+    def test_a_group_lists_the_member_that_would_be_picked(self) -> None:
+        satisfied = {"groups": [{"name": "先锋", "opers": [
+            self.op("能天使"), self.op("砾", elite=2), self.op("德克萨斯")]}]}
+        self.assertEqual([(o["name"], o["state"]) for o in self.opers(satisfied)], [("德克萨斯", "ok")])
+        none_ok = {"groups": [{"opers": [self.op("砾", elite=2, level=80, skill_level=7), self.op("黑角", elite=1)]}]}
+        self.assertEqual([(o["name"], o["gap"]) for o in self.opers(none_ok)], [("黑角", "精1")])  # 硬缺口最少的那位
+
+    def test_the_same_operator_shows_once_with_the_worse_state(self) -> None:
+        content = {"opers": [self.op("砾"), self.op("德克萨斯")],
+                   "groups": [{"opers": [self.op("砾", elite=2)]}, {"opers": [self.op("砾", level=60)]}]}
+        self.assertEqual([(o["name"], o["state"], o["gap"]) for o in self.opers(content)],
+                         [("砾", "gap", "精2 60级"), ("德克萨斯", "ok", "")])
+
+    def test_manual_jobs_carry_the_lineup(self) -> None:
+        item = raw_item(9, "act56side_08")
+        content = json.loads(item["content"])
+        content["opers"] = [self.op("德克萨斯"), self.op("能天使")]
+        item["content"] = json.dumps(content, ensure_ascii=False)
+        result = maa_copilot.manual_job(item, INDEX, self.ROSTER, {})
+        self.assertEqual([(o["name"], o["state"]) for o in result["opers"]],
+                         [("德克萨斯", "ok"), ("能天使", "missing")])
+        self.assertFalse(result["perfect"])
+
+
+class ManualRosterTests(unittest.TestCase):
+    def test_entering_the_page_reuses_the_local_roster(self) -> None:
+        with patch.object(maa_copilot, "load_roster", return_value={"chars": {}}), \
+                patch.object(maa_skland, "refresh_roster") as refresh:
+            roster, note = maa_action._manual_roster(refresh=False)
+        refresh.assert_not_called()
+        self.assertEqual((roster, note), ({"chars": {}}, ""))
+
+    def test_no_local_roster_or_a_forced_refresh_goes_to_skland(self) -> None:
+        for refresh_flag, local in ((False, None), (True, {"chars": {}})):
+            with patch.object(maa_copilot, "load_roster", return_value=local), \
+                    patch.object(maa_skland, "refresh_roster") as refresh:
+                maa_action._manual_roster(refresh=refresh_flag)
+            refresh.assert_called_once()
 
 
 class ManualGateTests(unittest.TestCase):
@@ -265,16 +415,29 @@ class ManualFlowTests(unittest.TestCase):
         }
         items = {
             1: raw_item(1, "act56side_01"), 2: raw_item(2, "act56side_02", difficulty=3),
-            3: raw_item(3, "act99side_01"),
+            3: raw_item(3, "act99side_01"), 4: raw_item(4, "act56side_08"),
         }
         set_summary = {"id": 60038, "name": "DS 全套", "creator": "c", "description": "", "copilot_ids": [1, 2, 3]}
+        self.match_sets = [{"id": 70001, "name": "DS 普通", "creator": "c", "description": "", "copilot_ids": [2, 4]}]
+        self.searched: list[str] = []
+        self.refresh_flags: list[bool] = []
+        self.short_ids: set[int] = set()  # 当成练度不够的作业
+        self.stage_items: list[dict] = []
 
         real_job = maa_copilot.manual_job
 
         def fake_job(item, index, roster, config):
             result = real_job(item, index, roster, config)
-            result["perfect"] = not result["problem"]  # 当成练度都够
+            result["perfect"] = not result["problem"] and result["id"] not in self.short_ids  # 当成练度都够
             return result
+
+        def fake_context(config, refresh=True):
+            self.refresh_flags.append(refresh)
+            return dict(self.ctx, notes=[])
+
+        def fake_sets(keyword):
+            self.searched.append(keyword)
+            return self.match_sets
 
         for item in (
             patch.object(maa_copilot, "PREVIEWS_DIR", self.previews),
@@ -283,7 +446,9 @@ class ManualFlowTests(unittest.TestCase):
             patch.object(maa_copilot, "fetch_copilots_by_ids", lambda ids: {i: items[i] for i in ids if i in items}),
             patch.object(maa_copilot, "fetch_copilot_item", lambda i: items[i]),
             patch.object(maa_copilot, "manual_job", side_effect=fake_job),
-            patch.object(maa_action, "_manual_context", lambda config: dict(self.ctx, notes=[])),
+            patch.object(maa_copilot, "search_copilot_sets", side_effect=fake_sets),
+            patch.object(maa_copilot, "fetch_stage_copilots", lambda sid, code, config: list(self.stage_items)),
+            patch.object(maa_action, "_manual_context", side_effect=fake_context),
             patch.object(maa_action, "manual_dispatch_blocker", lambda *a: self.blocker),
             patch.object(maa_action, "_upcoming_unskipped", return_value=None),
             patch.object(maa_action, "load_config", return_value={}),
@@ -359,6 +524,111 @@ class ManualFlowTests(unittest.TestCase):
     def test_manual_commands_are_gui_commands(self) -> None:
         self.assertIsNotNone(maa_action.dispatch_gui(["copilot", "manual", "parse", "nope"]))
         self.assertIsNone(maa_action.dispatch_gui(["copilot", "cancel", "abc"]))
+        self.assertIsNone(maa_action.dispatch_copilot_gui(["manual", "match", "--force"]))
+        self.assertIsNone(maa_action.dispatch_copilot_gui(["manual", "stage"]))
+
+    # --- 匹配：区、关卡网格、缓存 -----------------------------------------------------------
+
+    def test_match_lists_areas_with_the_stage_grid_and_counts_runs(self) -> None:
+        ok, message, data = maa_action.copilot_manual_match()
+        self.assertTrue(ok, message)
+        self.assertEqual(self.searched, ["星星不愿入睡"])
+        self.assertEqual([o["key"] for o in data["options"]], ["s70001-normal"])
+        self.assertEqual(data["options"][0]["runs_count"], 3)  # DS-2 普通 + 突袭、DS-8 普通
+        self.assertTrue(all("opers" in j for j in data["options"][0]["jobs"]))
+        area = data["areas"][0]
+        self.assertEqual((area["key"], area["done"], area["todo"], area["total"]), ("normal", 1, 2, 3))
+        self.assertEqual([(s["stage"], s["clear_state"]) for s in area["stages"]],
+                         [("DS-1", "full"), ("DS-2", "none"), ("DS-8", "none")])
+        self.assertTrue(data["cached_at"])
+        self.assertEqual(self.refresh_flags, [False])  # 进页面用本地练度快照
+
+    def test_a_second_match_reuses_the_cache_and_refresh_refetches(self) -> None:
+        maa_action.copilot_manual_match()
+        cache = self.previews / "manual-match-cache.json"
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        ok, _message, data = maa_action.copilot_manual_match()
+        self.assertTrue(ok)
+        self.assertEqual(len(self.searched), 1)  # 第二次没去作业站
+        self.assertEqual([o["key"] for o in data["options"]], ["s70001-normal"])
+        self.ctx["pending"] = dict(self.ctx["pending"], **{"DS-8": []})  # 通关状态每次现标
+        _ok, _message, data = maa_action.copilot_manual_match()
+        self.assertEqual(data["areas"][0]["done"], 2)
+        self.assertEqual(len(self.searched), 1)
+        reply = maa_action.dispatch_copilot_gui(["manual", "match", "--refresh"])
+        self.assertTrue(reply is not None and reply[0])
+        self.assertEqual(len(self.searched), 2)
+        self.assertEqual(self.refresh_flags[-1], True)
+
+    def test_the_cache_is_per_activity_and_expires(self) -> None:
+        maa_action.copilot_manual_match()
+        self.ctx["activity_key"] = "SideStory「别的活动」|XX"
+        maa_action.copilot_manual_match()
+        self.assertEqual(len(self.searched), 2)
+        self.now = self.now + maa_action.MANUAL_MATCH_CACHE_TTL + maa_action.timedelta(seconds=1)
+        maa_action.copilot_manual_match()
+        self.assertEqual(len(self.searched), 3)
+
+    def test_nothing_left_or_no_set_still_returns_the_grid(self) -> None:
+        self.match_sets = []
+        ok, message, data = maa_action.copilot_manual_match(refresh=True)
+        self.assertTrue(ok, message)
+        self.assertEqual(data["options"], [])
+        self.assertEqual(len(data["areas"][0]["stages"]), 3)
+        self.ctx["pending"] = {"DS-1": [], "DS-2": [], "DS-8": []}
+        self.searched.clear()
+        ok, message, data = maa_action.copilot_manual_match(refresh=True)
+        self.assertTrue(ok, message)
+        self.assertIn("都打完了", message)
+        self.assertEqual(self.searched, [])  # 全通了不去作业站
+        self.assertEqual([s["clear_state"] for s in data["areas"][0]["stages"]], ["full"] * 3)
+
+    def test_no_activity_is_refused(self) -> None:
+        self.ctx["activity"] = None
+        ok, message, _data = maa_action.copilot_manual_match()
+        self.assertFalse(ok)
+        self.assertIn("没有开放的活动", message)
+
+    # --- 单关候选 -------------------------------------------------------------------------
+
+    def test_stage_lists_usable_jobs_first_then_short_ones_and_drops_broken_ones(self) -> None:
+        self.stage_items = [
+            raw_item(21, "act56side_02", difficulty=3), raw_item(22, "act56side_02"),
+            raw_item(23, "act56side_02"), raw_item(24, "act56side_02", available=False),
+            raw_item(25, "act56side_02"),
+        ]
+        self.short_ids = {23, 25}
+        ok, message, data = maa_action.copilot_manual_stage("DS-2")
+        self.assertTrue(ok, message)
+        self.assertEqual((data["stage"], data["option"]), ("DS-2", "s0"))
+        self.assertEqual([j["id"] for j in data["jobs"]], [22, 21, 25, 23])  # 已下架的 24 不列
+        self.assertEqual(data["options"][0]["selected"], [22])
+        self.assertTrue(all("opers" in j and "candidate" not in j for j in data["jobs"]))
+        self.assertEqual(self.refresh_flags, [False])
+
+    def test_a_stage_job_starts_through_manual_start(self) -> None:
+        self.stage_items = [raw_item(21, "act56side_02", difficulty=3), raw_item(23, "act56side_02")]
+        self.short_ids = {23}
+        reply = maa_action.dispatch_copilot_gui(["manual", "stage", "act56side_02"])
+        assert reply is not None
+        data = reply[2]
+        ok, message, _ =maa_action.copilot_manual_start(data["token"], "s0", "23")
+        self.assertFalse(ok)
+        self.assertIn("练度不够", message)
+        ok, message, result = maa_action.copilot_manual_start(data["token"], "s0", "21")
+        self.assertTrue(ok, message)
+        state = json.loads((self.searches / f"{result['token']}.json").read_text(encoding="utf-8"))
+        self.assertEqual([(e["stage"], e["mode"]) for e in state["entries"]], [("DS-2", "normal"), ("DS-2", "raid")])
+        self.assertEqual(self.dispatched, [result["token"]])
+
+    def test_unknown_stage_and_fetch_failures_are_refused(self) -> None:
+        ok, message, _ = maa_action.copilot_manual_stage("XX-9")
+        self.assertFalse(ok)
+        self.assertIn("找不到关卡 XX-9", message)
+        with patch.object(maa_copilot, "fetch_stage_copilots", side_effect=RuntimeError("boom")):
+            ok, message, _ = maa_action.copilot_manual_stage("DS-2")
+        self.assertFalse(ok)
+        self.assertIn("连不上作业站", message)
 
 
 class ManualWorkerTests(unittest.TestCase):
@@ -443,6 +713,42 @@ class ManualApiArgsTests(unittest.TestCase):
             {**ok, "job_ids": [True]}, {**ok, "job_ids": [0]}, {**ok, "job_ids": list(range(1, 50))},
         ):
             self.assertIsNone(maa_api.manual_start_argv(bad), bad)
+
+    def test_stage_arguments_are_checked_before_anything_runs(self) -> None:
+        self.assertEqual(maa_api.manual_stage_argv({"stage": " DS-EX-3 "}), ["copilot", "manual", "stage", "DS-EX-3"])
+        for bad in ({}, {"stage": ""}, {"stage": "  "}, {"stage": 3}, {"stage": "DS 1"}, {"stage": "DS-1\x00"},
+                    {"stage": "A" * 33}):
+            self.assertIsNone(maa_api.manual_stage_argv(bad), bad)
+
+
+class ManualApiRouteTests(unittest.TestCase):
+    def handler(self) -> tuple[Any, list, list]:
+        calls: list = []
+        sent: list = []
+        handler: Any = object.__new__(maa_api._APIRequestHandler)
+        ctx = type("Ctx", (), {"run_action": lambda _self, argv, timeout=None: calls.append((argv, timeout))
+                               or {"ok": True}})()
+        handler.server = type("Server", (), {"ctx": ctx})()
+        handler._send_json = lambda status, payload: sent.append((int(status), payload))
+        handler._send_error_json = lambda status, code, message: sent.append((int(status), code))
+        return handler, calls, sent
+
+    def test_match_passes_refresh_only_when_asked(self) -> None:
+        handler, calls, _sent = self.handler()
+        for body in ({}, {"refresh": False}, {"refresh": "yes"}, {"refresh": True}):
+            maa_api._APIRequestHandler._handle_copilot_post(handler, "/api/v1/copilot/manual/match", body)
+        self.assertEqual([argv for argv, _ in calls], [["copilot", "manual", "match"]] * 3
+                         + [["copilot", "manual", "match", "--refresh"]])
+        self.assertEqual({timeout for _, timeout in calls}, {maa_api.MANUAL_MATCH_TIMEOUT})
+
+    def test_stage_route_runs_the_stage_command(self) -> None:
+        handler, calls, sent = self.handler()
+        self.assertTrue(maa_api._APIRequestHandler._handle_copilot_post(
+            handler, "/api/v1/copilot/manual/stage", {"stage": "DS-1"}))
+        self.assertEqual(calls, [(["copilot", "manual", "stage", "DS-1"], maa_api.MANUAL_ACTION_TIMEOUT)])
+        maa_api._APIRequestHandler._handle_copilot_post(handler, "/api/v1/copilot/manual/stage", {"stage": "a b"})
+        self.assertEqual(sent[-1], (400, "bad_args"))
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

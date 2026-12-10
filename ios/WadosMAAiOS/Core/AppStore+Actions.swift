@@ -16,14 +16,15 @@ enum StartRunOutcome: Equatable {
     case failed
 }
 
-enum CopilotPreviewOutcome {
-    case loaded(CopilotPreview)
+enum CopilotMatchOutcome {
+    case loaded(CopilotManualPreview)
+    case noActivity
     case failed(String)
     case canceled
 }
 
-enum CopilotManualOutcome {
-    case loaded(CopilotManualPreview)
+enum CopilotStageJobsOutcome {
+    case loaded(CopilotManualStagePreview)
     case failed(String)
     case canceled
 }
@@ -158,76 +159,27 @@ extension AppStore {
         return await readData("/api/v1/runs/\(id)/screenshot", query: query).flatMap(UIImage.init(data:))
     }
 
-    // MARK: - 抄作业
+    // MARK: - 抄作业（仅匹配当期活动）
 
-    var copilotAutoEnabled: Bool {
-        !(snapshot?.copilotAutoPaused ?? false)
-    }
-
-    func setCopilotAuto(_ enabled: Bool) async {
-        await writeAndRefresh("/api/v1/copilot/auto", body: ["enabled": enabled])
-    }
-
-    func markCopilot(stage: String, cleared: Bool) async {
-        var body: [String: any Sendable] = ["stage": stage, "cleared": cleared]
-        if cleared { body["mode"] = "all" }
-        await writeAndRefresh("/api/v1/copilot/mark", body: body)
-    }
-
-    func previewCopilot(stage: String, requestID: String) async -> CopilotPreviewOutcome {
-        guard canWrite, let transport else { return .failed("连接恢复后才能搜作业") }
+    /// 按当期活动匹配各区作业集与关卡状态（服务端带 30 分钟缓存，`refresh: true` 强制重拉）。
+    func matchCurrentCopilot(refresh: Bool = false) async -> CopilotMatchOutcome {
+        guard canWrite, let transport else { return .failed("连接恢复后才能匹配作业") }
+        let body: [String: any Sendable] = refresh ? ["refresh": true] : [:]
         do {
-            let receipt = try await transport.send(
-                .post, "/api/v1/copilot/preview", body: ["stage": stage, "request_id": requestID], timeout: 70)
-            if receipt.code == "preview_canceled" { return .canceled }
-            guard receipt.ok else {
-                return .failed(receipt.message.isEmpty ? "没搜到作业，稍后再试" : receipt.message)
+            let receipt = try await transport.send(.post, "/api/v1/copilot/manual/match", body: body, timeout: 95)
+            if receipt.code == "no_activity" {
+                copilotMatch = nil
+                copilotStageCache = [:]
+                return .noActivity
             }
-            guard let preview = try? receipt.decoded(CopilotPreview.self, snakeCase: false) else {
-                return .failed("没读懂搜索结果")
-            }
-            return .loaded(preview)
-        } catch TransportFailure.unauthorized {
-            markTokenInvalid()
-            return .failed("Token 失效")
-        } catch is CancellationError {
-            return .canceled
-        } catch {
-            return Task.isCancelled ? .canceled : .failed("没搜到作业，稍后再试")
-        }
-    }
-
-    /// 取消进行中的搜索或清理预览临时文件；失败不打扰用户，服务端有 TTL 兜底。
-    func cancelPreview(requestID: String) async {
-        guard let transport else { return }
-        _ = try? await transport.send(.delete, "/api/v1/copilot/preview/\(requestID)", body: nil, timeout: 10)
-    }
-
-    func goCopilot(token: String, candidateID: Int) async -> Bool {
-        guard let receipt = await write(
-            "/api/v1/copilot/go", body: ["token": token, "candidate_id": candidateID], timeout: 30),
-            receipt.ok
-        else { return false }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        await refreshSnapshot()
-        return true
-    }
-
-    // MARK: - 手动抄作业
-
-    /// `code` 有值 = 粘贴的作业代码；nil = 按本期活动匹配（服务端最多 90 秒，隧道 100 秒上限）。
-    func loadManualCopilot(code: String?) async -> CopilotManualOutcome {
-        guard canWrite, let transport else { return .failed("连接恢复后才能找作业") }
-        let path = code == nil ? "/api/v1/copilot/manual/match" : "/api/v1/copilot/manual/parse"
-        let body: [String: any Sendable] = code.map { ["code": $0] } ?? [:]
-        do {
-            let receipt = try await transport.send(.post, path, body: body, timeout: code == nil ? 95 : 70)
             guard receipt.ok else {
-                return .failed(receipt.message.isEmpty ? "没取到作业，稍后再试" : receipt.message)
+                return .failed(receipt.message.isEmpty ? "没取到当期作业，稍后再试" : receipt.message)
             }
             guard let preview = try? receipt.decoded(CopilotManualPreview.self, snakeCase: false) else {
-                return .failed("没读懂作业")
+                return .failed("没读懂匹配结果")
             }
+            copilotMatch = preview
+            if refresh { copilotStageCache = [:] }
             return .loaded(preview)
         } catch TransportFailure.unauthorized {
             markTokenInvalid()
@@ -235,11 +187,35 @@ extension AppStore {
         } catch is CancellationError {
             return .canceled
         } catch {
-            return Task.isCancelled ? .canceled : .failed("没取到作业，稍后再试")
+            return Task.isCancelled ? .canceled : .failed("没取到当期作业，稍后再试")
         }
     }
 
-    /// 作业集传勾选的作业；单份作业 `jobIDs` 为空。成功返回 true。
+    /// 拉取单个活动关卡的候选作业（含可用与练度不足/缺干员作业）。
+    func loadStageCopilots(stage: String) async -> CopilotStageJobsOutcome {
+        guard canWrite, let transport else { return .failed("连接恢复后才能查单关作业") }
+        do {
+            let receipt = try await transport.send(
+                .post, "/api/v1/copilot/manual/stage", body: ["stage": stage], timeout: 70)
+            guard receipt.ok else {
+                return .failed(receipt.message.isEmpty ? "没取到 \(stage) 作业，稍后再试" : receipt.message)
+            }
+            guard let preview = try? receipt.decoded(CopilotManualStagePreview.self, snakeCase: false) else {
+                return .failed("没读懂单关作业")
+            }
+            copilotStageCache[stage] = preview
+            return .loaded(preview)
+        } catch TransportFailure.unauthorized {
+            markTokenInvalid()
+            return .failed("Token 失效")
+        } catch is CancellationError {
+            return .canceled
+        } catch {
+            return Task.isCancelled ? .canceled : .failed("没取到 \(stage) 作业，稍后再试")
+        }
+    }
+
+    /// 作业集或单关开打；成功返回 true。
     func startManualCopilot(token: String, option: String, jobIDs: [Int]) async -> Bool {
         var body: [String: any Sendable] = ["token": token, "option": option]
         if !jobIDs.isEmpty { body["job_ids"] = jobIDs }

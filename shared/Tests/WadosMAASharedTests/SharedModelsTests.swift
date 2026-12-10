@@ -289,4 +289,51 @@ import Testing
         #expect(job.usable && job.raid)
         #expect(job.allGaps == ["某干员 精二"])
     }
+
+    @Test func decodesManualMatchAreasAndStagePreview() throws {
+        let matchJSON = #"""
+            {"token":"0123456789ab","expires_at":"2026-12-10T12:30:00+08:00","cached_at":"2026-12-10T12:00:00+08:00",
+             "notes":[],"blocker":"",
+             "areas":[{"key":"ex","title":"EX","done":1,"todo":2,"total":3,"options":["s60-ex"],
+               "stages":[
+                 {"stage":"DS-EX-1","clear_state":"full","last_failed":false,"pending":[]},
+                 {"stage":"DS-EX-2","clear_state":"normal","last_failed":false,"pending":["raid"]},
+                 {"stage":"DS-EX-3","clear_state":"none","last_failed":true,"pending":["normal","raid"]}
+               ]}],
+             "options":[{"key":"s60-ex","kind":"list","title":"EX1-8 全关卡","area":"ex","runs_count":3,
+               "set":{"id":60,"name":"EX1-8 全关卡","creator":"萨拉托加","description":""},
+               "screen":"能看到这些关卡名的活动地图","selected":[11],
+               "jobs":[{"id":11,"title":"EX-2","uploader":"萨拉托加","stage":"DS-EX-2","modes":["normal","raid"],
+                        "runs":["raid"],"gaps":[],"soft_gaps":[],"perfect":true,"views":100,"problem":"","cleared":false,
+                        "opers":[{"name":"塔露拉","char_id":"char_4247_oxi","skin_id":"char_4247_oxi@test#1","state":"ok","gap":""}]}]}]}
+            """#
+        let preview = try JSONDecoder().decode(CopilotManualPreview.self, from: Data(matchJSON.utf8))
+        #expect(preview.cachedAt == "2026-12-10T12:00:00+08:00")
+        let area = try #require(preview.areas?.first)
+        #expect(area.key == "ex" && area.done == 1 && area.total == 3)
+        #expect(area.stages.count == 3)
+        #expect(area.stages[0].isFullCleared)
+        #expect(area.stages[1].isNormalCleared)
+        #expect(area.stages[2].lastFailed)
+        let option = try #require(preview.options.first)
+        #expect(option.area == "ex" && option.runsCount == 3)
+        let op = try #require(option.jobs.first?.operatorList.first)
+        #expect(op.charId == "char_4247_oxi" && op.skinId == "char_4247_oxi@test#1" && !op.isMissing && !op.isGap)
+
+        let stageJSON = #"""
+            {"token":"abcdef012345","stage":"DS-EX-3","option":"s0","blocker":"","notes":[],
+             "jobs":[{"id":20,"title":"塔露拉单核","uploader":"玛恩纳自愿加班","stage":"DS-EX-3","modes":["normal","raid"],
+                      "runs":["normal","raid"],"gaps":["能天使（未拥有）"],"soft_gaps":[],"perfect":false,"views":80,"problem":"","cleared":false,
+                      "opers":[
+                        {"name":"能天使","char_id":"char_103_angel","skin_id":"","state":"missing","gap":""},
+                        {"name":"砾","char_id":"char_237_gravel","skin_id":"char_237_gravel#2","state":"gap","gap":"精2 60"}
+                      ]}]}
+            """#
+        let stagePreview = try JSONDecoder().decode(CopilotManualStagePreview.self, from: Data(stageJSON.utf8))
+        #expect(stagePreview.stage == "DS-EX-3" && stagePreview.option == "s0")
+        let badJob = try #require(stagePreview.jobs.first)
+        #expect(!badJob.isRunnable)
+        #expect(badJob.operatorList[0].isMissing)
+        #expect(badJob.operatorList[1].isGap && badJob.operatorList[1].gap == "精2 60")
+    }
 }

@@ -17,7 +17,7 @@ import re
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Literal, TypedDict, cast
+from typing import Any, Iterable, Literal, Sequence, TypedDict, cast
 
 import maa_gamedata
 import maa_upstream
@@ -1050,8 +1050,167 @@ def manual_job(
         "perfect": candidate is not None and is_perfect(candidate),
         "views": int(item.get("views") or 0),
         "problem": _job_problem(stage_name, resolved, item, candidate, config),
+        "opers": evaluate_job_opers(content, roster, config),
         "candidate": scored,
     }
+
+
+# ---------------------------------------------------------------------------
+# 作业阵容（iOS 抄作业页的头像条）：每位干员一格，带练度状态和简短缺口
+# ---------------------------------------------------------------------------
+
+_OPER_STATE_RANK = {"ok": 0, "gap": 1, "missing": 2}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _req_int(req: dict[str, Any], key: str) -> int:
+    try:
+        return max(0, int(req.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _op_skill_index(op: dict[str, Any]) -> int:
+    """作业里技能栏位（1 起）；prts 用 -1 / 0 表示没要求，按 1 技能算（和 `check_op_requirements` 一致）。"""
+    try:
+        index = int(op.get("skill") or 0)
+    except (TypeError, ValueError):
+        index = 0
+    return max(1, index)
+
+
+def _growth_gap(req: dict[str, Any], char: dict[str, Any]) -> str:
+    """精英化 / 等级缺口：「精2 60」「精2」「60级」；够了返回空串。
+
+    精英化不够时等级要求也一起写上（低一阶的等级不算数）。
+    """
+    req_elite, req_level = _req_int(req, "elite"), _req_int(req, "level")
+    if req_elite > int(char.get("elite", 0) or 0):
+        return f"精{req_elite} {req_level}" if req_level else f"精{req_elite}"
+    if req_level > int(char.get("level", 0) or 0):
+        return f"{req_level}级"
+    return ""
+
+
+def _skill_gap(op: dict[str, Any], req: dict[str, Any], char: dict[str, Any], unverifiable: bool) -> str:
+    req_skill = _req_int(req, "skill_level")
+    if not req_skill:
+        return ""
+    if unverifiable:
+        return "技能无法校验"
+    index = _op_skill_index(op)
+    effective = effective_skill_level(char, index)
+    if effective is None:
+        return f"{index} 技能未解锁"
+    if effective >= req_skill:
+        return ""
+    return f"{index} 技能专精 {req_skill - 7}" if req_skill >= 8 else f"{index} 技能 {req_skill} 级"
+
+
+def _module_gap(req: dict[str, Any], char: dict[str, Any], unverifiable: bool) -> str:
+    req_module = _req_int(req, "module")
+    if not req_module:
+        return ""
+    if unverifiable:
+        return "模组无法校验"
+    levels = _as_list(char.get("module_levels"))
+    try:
+        unlocked = len(levels) >= req_module and int(levels[req_module - 1] or 0) >= 1
+    except (TypeError, ValueError):
+        unlocked = False
+    return "" if unlocked else f"模组 {req_module}"
+
+
+def _oper_gap_text(op: dict[str, Any], char: dict[str, Any], roster: dict[str, Any]) -> str:
+    """已拥有干员的练度缺口（不含干员名），多项用空格拼；和 `check_op_requirements` 同一把尺子。"""
+    req = op.get("requirements")
+    req = req if isinstance(req, dict) else {}
+    unverifiable = str(roster.get("source") or "") == OPERBOX_SOURCE
+    parts = (_growth_gap(req, char), _skill_gap(op, req, char, unverifiable), _module_gap(req, char, unverifiable))
+    return " ".join(part for part in parts if part)
+
+
+def _oper_entry(op: dict[str, Any], roster: dict[str, Any] | None, config: Config) -> dict[str, str] | None:
+    """一位干员的那一格；没名字或纯召唤物（只认得出 token_* / trap_*）返回 None。"""
+    name = str(op.get("name") or "").strip()
+    if not name:
+        return None
+    ids = name_to_char_ids(name, config)
+    char_id = next((cid for cid in ids if cid.startswith("char_")), "")
+    if ids and not char_id:
+        return None
+    entry = {"name": name, "char_id": char_id, "skin_id": "", "state": "ok", "gap": ""}
+    if roster is None:
+        return entry
+    char, _summon, unknown = lookup_roster_char(roster, name, config)
+    if char is None:
+        entry.update({"state": "gap", "gap": "本地未收录"} if unknown else {"state": "missing"})
+        return entry
+    entry["skin_id"] = str(char.get("skin_id") or "")
+    entry["gap"] = _oper_gap_text(op, char, roster)
+    entry["state"] = "gap" if entry["gap"] else "ok"
+    return entry
+
+
+def _group_pick(members: list[Any], roster: dict[str, Any] | None, config: Config) -> dict[str, Any] | None:
+    """二选一组里会上场的那位：规则和 `evaluate_candidate` 一样——满足的里得分最高的，都不满足挑硬缺口最少的。"""
+    best: dict[str, Any] | None = None
+    best_score, best_hard, satisfied = 0.0, 0, False
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        ok, score, hard, _soft = check_op_requirements(member, roster, config)
+        if ok:
+            if not satisfied or score > best_score:
+                best, best_score = member, score
+            satisfied = True
+        elif not satisfied and (best is None or len(hard) < best_hard):
+            best, best_hard = member, len(hard)
+    return best
+
+
+def _merge_oper(merged: dict[str, dict[str, str]], entry: dict[str, str]) -> None:
+    """同一位干员出现多次：留更差的状态（missing > gap > ok），同为缺口时把说明拼起来。"""
+    key = entry["char_id"] or entry["name"]
+    old = merged.get(key)
+    if old is None or _OPER_STATE_RANK[entry["state"]] > _OPER_STATE_RANK[old["state"]]:
+        merged[key] = entry
+    elif entry["state"] == old["state"] == "gap" and entry["gap"] not in old["gap"]:
+        old["gap"] = f"{old['gap']} {entry['gap']}"
+
+
+def evaluate_job_opers(
+    content: dict[str, Any], roster: dict[str, Any] | None, config: Config
+) -> list[dict[str, str]]:
+    """作业阵容：`[{name, char_id, skin_id, state: ok|gap|missing, gap}]`，按作业里的顺序、同一干员只一格。
+
+    纯召唤物不列；二选一组只列会上场的那位；没有练度数据时一律 `ok`。
+    """
+    picked = [op for op in _as_list(content.get("opers")) if isinstance(op, dict)]
+    for group in _as_list(content.get("groups")):
+        member = _group_pick(_as_list(group.get("opers")), roster, config) if isinstance(group, dict) else None
+        if member is not None:
+            picked.append(member)
+    merged: dict[str, dict[str, str]] = {}
+    for op in picked:
+        entry = _oper_entry(op, roster, config)
+        if entry is not None:
+            _merge_oper(merged, entry)
+    return list(merged.values())
+
+
+def stage_last_failed(ledger: dict[str, Any] | None, stage: str, pending: Sequence[str]) -> bool:
+    """这关还没全通、账本里最近一次尝试不是 `won`：App 标「上次失败」。"""
+    if not pending or not isinstance(ledger, dict):
+        return False
+    stages = ledger.get("stages")
+    entry = stages.get(stage) if isinstance(stages, dict) else None
+    attempts = _as_list(entry.get("attempts")) if isinstance(entry, dict) else []
+    last = attempts[-1] if attempts else None
+    return isinstance(last, dict) and last.get("outcome") != "won"
 
 
 # ---------------------------------------------------------------------------
