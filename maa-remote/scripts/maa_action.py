@@ -1897,12 +1897,11 @@ MANUAL_SCREENS = {
 }
 # 匹配本期作业按区出作业集：每区最多这么多组，区的顺序即 App 切换的顺序。
 MANUAL_AREAS = (("normal", "普通"), ("ex", "EX"), ("s", "S"))
-MANUAL_AREA_OPTIONS = 3
+MANUAL_AREA_OPTIONS = 5
 # 匹配用的作业集和作业原文按期缓存（进页面不再等作业站）；练度和通关状态每次现标。
 MANUAL_MATCH_CACHE_TTL = timedelta(minutes=30)
-# 单关候选：能打的最多列这么多份，练度不够 / 缺干员的再列这么多份（标明原因，不能勾）。
-MANUAL_STAGE_RUNNABLE = 8
-MANUAL_STAGE_SHORT = 4
+# 单关候选总上限：可用作业优先占额，不足时用练度不够 / 缺干员的作业补齐。
+MANUAL_STAGE_LIMIT = 5
 
 
 def _upcoming_unskipped(config: Config, minutes: int, at: datetime) -> PlanPhase | None:
@@ -2281,12 +2280,12 @@ def copilot_manual_match(refresh: bool = False) -> tuple[bool, str, dict[str, An
 
 
 def _manual_stage_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """单关候选：能打的在前（还有要打的难度、热度高的优先），练度不够 / 缺干员的在后；坏作业不列。"""
+    """单关候选：最多列 `MANUAL_STAGE_LIMIT` 份，可用作业优先，不足时用练度不够 / 缺干员的补齐；坏作业不列。"""
     usable = [job for job in jobs if job["perfect"] and not job["problem"]]
     short = [job for job in jobs if not job["perfect"] and not job["problem"]]
     usable.sort(key=lambda job: (bool(job["runs"]), job["views"]), reverse=True)
     short.sort(key=lambda job: (job["candidate"].get("ratio") or 0.0, job["views"]), reverse=True)
-    return usable[:MANUAL_STAGE_RUNNABLE] + short[:MANUAL_STAGE_SHORT]
+    return (usable + short)[:MANUAL_STAGE_LIMIT]
 
 
 def copilot_manual_stage(stage: str) -> tuple[bool, str, dict[str, Any]]:

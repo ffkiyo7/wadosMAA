@@ -194,6 +194,13 @@ class ManualAreaTests(unittest.TestCase):
         self.assertEqual(first["selected"], [11, 12])
         self.assertEqual(first["runs_count"], 3)
 
+    def test_each_area_caps_sets_at_five_by_views(self) -> None:
+        jobs = {i: job(i, "DS-1", views=i * 10) for i in range(1, 8)}
+        sets = [self.a_set(i, [i]) for i in range(1, 8)]
+        options, areas = self.area_options({"DS-1": ["normal"]}, jobs, sets)
+        self.assertEqual([o["key"] for o in options], ["s7-normal", "s6-normal", "s5-normal", "s4-normal", "s3-normal"])
+        self.assertEqual(len(areas[0]["options"]), 5)
+
     def test_sets_that_pick_the_same_jobs_count_once(self) -> None:
         jobs = {1: job(1, "DS-1", views=9), 2: job(2, "DS-2", views=9), 3: job(3, "DS-1", views=1), 4: job(4, "DS-2", views=1)}
         sets = [self.a_set(1, [1, 2, 3]), self.a_set(2, [1, 2]), self.a_set(3, [3, 4])]
@@ -605,6 +612,20 @@ class ManualFlowTests(unittest.TestCase):
         self.assertEqual(data["options"][0]["selected"], [22])
         self.assertTrue(all("opers" in j and "candidate" not in j for j in data["jobs"]))
         self.assertEqual(self.refresh_flags, [False])
+
+    def test_stage_caps_total_jobs_at_five_with_usable_first(self) -> None:
+        # 3 可用 + 4 缺练度 → 3 可用 + 2 缺练度（共 5 份）
+        self.stage_items = [raw_item(i, "act56side_02") for i in range(1, 8)]
+        self.short_ids = {4, 5, 6, 7}
+        ok, message, data = maa_action.copilot_manual_stage("DS-2")
+        self.assertTrue(ok, message)
+        self.assertEqual([j["id"] for j in data["jobs"]], [3, 2, 1, 7, 6])
+        # 6 可用 + 2 缺练度 → 仅保留前 5 份可用
+        self.stage_items = [raw_item(i, "act56side_02") for i in range(1, 9)]
+        self.short_ids = {7, 8}
+        ok, message, data = maa_action.copilot_manual_stage("DS-2")
+        self.assertTrue(ok, message)
+        self.assertEqual([j["id"] for j in data["jobs"]], [6, 5, 4, 3, 2])
 
     def test_a_stage_job_starts_through_manual_start(self) -> None:
         self.stage_items = [raw_item(21, "act56side_02", difficulty=3), raw_item(23, "act56side_02")]

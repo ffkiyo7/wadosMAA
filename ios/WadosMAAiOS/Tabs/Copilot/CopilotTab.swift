@@ -44,6 +44,7 @@ struct CopilotTab: View {
     @State private var refreshRotation: Double = 0
     @State private var isRefreshing = false
     @State private var isLaunching = false
+    @State private var isBlockerPopoverPresented = false
     @State private var pendingLaunch: PendingLaunch?
     @State private var matchTask: Task<Void, Never>?
     @State private var stageTask: Task<Void, Never>?
@@ -123,6 +124,9 @@ struct CopilotTab: View {
                 Task { await loadMatch(refresh: false) }
             }
         }
+        .onChange(of: activeBlocker == nil) { _, cleared in
+            if cleared { isBlockerPopoverPresented = false }
+        }
         .onDisappear {
             matchTask?.cancel()
             stageTask?.cancel()
@@ -192,12 +196,6 @@ struct CopilotTab: View {
                     } else {
                         setList
                     }
-                    if let blocker = activeBlocker {
-                        Text(blocker)
-                            .scaledFont(size: 13, weight: .semibold)
-                            .foregroundStyle(Palette.orange)
-                            .padding(.horizontal, 4)
-                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 2)
@@ -223,22 +221,72 @@ struct CopilotTab: View {
 
     private func activityHeader(_ activity: RunChoices.Activity) -> some View {
         let meta = CopilotFormat.activityMeta(activity)
-        return VStack(alignment: .leading, spacing: 4) {
-            Text(activity.name)
-                .scaledFont(size: 28, weight: .heavy)
-                .tracking(-0.4)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            if !meta.range.isEmpty || meta.remaining != nil {
-                metaText(meta)
-                    .scaledFont(size: 13)
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(activity.name)
+                    .scaledFont(size: 28, weight: .heavy)
+                    .tracking(-0.4)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .truncationMode(.tail)
+                if !meta.range.isEmpty || meta.remaining != nil {
+                    metaText(meta)
+                        .scaledFont(size: 13)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            Spacer(minLength: 4)
+            if let blocker = activeBlocker {
+                blockerButton(blocker)
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 10)
+    }
+
+    private func blockerButton(_ blocker: String) -> some View {
+        Button {
+            isBlockerPopoverPresented = true
+        } label: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(Palette.orange)
+                .frame(width: 34, height: 34)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("当前无法开打提醒")
+        .accessibilityHint(blocker)
+        .popover(isPresented: $isBlockerPopoverPresented, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Palette.orange)
+                    Text("暂不可开打")
+                        .scaledFont(size: 14, weight: .bold)
+                        .foregroundStyle(Color.primary)
+                }
+                Text(blocker)
+                    .scaledFont(size: 13)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    isBlockerPopoverPresented = false
+                    Task { await recheckBlocker() }
+                } label: {
+                    Text("重新检查")
+                        .scaledFont(size: 13, weight: .semibold)
+                        .foregroundStyle(Palette.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(!store.canWrite || isRefreshing)
+            }
+            .padding(14)
+            .frame(width: 256, alignment: .leading)
+            .presentationCompactAdaptation(.popover)
+        }
     }
 
     private func metaText(_ meta: (range: String, remaining: String?, isUrgent: Bool)) -> Text {
@@ -418,7 +466,7 @@ struct CopilotTab: View {
             if !areaOptions.isEmpty {
                 VStack(spacing: 10) {
                     ForEach(areaOptions) { option in
-                        setCard(option, token: match.token, blocker: match.blocker)
+                        setCard(option, token: match.token)
                     }
                 }
             } else if currentArea?.todo == 0 {
@@ -429,22 +477,23 @@ struct CopilotTab: View {
         }
     }
 
-    private func setCard(_ option: CopilotManualOption, token: String, blocker: String?) -> some View {
+    private func setCard(_ option: CopilotManualOption, token: String) -> some View {
         let selectedSet = Set(option.selected)
         let targetStages = option.jobs.filter { selectedSet.contains($0.id) }.map(\.stage)
         let stageTitle = CopilotFormat.stageRangeTitle(targetStages)
+        let cardTitle = CopilotFormat.structuredSetTitle(for: option)
         let operators = CopilotFormat.mergedOperators(for: option)
         let author = option.set?.creator ?? ""
-        let runnable = !option.selected.isEmpty && canLaunch(blocker: blocker)
+        let runnable = !option.selected.isEmpty && canLaunch
 
         return CopilotJobCard(
-            title: option.title,
+            title: cardTitle,
             author: author,
             operators: operators,
             isUsable: true,
             isCleared: option.selected.isEmpty,
             isExpanded: expandedSetKey == option.key,
-            ctaTitle: ctaTitle(blocker: blocker),
+            ctaTitle: ctaTitle,
             ctaEnabled: runnable,
             isLaunching: isLaunching,
             fallbackReason: nil,
@@ -456,7 +505,7 @@ struct CopilotTab: View {
             onLaunch: {
                 pendingLaunch = PendingLaunch(
                     token: token, option: option.key, jobIDs: option.selected,
-                    stageTitle: stageTitle.isEmpty ? option.title : stageTitle)
+                    stageTitle: stageTitle.isEmpty ? cardTitle : stageTitle)
             })
     }
 
@@ -491,14 +540,14 @@ struct CopilotTab: View {
             job.problem?.isEmpty == false ? job.problem : job.allGaps.joined(separator: "、")
 
         return CopilotJobCard(
-            title: job.title,
+            title: CopilotFormat.structuredJobTitle(for: job, fallbackStage: preview.stage),
             author: job.uploader ?? "",
             operators: operators,
             isUsable: isUsable,
             isCleared: isCleared,
             isExpanded: expandedStageJobID == job.id,
-            ctaTitle: ctaTitle(blocker: preview.blocker),
-            ctaEnabled: job.isRunnable && canLaunch(blocker: preview.blocker),
+            ctaTitle: ctaTitle,
+            ctaEnabled: job.isRunnable && canLaunch,
             isLaunching: isLaunching,
             fallbackReason: fallbackReason,
             onToggle: {
@@ -547,17 +596,20 @@ struct CopilotTab: View {
 
     // MARK: - 开打与数据加载
 
-    private func canLaunch(blocker: String?) -> Bool {
-        let blocked = !(blocker?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return store.canWrite && store.activeRun == nil && !isLaunching && !blocked
+    private var canLaunch: Bool {
+        store.canWrite && store.activeRun == nil && !isLaunching
     }
 
-    private func ctaTitle(blocker: String?) -> String {
+    private var ctaTitle: String {
         if let run = store.activeRun { return "\(run.title)运行中" }
-        if let blocker, !blocker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "当前不可开打"
-        }
         return "开始行动"
+    }
+
+    private func recheckBlocker() async {
+        if let stage = selectedStage {
+            loadStage(stage)
+        }
+        await loadMatch(refresh: false)
     }
 
     private func loadMatch(refresh: Bool) async {

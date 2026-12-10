@@ -55,6 +55,53 @@ enum CopilotFormat {
         return stage
     }
 
+    /// 结构化作业集标题：`DS-EX-1~EX-8（含突袭）`、`DS-1~DS-8`、`DS-EX-2（仅突袭）`。
+    static func structuredSetTitle(for option: CopilotManualOption) -> String {
+        let selectedSet = Set(option.selected)
+        let targetJobs = option.jobs.filter { selectedSet.contains($0.id) }
+        let source = targetJobs.isEmpty ? option.jobs : targetJobs
+        let stages = source.map(\.stage)
+        let modes = source.flatMap { job in
+            if let runs = job.runs, !runs.isEmpty { return runs }
+            return job.modes
+        }
+        let structured = structuredStageTitle(stages: stages, modes: modes)
+        return structured.isEmpty ? option.title : structured
+    }
+
+    /// 结构化单关作业标题：`DS-EX-3（含突袭）`、`DS-EX-2（仅突袭）`、`DS-1`。
+    static func structuredJobTitle(for job: CopilotManualJob, fallbackStage: String) -> String {
+        let stage = job.stage.isEmpty ? fallbackStage : job.stage
+        let modes =
+            if job.cleared != true, let runs = job.runs, !runs.isEmpty { runs }
+            else { job.modes }
+        let structured = structuredStageTitle(stages: [stage], modes: modes)
+        return structured.isEmpty ? job.title : structured
+    }
+
+    static func structuredStageTitle(stages: [String], modes: [String]) -> String {
+        var seen: Set<String> = []
+        let unique = stages.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard let first = unique.first else { return "" }
+        let base: String
+        if unique.count == 1 {
+            base = first
+        } else if isConsecutive(unique), let last = unique.last {
+            base = "\(first)~\(shortStageCode(last))"
+        } else if unique.count == 2 {
+            base = "\(first)、\(shortStageCode(unique[1]))"
+        } else {
+            base = "\(first) 等 \(unique.count) 关"
+        }
+        let hasNormal = modes.contains("normal")
+        let hasRaid = modes.contains("raid")
+        let suffix =
+            if hasNormal && hasRaid { "（含突袭）" }
+            else if hasRaid { "（仅突袭）" }
+            else { "" }
+        return base + suffix
+    }
+
     /// 连续关卡合并成 `EX-2 ~ EX-8`，否则用「、」拼接；单关直接返回短名 `EX-3`。
     static func stageRangeTitle(_ stages: [String]) -> String {
         var seen: Set<String> = []
@@ -195,20 +242,21 @@ struct CopilotJobCard: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 7) {
+        HStack(alignment: .center, spacing: 8) {
             Text(title)
                 .scaledFont(size: 15.5, weight: .bold)
                 .foregroundStyle(Color.primary)
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .minimumScaleFactor(0.85)
+                .layoutPriority(2)
+            Spacer(minLength: 10)
             if !author.isEmpty {
                 Text(author)
                     .scaledFont(size: 13, weight: .semibold)
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .truncationMode(.tail)
             }
-            Spacer(minLength: 4)
             Image(systemName: "chevron.down")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(chevronColor)
