@@ -225,17 +225,17 @@ struct CopilotJobCard: View {
                 expandedArea
             }
         }
-        .padding(.top, 13)
-        .padding(.horizontal, 15)
-        .padding(.bottom, 14)
+        .padding(.top, 14)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+        .background(Palette.card, in: .rect(cornerRadius: 24, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1.5)
         }
         .opacity(!isUsable && !isExpanded ? 0.86 : 1)
-        .contentShape(.rect(cornerRadius: 22, style: .continuous))
+        .contentShape(.rect(cornerRadius: 24, style: .continuous))
         .onTapGesture(perform: onToggle)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(isExpanded ? .isSelected : [])
@@ -263,7 +263,7 @@ struct CopilotJobCard: View {
                 .rotationEffect(.degrees(isExpanded ? 180 : 0))
                 .accessibilityHidden(true)
         }
-        .padding(.bottom, operators.isEmpty && !isExpanded ? 0 : 10)
+        .padding(.bottom, operators.isEmpty && !isExpanded ? 0 : 12)
     }
 
     @ViewBuilder private var expandedArea: some View {
@@ -287,7 +287,7 @@ struct CopilotJobCard: View {
             }
             .buttonStyle(.plain)
             .disabled(!ctaEnabled || isLaunching)
-            .padding(.top, 14)
+            .padding(.top, 15)
         } else if !isUsable {
             unusableReasons
         } else if isCleared {

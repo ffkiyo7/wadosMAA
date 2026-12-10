@@ -44,7 +44,6 @@ struct CopilotTab: View {
     @State private var refreshRotation: Double = 0
     @State private var isRefreshing = false
     @State private var isLaunching = false
-    @State private var isBlockerPopoverPresented = false
     @State private var pendingLaunch: PendingLaunch?
     @State private var matchTask: Task<Void, Never>?
     @State private var stageTask: Task<Void, Never>?
@@ -84,10 +83,11 @@ struct CopilotTab: View {
         selectedStage.flatMap { store.copilotStageCache[$0] }
     }
 
-    private var activeBlocker: String? {
-        let raw = selectedStage == nil ? store.copilotMatch?.blocker : currentStagePreview?.blocker
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+    private var navigationTitleText: String {
+        if let activity, hasOpenActivity {
+            return activity.name
+        }
+        return "抄作业"
     }
 
     var body: some View {
@@ -101,9 +101,7 @@ struct CopilotTab: View {
                     noActivityContent
                 }
             }
-            .background(Palette.background)
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationTitle("抄作业")
+            .navigationTitle(navigationTitleText)
         }
         .task(id: activity?.name) {
             guard activity != nil else {
@@ -124,9 +122,6 @@ struct CopilotTab: View {
                 Task { await loadMatch(refresh: false) }
             }
         }
-        .onChange(of: activeBlocker == nil) { _, cleared in
-            if cleared { isBlockerPopoverPresented = false }
-        }
         .onDisappear {
             matchTask?.cancel()
             stageTask?.cancel()
@@ -145,7 +140,7 @@ struct CopilotTab: View {
                 SkeletonBlock(height: 136, isAnimated: !store.isDisconnected)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 8)
+            .padding(.top, 4)
             .padding(.bottom, 24)
         }
         .refreshable { await store.refreshSnapshot() }
@@ -176,18 +171,24 @@ struct CopilotTab: View {
     // MARK: - 活动主界面（v5 原型）
 
     private func activityContent(_ activity: RunChoices.Activity) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if store.showsConnectionBanner {
+        let meta = CopilotFormat.activityMeta(activity)
+        let hasMeta = !meta.range.isEmpty || meta.remaining != nil
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
                 ConnectionBanner()
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-            }
-            activityHeader(activity)
-            if !areas.isEmpty {
-                chipBar
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                Group {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if hasMeta {
+                            metaText(meta)
+                                .scaledFont(size: 12)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        if !areas.isEmpty {
+                            chipBar
+                        }
+                    }
                     if let area = currentArea, !area.stages.isEmpty {
                         stageGridCard(area)
                     }
@@ -197,13 +198,13 @@ struct CopilotTab: View {
                         setList
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 2)
-                .padding(.bottom, 28)
+                .dimmedWhenDisconnected()
             }
-            .refreshable { await loadMatch(refresh: true) }
+            .padding(.horizontal, 16)
+            .padding(.top, hasMeta ? 2 : 4)
+            .padding(.bottom, 28)
         }
-        .dimmedWhenDisconnected()
+        .refreshable { await loadMatch(refresh: true) }
         .alert(
             pendingLaunch.map { "开始打 \($0.stageTitle)？" } ?? "",
             isPresented: Binding(
@@ -216,76 +217,6 @@ struct CopilotTab: View {
                 .keyboardShortcut(.defaultAction)
         } message: { _ in
             Text("⚠️ 请先将游戏切到活动页面再开始")
-        }
-    }
-
-    private func activityHeader(_ activity: RunChoices.Activity) -> some View {
-        let meta = CopilotFormat.activityMeta(activity)
-        return HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(activity.name)
-                    .scaledFont(size: 28, weight: .heavy)
-                    .tracking(-0.4)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if !meta.range.isEmpty || meta.remaining != nil {
-                    metaText(meta)
-                        .scaledFont(size: 13)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-            }
-            Spacer(minLength: 4)
-            if let blocker = activeBlocker {
-                blockerButton(blocker)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
-    }
-
-    private func blockerButton(_ blocker: String) -> some View {
-        Button {
-            isBlockerPopoverPresented = true
-        } label: {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(Palette.orange)
-                .frame(width: 34, height: 34)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("当前无法开打提醒")
-        .accessibilityHint(blocker)
-        .popover(isPresented: $isBlockerPopoverPresented, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Palette.orange)
-                    Text("暂不可开打")
-                        .scaledFont(size: 14, weight: .bold)
-                        .foregroundStyle(Color.primary)
-                }
-                Text(blocker)
-                    .scaledFont(size: 13)
-                    .foregroundStyle(Palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    isBlockerPopoverPresented = false
-                    Task { await recheckBlocker() }
-                } label: {
-                    Text("重新检查")
-                        .scaledFont(size: 13, weight: .semibold)
-                        .foregroundStyle(Palette.accent)
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.canWrite || isRefreshing)
-            }
-            .padding(14)
-            .frame(width: 256, alignment: .leading)
-            .presentationCompactAdaptation(.popover)
         }
     }
 
@@ -311,16 +242,13 @@ struct CopilotTab: View {
     // MARK: - 分区胶囊 + 右侧复用位（刷新 ↔ 清除）
 
     private var chipBar: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             ForEach(areas) { area in
                 areaChip(area, isSelected: currentArea?.key == area.key)
             }
             Spacer(minLength: 4)
             barActionSlot
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 2)
-        .padding(.bottom, 10)
     }
 
     private func areaChip(_ area: CopilotManualArea, isSelected: Bool) -> some View {
@@ -394,14 +322,14 @@ struct CopilotTab: View {
     // MARK: - 四列关卡矩阵（v5 .wcard-grid）
 
     private func stageGridCard(_ area: CopilotManualArea) -> some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 4)
-        return LazyVGrid(columns: columns, spacing: 6) {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+        return LazyVGrid(columns: columns, spacing: 8) {
             ForEach(area.stages) { stage in
                 stageCell(stage)
             }
         }
-        .padding(10)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+        .padding(12)
+        .background(Palette.card, in: .rect(cornerRadius: 24, style: .continuous))
     }
 
     private func stageCell(_ stage: CopilotManualAreaStage) -> some View {
@@ -431,13 +359,13 @@ struct CopilotTab: View {
             .foregroundStyle(foreground)
             .padding(.horizontal, 4)
             .frame(maxWidth: .infinity)
-            .frame(height: 38)
-            .background(background, in: .rect(cornerRadius: 11, style: .continuous))
+            .frame(height: 40)
+            .background(background, in: .rect(cornerRadius: 12, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(isSelected ? Palette.accent : .clear, lineWidth: 1.5)
             }
-            .contentShape(.rect(cornerRadius: 11, style: .continuous))
+            .contentShape(.rect(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(stageAccessibilityLabel(shortCode, stage))
@@ -464,7 +392,7 @@ struct CopilotTab: View {
             }
         } else if let match = store.copilotMatch {
             if !areaOptions.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     ForEach(areaOptions) { option in
                         setCard(option, token: match.token)
                     }
@@ -523,7 +451,7 @@ struct CopilotTab: View {
             if preview.jobs.isEmpty {
                 statusCard("\(CopilotFormat.shortStageCode(stage)) 暂时没有可用作业")
             } else {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     ForEach(preview.jobs) { job in
                         singleJobCard(job, preview: preview)
                     }
@@ -569,9 +497,9 @@ struct CopilotTab: View {
             .scaledFont(size: 13, weight: .regular)
             .foregroundStyle(Palette.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 15)
+            .padding(.horizontal, 16)
             .padding(.vertical, 16)
-            .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+            .background(Palette.card, in: .rect(cornerRadius: 24, style: .continuous))
     }
 
     private func retryCard(message: String, buttonTitle: String, action: @escaping () -> Void) -> some View {
@@ -590,8 +518,8 @@ struct CopilotTab: View {
             .buttonStyle(.plain)
             .disabled(!store.canWrite)
         }
-        .padding(15)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+        .padding(16)
+        .background(Palette.card, in: .rect(cornerRadius: 24, style: .continuous))
     }
 
     // MARK: - 开打与数据加载
@@ -603,13 +531,6 @@ struct CopilotTab: View {
     private var ctaTitle: String {
         if let run = store.activeRun { return "\(run.title)运行中" }
         return "开始行动"
-    }
-
-    private func recheckBlocker() async {
-        if let stage = selectedStage {
-            loadStage(stage)
-        }
-        await loadMatch(refresh: false)
     }
 
     private func loadMatch(refresh: Bool) async {
