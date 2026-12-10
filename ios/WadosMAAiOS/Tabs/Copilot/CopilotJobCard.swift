@@ -244,7 +244,7 @@ struct CopilotJobCard: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 8) {
             Text(title)
-                .scaledFont(size: 15.5, weight: .bold)
+                .appFont(.headline)
                 .foregroundStyle(Color.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -252,13 +252,13 @@ struct CopilotJobCard: View {
             Spacer(minLength: 10)
             if !author.isEmpty {
                 Text(author)
-                    .scaledFont(size: 13, weight: .semibold)
+                    .appFont(.caption, weight: .semibold)
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
             Image(systemName: "chevron.down")
-                .font(.system(size: 12, weight: .bold))
+                .appFont(.chevron)
                 .foregroundStyle(chevronColor)
                 .rotationEffect(.degrees(isExpanded ? 180 : 0))
                 .accessibilityHidden(true)
@@ -274,14 +274,14 @@ struct CopilotJobCard: View {
                         ProgressView().tint(.white)
                     } else {
                         Text(ctaTitle)
-                            .scaledFont(size: 15.5, weight: .bold)
+                            .appFont(.headline)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                     }
                 }
                 .foregroundStyle(ctaEnabled ? Color.white : Palette.secondary)
                 .frame(maxWidth: .infinity)
-                .frame(height: 44)
+                .frame(minHeight: 48)
                 .background(ctaEnabled ? Palette.accent : Palette.ghost, in: .capsule)
                 .contentShape(.capsule)
             }
@@ -294,7 +294,7 @@ struct CopilotJobCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 Hairline().padding(.bottom, 10)
                 Text("本关本期已全通")
-                    .scaledFont(size: 13, weight: .regular)
+                    .appFont(.subhead, weight: .regular)
                     .foregroundStyle(Palette.secondary)
             }
             .padding(.top, 12)
@@ -312,7 +312,7 @@ struct CopilotJobCard: View {
             }
             if missingNames.isEmpty && gapDescriptions.isEmpty, let fallbackReason, !fallbackReason.isEmpty {
                 Text(fallbackReason)
-                    .scaledFont(size: 13, weight: .regular)
+                    .appFont(.subhead, weight: .regular)
                     .foregroundStyle(Palette.secondary)
             }
         }
@@ -323,7 +323,7 @@ struct CopilotJobCard: View {
         let head = Text(label).fontWeight(.semibold).foregroundStyle(Color.primary)
         let body = Text(detail).fontWeight(.regular).foregroundStyle(Palette.secondary)
         return Text("\(head)\(body)")
-            .scaledFont(size: 13)
+            .appFont(.subhead, weight: .regular)
             .fixedSize(horizontal: false, vertical: true)
     }
 }

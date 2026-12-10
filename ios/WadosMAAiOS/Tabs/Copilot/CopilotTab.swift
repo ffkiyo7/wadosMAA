@@ -180,7 +180,7 @@ struct CopilotTab: View {
                     VStack(alignment: .leading, spacing: 10) {
                         if hasMeta {
                             metaText(meta)
-                                .scaledFont(size: 12)
+                                .appFont(.caption)
                                 .monospacedDigit()
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
@@ -268,9 +268,9 @@ struct CopilotTab: View {
                     .monospacedDigit()
                     .foregroundStyle(isSelected ? Palette.accent.opacity(0.78) : Palette.secondary)
             }
-            .scaledFont(size: 13, weight: .semibold)
+            .appFont(.caption, weight: .semibold)
             .padding(.horizontal, 12)
-            .frame(height: 34)
+            .frame(minHeight: 36)
             .background(isSelected ? Palette.accentSoft : Palette.card, in: .capsule)
             .overlay {
                 Capsule().strokeBorder(isSelected ? Palette.accent : .clear, lineWidth: 1.5)
@@ -291,10 +291,10 @@ struct CopilotTab: View {
                 }
             } label: {
                 Text("清除")
-                    .scaledFont(size: 13, weight: .semibold)
+                    .appFont(.caption, weight: .semibold)
                     .foregroundStyle(Palette.accent)
                     .padding(.horizontal, 6)
-                    .frame(minHeight: 34)
+                    .frame(minHeight: 36)
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -306,10 +306,10 @@ struct CopilotTab: View {
                 Task { await loadMatch(refresh: true) }
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 15, weight: .semibold))
+                    .appFont(.subhead)
                     .foregroundStyle(Palette.secondary)
                     .rotationEffect(.degrees(refreshRotation))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
                     .contentShape(.circle)
             }
             .buttonStyle(.plain)
@@ -351,7 +351,7 @@ struct CopilotTab: View {
             HStack(spacing: 4) {
                 StageHexIcon(state: StageClearBadgeState(clearState: stage.clearState))
                 Text(shortCode)
-                    .scaledFont(size: 13, weight: .semibold)
+                    .appFont(.caption, weight: .semibold)
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
@@ -359,7 +359,7 @@ struct CopilotTab: View {
             .foregroundStyle(foreground)
             .padding(.horizontal, 4)
             .frame(maxWidth: .infinity)
-            .frame(height: 40)
+            .frame(minHeight: 42)
             .background(background, in: .rect(cornerRadius: 12, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -494,7 +494,7 @@ struct CopilotTab: View {
 
     private func statusCard(_ text: String) -> some View {
         Text(text)
-            .scaledFont(size: 13, weight: .regular)
+            .appFont(.subhead, weight: .regular)
             .foregroundStyle(Palette.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
@@ -505,14 +505,14 @@ struct CopilotTab: View {
     private func retryCard(message: String, buttonTitle: String, action: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(message)
-                .scaledFont(size: 13, weight: .regular)
+                .appFont(.subhead, weight: .regular)
                 .foregroundStyle(Palette.red)
             Button(action: action) {
                 Text(buttonTitle)
-                    .scaledFont(size: 15.5, weight: .bold)
+                    .appFont(.headline)
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 44)
+                    .frame(minHeight: 48)
                     .background(Palette.accent, in: .capsule)
             }
             .buttonStyle(.plain)

@@ -22,12 +22,12 @@ struct RunAccessory: View {
                     RunMark(run: run)
                         .frame(width: 26, height: 26)
                     Text(run.statusText)
-                        .font(.subheadline.weight(.semibold))
+                        .appFont(.subhead)
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     if placement != .inline, let eta = run.progress?.eta {
                         Text("约 \(BeijingTime.clock(eta))")
-                            .font(.subheadline)
+                            .appFont(.subhead, weight: .regular)
                             .monospacedDigit()
                             .foregroundStyle(Palette.secondary)
                     }
@@ -61,7 +61,7 @@ struct RunAccessory: View {
                 store.isStartRunPresented = true
             } label: {
                 Label("现在开一场", systemImage: "play.fill")
-                    .scaledFont(size: 17, weight: .bold)
+                    .appFont(.headline)
                     .foregroundStyle(Palette.blue)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(.rect)

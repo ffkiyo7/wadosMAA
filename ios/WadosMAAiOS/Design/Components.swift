@@ -46,10 +46,10 @@ struct MoreLabel: View {
         HStack(spacing: 4) {
             Text(title)
             Image(systemName: "chevron.right")
-                .scaledFont(size: 11, weight: .bold)
+                .appFont(.chevron)
                 .opacity(0.7)
         }
-        .scaledFont(size: 15, weight: .semibold)
+        .appFont(.subhead)
         .foregroundStyle(color)
         .lineLimit(1)
     }
@@ -59,16 +59,16 @@ struct PillLabel: View {
     let title: String
     var symbol: String?
     var isOn = false
-    var fontSize: CGFloat = 15
+    var textStyle: AppTextStyle = .subhead
 
     var body: some View {
         HStack(spacing: 5) {
             if let symbol {
-                Image(systemName: symbol).scaledFont(size: 13, weight: .semibold)
+                Image(systemName: symbol).appFont(.caption, weight: .semibold)
             }
             Text(title).lineLimit(1).minimumScaleFactor(0.6)
         }
-        .scaledFont(size: fontSize, weight: .semibold)
+        .appFont(textStyle)
         .foregroundStyle(isOn ? Color.white : Color.primary)
         .frame(maxWidth: .infinity, minHeight: 44)
         .background(isOn ? Palette.accent : Palette.ghost, in: .capsule)
@@ -81,22 +81,22 @@ struct FactView: View {
     let value: String
     var note: String?
     var color: Color = Palette.secondary
-    var valueSize: CGFloat = 21
+    var valueStyle: AppTextStyle = .metric
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label)
-                .scaledFont(size: 14, weight: .semibold)
+                .appFont(.caption, weight: .semibold)
                 .foregroundStyle(color)
                 .lineLimit(1)
             Text(value)
-                .scaledFont(size: valueSize, weight: .bold)
+                .appFont(valueStyle)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             if let note {
                 Text(note)
-                    .scaledFont(size: 14)
+                    .appFont(.caption)
                     .monospacedDigit()
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1)
@@ -186,7 +186,7 @@ struct TimelineLanes: View {
                     HStack(spacing: 6) {
                         if let symbol = item.symbol {
                             Image(systemName: symbol)
-                                .scaledFont(size: 13, weight: .semibold)
+                                .appFont(.caption, weight: .semibold)
                                 .frame(width: 18)
                         }
                         Text(item.title).lineLimit(1).minimumScaleFactor(0.7)
@@ -198,7 +198,7 @@ struct TimelineLanes: View {
                                 .fixedSize()
                         }
                     }
-                    .scaledFont(size: 14, weight: .semibold)
+                    .appFont(.caption, weight: .semibold)
                     .monospacedDigit()
                     .foregroundStyle(item.isPending ? Palette.secondary : item.color)
                     .frame(width: labelWidth, alignment: .leading)
@@ -232,7 +232,7 @@ struct TimelineLanes: View {
                     Spacer()
                     Text(endLabel ?? "")
                 }
-                .scaledFont(size: 13, weight: .semibold)
+                .appFont(.caption, weight: .semibold)
                 .monospacedDigit()
                 .foregroundStyle(Palette.secondary)
                 .padding(.leading, labelWidth + 8)
@@ -342,7 +342,7 @@ struct StepperPill: View {
             .disabled(!canIncrease)
             .accessibilityLabel("增加\(title)")
         }
-        .scaledFont(size: 16, weight: .semibold)
+        .appFont(.body, weight: .semibold)
         .buttonStyle(.plain)
         .background(Palette.ghost, in: .capsule)
     }
@@ -368,7 +368,7 @@ struct ConfigStepperCard: View {
         WCard {
             VStack(alignment: .leading, spacing: 8) {
                 Text(title)
-                    .scaledFont(size: 15, weight: .semibold)
+                    .appFont(.subhead)
                     .foregroundStyle(color)
                 HStack(alignment: .center) {
                     valueText
@@ -386,11 +386,11 @@ struct ConfigStepperCard: View {
 
     @ViewBuilder private var valueText: some View {
         if value == 0, let zeroText {
-            Text(zeroText).scaledFont(size: 30, weight: .heavy)
+            Text(zeroText).appFont(.display)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(value)").scaledFont(size: 30, weight: .heavy).monospacedDigit()
-                Text(unit).scaledFont(size: 15, weight: .semibold).foregroundStyle(Palette.secondary)
+                Text("\(value)").appFont(.display).monospacedDigit()
+                Text(unit).appFont(.subhead).foregroundStyle(Palette.secondary)
             }
         }
     }

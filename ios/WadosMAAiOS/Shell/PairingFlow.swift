@@ -146,18 +146,18 @@ struct PairingFlow: View {
         VStack(spacing: 14) {
             Spacer()
             Image(systemName: "macmini")
-                .scaledFont(size: 72, weight: .light)
+                .scaledSymbol(size: 72, weight: .light)
                 .foregroundStyle(Palette.accent)
                 .padding(.bottom, 12)
             Text("连接 Mac mini")
-                .scaledFont(size: 30, weight: .heavy)
+                .appFont(.display)
             Spacer()
             Button {
                 let canScan = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
                 path.append(canScan ? .scan : .manual)
             } label: {
                 Label("扫码配对", systemImage: "qrcode.viewfinder")
-                    .font(.headline)
+                    .appFont(.headline)
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 56)
                     .background(Palette.accent, in: .capsule)
@@ -167,7 +167,7 @@ struct PairingFlow: View {
                 path.append(.manual)
             } label: {
                 Text("手工填写")
-                    .font(.headline)
+                    .appFont(.headline)
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
         }
@@ -243,27 +243,27 @@ struct PairingFlow: View {
                 ProgressView().controlSize(.large)
             case let (false, .success(probe)?):
                 Image(systemName: "checkmark.circle.fill")
-                    .scaledFont(size: 64)
+                    .scaledSymbol(size: 64)
                     .foregroundStyle(Palette.green)
                 Text("已连接")
-                    .scaledFont(size: 30, weight: .heavy)
+                    .appFont(.display)
                 Text("\(probe.route == .lan ? "局域网" : "远程") · \(probe.latencyMilliseconds) ms")
-                    .font(.title3)
+                    .appFont(.metric, weight: .regular)
                     .monospacedDigit()
                     .foregroundStyle(Palette.secondary)
             case let (false, .failure(failure)?):
                 Image(systemName: "xmark.circle.fill")
-                    .scaledFont(size: 64)
+                    .scaledSymbol(size: 64)
                     .foregroundStyle(Palette.red)
                 Text(Self.message(failure))
-                    .scaledFont(size: 24, weight: .heavy)
+                    .appFont(.metric, weight: .heavy)
                     .multilineTextAlignment(.center)
             }
             Spacer()
             if case .success? = testResult, !isTesting {
                 Button { save() } label: {
                     Text("开始使用")
-                        .font(.headline)
+                        .appFont(.headline)
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity, minHeight: 56)
                         .background(Palette.accent, in: .capsule)
@@ -271,7 +271,7 @@ struct PairingFlow: View {
                 .buttonStyle(.plain)
             } else if case .failure? = testResult, !isTesting {
                 Button("再试一次") { Task { await runTest() } }
-                    .font(.headline)
+                    .appFont(.headline)
                     .frame(minHeight: 44)
             }
         }

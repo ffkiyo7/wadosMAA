@@ -235,8 +235,10 @@ struct OperatorAvatarStrip: View {
                 }
                 if overflow > 0 {
                     Text("+\(overflow)")
-                        .scaledFont(size: 13, weight: .semibold)
+                        .appFont(.caption, weight: .semibold)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(Palette.secondary)
                         .frame(width: 40, height: 40)
                         .background(Palette.raised, in: .rect(cornerRadius: 10, style: .continuous))

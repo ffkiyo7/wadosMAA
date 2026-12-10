@@ -102,7 +102,7 @@ struct SettingsTab: View {
 
     private func node(_ symbol: String) -> some View {
         Image(systemName: symbol)
-            .scaledFont(size: 26, weight: .medium)
+            .scaledSymbol(size: 26, weight: .medium)
             .frame(width: 64, height: 64)
             .background(Palette.ghost, in: .circle)
     }
@@ -127,13 +127,13 @@ struct SettingsTab: View {
     @ViewBuilder private var latencyText: some View {
         if case let .online(_, latency) = store.connection {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(latency)").scaledFont(size: 34, weight: .heavy).monospacedDigit()
+                Text("\(latency)").appFont(.display).monospacedDigit()
                 Text("ms")
-                    .scaledFont(size: 16, weight: .semibold)
+                    .appFont(.subhead)
                     .foregroundStyle(Palette.secondary)
             }
         } else {
-            Text("—").scaledFont(size: 34, weight: .heavy)
+            Text("—").appFont(.display)
         }
     }
 
@@ -204,20 +204,20 @@ private struct EntryRow: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
-                .scaledFont(size: 17, weight: .medium)
+                .appFont(.headline, weight: .medium)
                 .foregroundStyle(Palette.accent)
                 .frame(width: 24)
-            Text(title).scaledFont(size: 16)
+            Text(title).appFont(.body)
             Spacer(minLength: 8)
             if let value {
                 Text(value)
-                    .scaledFont(size: 16)
+                    .appFont(.body)
                     .monospacedDigit()
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1)
             }
             Image(systemName: "chevron.right")
-                .scaledFont(size: 12, weight: .bold)
+                .appFont(.chevron)
                 .foregroundStyle(Palette.secondary.opacity(0.7))
         }
         .frame(minHeight: 50)

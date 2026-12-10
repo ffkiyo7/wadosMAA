@@ -73,21 +73,21 @@ struct ConnectionBanner: View {
         if let content {
             HStack(spacing: 12) {
                 Image(systemName: content.symbol)
-                    .font(.body.weight(.semibold))
+                    .appFont(.body, weight: .semibold)
                     .foregroundStyle(Palette.red)
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(content.title)
-                        .font(.subheadline.weight(.semibold))
+                        .appFont(.subhead)
                     if !store.connection.isOnline, let updated = store.lastUpdatedAt {
                         Text("\(dataTime(updated)) 的数据")
-                            .font(.caption)
+                            .appFont(.caption)
                             .foregroundStyle(Palette.secondary)
                     }
                 }
                 Spacer(minLength: 8)
                 Button(content.action) { content.run(store) }
-                    .font(.subheadline.weight(.semibold))
+                    .appFont(.subhead)
                     .buttonStyle(.glass)
             }
             .padding(.leading, 16)

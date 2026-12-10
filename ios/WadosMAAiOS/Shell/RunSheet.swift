@@ -83,7 +83,7 @@ struct RunSheet: View {
                 if store.isStopping {
                     ProgressView().tint(.white)
                 } else {
-                    Text("停止").font(.headline)
+                    Text("停止").appFont(.headline)
                 }
             }
             .foregroundStyle(.white)
@@ -127,12 +127,12 @@ private struct DailyRunSummary: View {
                 .frame(width: 112, height: 112)
             VStack(alignment: .leading, spacing: 4) {
                 Text(run.statusText)
-                    .scaledFont(size: 30, weight: .heavy)
+                    .appFont(.display)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 if let eta = progress?.eta {
                     Text("约 \(BeijingTime.clock(eta))")
-                        .font(.title3)
+                        .appFont(.metric, weight: .regular)
                         .monospacedDigit()
                         .foregroundStyle(Palette.secondary)
                 }
@@ -177,15 +177,15 @@ private struct DailyTimelineRow: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: step.symbol)
-                .font(.body.weight(.semibold))
+                .appFont(.body, weight: .semibold)
                 .foregroundStyle(state == .pending || state == .skipped ? Palette.secondary : step.color)
                 .frame(width: 28)
             Text(step.title)
-                .font(.body.weight(state == .running ? .semibold : .regular))
+                .appFont(.body, weight: state == .running ? .semibold : .regular)
                 .foregroundStyle(state == .pending || state == .skipped ? Palette.secondary : Color.primary)
             Spacer()
             Text(trailing)
-                .font(.subheadline)
+                .appFont(.subhead, weight: .regular)
                 .monospacedDigit()
                 .foregroundStyle(state == .failed ? Palette.red : Palette.secondary)
         }
@@ -228,7 +228,7 @@ private struct CopilotRunSummary: View {
             }
             .frame(width: 112, height: 112)
             Text(run.copilotTitle)
-                .scaledFont(size: 30, weight: .heavy)
+                .appFont(.display)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
@@ -238,10 +238,10 @@ private struct CopilotRunSummary: View {
                 ForEach(steps) { step in
                     HStack {
                         Text(step.label)
-                            .font(.body.weight(step.state == .running ? .semibold : .regular))
+                            .appFont(.body, weight: step.state == .running ? .semibold : .regular)
                         Spacer()
                         Text(word(step.state))
-                            .font(.subheadline)
+                            .appFont(.subhead, weight: .regular)
                             .foregroundStyle(step.state == .failed ? Palette.red : Palette.secondary)
                     }
                     .padding(.horizontal, 16)
@@ -282,7 +282,7 @@ private struct OtherRunSummary: View {
         HStack(spacing: 14) {
             ProgressView()
             Text(run.statusText)
-                .scaledFont(size: 30, weight: .heavy)
+                .appFont(.display)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
@@ -305,10 +305,10 @@ private struct FactGrid: View {
             ForEach(facts) { fact in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(fact.label)
-                        .scaledFont(size: 14)
+                        .appFont(.caption)
                         .foregroundStyle(Palette.secondary)
                     Text(fact.value)
-                        .scaledFont(size: 21, weight: .semibold)
+                        .appFont(.metric, weight: .semibold)
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)

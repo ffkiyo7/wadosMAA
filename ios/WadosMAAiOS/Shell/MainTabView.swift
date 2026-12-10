@@ -60,11 +60,11 @@ struct ToastView: View {
     var body: some View {
         HStack(spacing: 12) {
             Text(toast.text)
-                .font(.subheadline.weight(.medium))
+                .appFont(.subhead, weight: .medium)
                 .lineLimit(2)
             if let title = toast.actionTitle, let action = toast.action {
                 Button(title) { store.perform(action) }
-                    .font(.subheadline.weight(.semibold))
+                    .appFont(.subhead)
             }
         }
         .padding(.horizontal, 18)

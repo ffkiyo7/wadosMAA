@@ -60,7 +60,7 @@ struct DailyTab: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     if let text = lastChangeText {
                         Text(text)
-                            .scaledFont(size: 14)
+                            .appFont(.caption)
                             .monospacedDigit()
                             .foregroundStyle(Palette.secondary)
                             .fixedSize()
@@ -133,7 +133,7 @@ struct DailyTab: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(name)
-                    .scaledFont(size: 15, weight: .semibold)
+                    .appFont(.subhead)
                     .foregroundStyle(color)
                 Spacer()
                 Toggle(
@@ -149,7 +149,7 @@ struct DailyTab: View {
                 timeTarget = TimeTarget(phase: phase, name: name, time: time)
             } label: {
                 Text(time)
-                    .scaledFont(size: 30, weight: .heavy)
+                    .appFont(.display)
                     .monospacedDigit()
                     .foregroundStyle(enabled ? Color.primary : Palette.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -171,7 +171,7 @@ struct DailyTab: View {
         } label: {
             WCard(vertical: 0) {
                 HStack {
-                    Text("保护窗口").scaledFont(size: 16, weight: .semibold)
+                    Text("保护窗口").appFont(.body, weight: .semibold)
                     Spacer()
                     MoreLabel(title: "\(store.configInt("manual_run_blackout_minutes", fallback: 30)) 分")
                 }
@@ -192,7 +192,7 @@ struct DailyTab: View {
                 VStack(alignment: .leading, spacing: 4) {
                     MoreLabel(title: "默认关卡", color: Palette.blue)
                     Text(defaultStageText)
-                        .scaledFont(size: 30, weight: .heavy)
+                        .appFont(.display)
                         .monospacedDigit()
                         .lineLimit(1)
                 }
@@ -234,7 +234,7 @@ struct DailyTab: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("临期药")
-                        .scaledFont(size: 15, weight: .semibold)
+                        .appFont(.subhead)
                         .foregroundStyle(Palette.orange)
                     Spacer()
                     HStack(spacing: 4) {
@@ -248,12 +248,12 @@ struct DailyTab: View {
                 }
                 HStack {
                     if value == 0 {
-                        Text("不吃").scaledFont(size: 30, weight: .heavy)
+                        Text("不吃").appFont(.display)
                     } else {
                         HStack(alignment: .firstTextBaseline, spacing: 3) {
-                            Text("\(value)").scaledFont(size: 30, weight: .heavy).monospacedDigit()
+                            Text("\(value)").appFont(.display).monospacedDigit()
                             Text("天内")
-                                .scaledFont(size: 15, weight: .semibold)
+                                .appFont(.subhead)
                                 .foregroundStyle(Palette.secondary)
                         }
                     }
@@ -282,7 +282,7 @@ struct DailyTab: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("公招")
-                        .scaledFont(size: 15, weight: .semibold)
+                        .appFont(.subhead)
                         .foregroundStyle(Palette.pink)
                     Spacer()
                     HStack(spacing: 6) {
@@ -296,9 +296,9 @@ struct DailyTab: View {
                 }
                 HStack {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        Text("\(value)").scaledFont(size: 30, weight: .heavy).monospacedDigit()
+                        Text("\(value)").appFont(.display).monospacedDigit()
                         Text("次")
-                            .scaledFont(size: 15, weight: .semibold)
+                            .appFont(.subhead)
                             .foregroundStyle(Palette.secondary)
                     }
                     Spacer()
@@ -328,7 +328,7 @@ struct DailyTab: View {
         WCard(vertical: 8) {
             VStack(alignment: .leading, spacing: 0) {
                 Text("领奖")
-                    .scaledFont(size: 15, weight: .semibold)
+                    .appFont(.subhead)
                     .foregroundStyle(Palette.violet)
                     .padding(.top, 4)
                 ConfigToggleRow(key: "award_orundum", title: "幸运墙")
@@ -344,7 +344,7 @@ struct DailyTab: View {
         NavigationLink(value: CreditShopRoute()) {
             WCard(vertical: 0) {
                 HStack {
-                    Text("信用商店").scaledFont(size: 16, weight: .semibold)
+                    Text("信用商店").appFont(.body, weight: .semibold)
                     Spacer()
                     MoreLabel(title: store.configBool("mall_reserve_max_credit") ? "300 停买" : "")
                 }
@@ -369,7 +369,7 @@ struct ConfigToggleRow: View {
                     store.changeConfig(key, to: .bool(value), toast: "\(title)已\(value ? "打开" : "关闭")")
                 })
         )
-        .scaledFont(size: 16)
+        .appFont(.body)
         .frame(minHeight: 48)
         .disabled(!store.canWrite || store.settings == nil)
     }
@@ -537,7 +537,7 @@ struct CreditShopView: View {
                 Text("—").foregroundStyle(Palette.secondary)
             } else {
                 Text(items.wrappedValue.joined(separator: "、"))
-                    .scaledFont(size: 16)
+                    .appFont(.body)
             }
         } header: {
             Text(title).foregroundStyle(color)

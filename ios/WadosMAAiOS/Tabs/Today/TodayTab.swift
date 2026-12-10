@@ -135,10 +135,10 @@ struct TodayTab: View {
             Circle().fill(dot).frame(width: 12, height: 12)
             VStack(alignment: .leading, spacing: 0) {
                 Text(title)
-                    .scaledFont(size: 13)
+                    .appFont(.caption)
                     .foregroundStyle(Palette.secondary)
                 Text(value)
-                    .scaledFont(size: 15, weight: .bold)
+                    .appFont(.subhead, weight: .bold)
                     .monospacedDigit()
                     .lineLimit(1)
             }
@@ -183,7 +183,7 @@ private struct TodayOverview: View {
         let focus = store.focusSession
         VStack(alignment: .leading, spacing: 12) {
             Text(store.headline(for: focus))
-                .scaledFont(size: 30, weight: .heavy)
+                .appFont(.display)
                 .padding(.horizontal, 4)
                 .padding(.top, 6)
             if let focus {
@@ -217,11 +217,11 @@ private struct FocusSessionCard: View {
                             VStack(alignment: .leading, spacing: 0) {
                                 MoreLabel(title: session.name).frame(height: 24)
                                 Text(session.time)
-                                    .scaledFont(size: 42, weight: .heavy)
+                                    .appFont(.hero)
                                     .monospacedDigit()
                                     .tracking(-1)
                                 Text(stageLine)
-                                    .scaledFont(size: 16, weight: .semibold)
+                                    .appFont(.body, weight: .semibold)
                                     .foregroundStyle(stageColor)
                                     .lineLimit(1)
                             }
@@ -299,7 +299,7 @@ private struct OtherSessionCard: View {
                             MoreLabel(title: session.name).frame(height: 24)
                         } else {
                             Text(session.name)
-                                .scaledFont(size: 15, weight: .semibold)
+                                .appFont(.subhead)
                                 .foregroundStyle(Palette.secondary)
                                 .frame(height: 24)
                         }
@@ -307,7 +307,7 @@ private struct OtherSessionCard: View {
                             HStack(spacing: 9) {
                                 Circle().fill(line.color).frame(width: 12, height: 12)
                                 Text(line.text)
-                                    .scaledFont(size: 18, weight: .bold)
+                                    .appFont(.headline)
                                     .monospacedDigit()
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
@@ -327,8 +327,8 @@ private struct OtherSessionCard: View {
                     Hairline()
                     HStack(spacing: 18) {
                         FactView(
-                            label: "开始", value: record.startedAt.map(BeijingTime.clock) ?? "—", valueSize: 18)
-                        FactView(label: "用时", value: durationText(record), valueSize: 18)
+                            label: "开始", value: record.startedAt.map(BeijingTime.clock) ?? "—", valueStyle: .headline)
+                        FactView(label: "用时", value: durationText(record), valueStyle: .headline)
                     }
                 }
             }
@@ -381,7 +381,7 @@ private struct OverviewActivityCard: View {
                     VStack(alignment: .leading, spacing: 0) {
                         MoreLabel(title: activity.name).frame(height: 24)
                         Text(activity.end.map { BeijingDay.remaining(until: $0) } ?? "进行中")
-                            .scaledFont(size: 30, weight: .heavy)
+                            .appFont(.display)
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                         HStack(spacing: 12) {
@@ -389,7 +389,7 @@ private struct OverviewActivityCard: View {
                             Text("EX \(tally.ex.done)/\(tally.ex.total)").foregroundStyle(Palette.violet)
                             Text("S \(tally.s.done)/\(tally.s.total)").foregroundStyle(Palette.pink)
                         }
-                        .scaledFont(size: 15, weight: .semibold)
+                        .appFont(.subhead)
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -436,12 +436,12 @@ struct RunRow: View {
     var body: some View {
         HStack {
             Text(timeText)
-                .scaledFont(size: 16)
+                .appFont(.body)
                 .monospacedDigit()
                 .fixedSize()
             Spacer(minLength: 12)
             Text(store.recentText(record))
-                .scaledFont(size: 16)
+                .appFont(.body)
                 .foregroundStyle(isBad ? Palette.red : Palette.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -589,7 +589,7 @@ private struct SessionRestoreButton: View {
                 isBusy = false
             }
         } label: {
-            PillLabel(title: title, isOn: true, fontSize: 17)
+            PillLabel(title: title, isOn: true, textStyle: .headline)
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
@@ -626,12 +626,12 @@ private struct SessionPage: View {
                 .frame(maxWidth: .infinity)
             HStack(alignment: .firstTextBaseline) {
                 Text(run.currentDailyStep?.title ?? "准备中")
-                    .scaledFont(size: 30, weight: .heavy)
+                    .appFont(.display)
                     .foregroundStyle(run.currentDailyStep?.color ?? Color.primary)
                 Spacer()
                 if let eta = run.progress?.eta {
                     Text("约 \(BeijingTime.clock(eta))")
-                        .scaledFont(size: 17, weight: .semibold)
+                        .appFont(.headline, weight: .semibold)
                         .monospacedDigit()
                         .foregroundStyle(Palette.secondary)
                 }
@@ -672,7 +672,7 @@ private struct SessionPage: View {
                 .frame(width: 264, height: 264)
                 .frame(maxWidth: .infinity)
             Text(title)
-                .scaledFont(size: 30, weight: .heavy)
+                .appFont(.display)
                 .padding(.horizontal, 4)
             SessionControls(session: session, status: status, onChangeStage: onChangeStage)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible())], spacing: 18) {
@@ -778,7 +778,7 @@ private struct SanityPage: View {
             Spacer()
             Text(value).foregroundStyle(Palette.secondary).monospacedDigit()
         }
-        .scaledFont(size: 16)
+        .appFont(.body)
         .frame(minHeight: 48)
     }
 
@@ -869,14 +869,14 @@ struct ResourceStrip: View {
                         .frame(width: 22)
                 }
                 Text(title(kind))
-                    .scaledFont(size: 15, weight: .semibold)
+                    .appFont(.subhead)
                     .lineLimit(1)
                 Spacer(minLength: 6)
                 if kind != .running {
                     Button("现在更新") {
                         Task { await store.updateResources() }
                     }
-                    .scaledFont(size: 15, weight: .semibold)
+                    .appFont(.subhead)
                     .foregroundStyle(Palette.blue)
                     .frame(minHeight: 44)
                     .disabled(!store.canWrite || updateBlocked)
