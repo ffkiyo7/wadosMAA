@@ -999,26 +999,6 @@ def fetch_copilots_by_ids(ids: Iterable[int], timeout: int = 30) -> dict[int, di
     return found
 
 
-def fetch_activity_copilots(act_id: str, timeout: int = 30) -> list[dict[str, Any]]:
-    """一期活动在作业站上的全部作业（`level_keyword=<活动 id>`，最多 6 页、按热度）。
-
-    服务端索引退化时 `level_keyword` 会静默返回全量（见 `fetch_stage_copilots()`），这时返回空表，
-    不拿全量冒充本期作业。
-    """
-    full_total = int(prts_query({"limit": 1}, timeout=timeout).get("total", 0) or 0)
-    items: list[dict[str, Any]] = []
-    for page in range(1, 7):
-        inner = prts_query(
-            {"level_keyword": act_id, "limit": 50, "page": page, "order_by": "hot"}, timeout=timeout
-        )
-        if int(inner.get("total", 0) or 0) >= full_total:
-            return []
-        items.extend(item for item in inner.get("data") or [] if isinstance(item, dict))
-        if not inner.get("has_next"):
-            break
-    return items
-
-
 def _job_problem(
     stage_name: str, resolved: tuple[str, str] | None, item: dict[str, Any],
     candidate: dict[str, Any] | None, config: Config,
@@ -1072,35 +1052,6 @@ def manual_job(
         "problem": _job_problem(stage_name, resolved, item, candidate, config),
         "candidate": scored,
     }
-
-
-def rank_copilot_sets(
-    sets: list[dict[str, Any]],
-    jobs: dict[int, dict[str, Any]],
-    activity_codes: Iterable[str],
-    cleared: Iterable[str],
-) -> list[dict[str, Any]]:
-    """作业集按「能打几关」排序，只留本期活动的作业。
-
-    排序：练度完全满足、还没通的关多的在前；再看完全满足的关数、缺口总数、热度。
-    一关都不涉及本期活动的作业集丢掉。
-    """
-    codes = set(activity_codes)
-    done = set(cleared)
-    ranked: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
-    for summary in sets:
-        mine = [jobs[i] for i in summary["copilot_ids"] if i in jobs and jobs[i]["stage"] in codes]
-        if not mine:
-            continue
-        ready = {job["stage"] for job in mine if job["perfect"] and not job["problem"]}
-        fresh = ready - done
-        gaps = sum(len(job["gaps"]) + len(job["soft_gaps"]) for job in mine)
-        views = sum(job["views"] for job in mine)
-        option = {"set": {k: v for k, v in summary.items() if k != "copilot_ids"},
-                  "jobs": mine, "ready": len(ready), "fresh": len(fresh)}
-        ranked.append(((len(fresh), len(ready), -gaps, views), option))
-    ranked.sort(key=lambda pair: pair[0], reverse=True)
-    return [option for _key, option in ranked]
 
 
 # ---------------------------------------------------------------------------

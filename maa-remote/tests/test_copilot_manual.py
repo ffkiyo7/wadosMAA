@@ -103,23 +103,106 @@ class ManualJobTests(unittest.TestCase):
         self.assertIn("v9.0.0", too_new["problem"])
 
 
-class RankSetsTests(unittest.TestCase):
-    def test_sets_that_open_more_uncleared_stages_come_first(self) -> None:
+def ctx_with(pending: dict, codes=None, roster=None) -> dict:
+    return {"pending": pending, "codes": list(codes or pending), "roster": roster, "notes": []}
+
+
+class ManualMarkTests(unittest.TestCase):
+    def test_only_the_missing_difficulties_are_run(self) -> None:
+        ctx = ctx_with({"DS-1": ["raid"], "DS-2": [], "DS-8": ["normal", "raid"]})
+        raid_left = maa_action._manual_mark(job(1, "DS-1", modes=("normal", "raid")), ctx)
+        self.assertEqual((raid_left["runs"], raid_left["cleared"]), (["raid"], False))
+        done = maa_action._manual_mark(job(2, "DS-2"), ctx)
+        self.assertEqual((done["runs"], done["cleared"]), ([], True))
+        self.assertFalse(maa_action._manual_runnable(done))
+        fresh = maa_action._manual_mark(job(3, "DS-8", modes=("normal", "raid")), ctx)
+        self.assertEqual(fresh["runs"], ["normal", "raid"])
+
+    def test_a_normal_only_job_cannot_cover_a_raid_only_stage(self) -> None:
+        marked = maa_action._manual_mark(job(1, "DS-1"), ctx_with({"DS-1": ["raid"]}))
+        self.assertEqual(marked["runs"], [])
+        self.assertFalse(marked["cleared"])
+        self.assertIn("突袭", marked["problem"])
+
+    def test_stages_outside_the_activity_run_what_the_job_says(self) -> None:
+        marked = maa_action._manual_mark(job(1, "1-7"), ctx_with({}))
+        self.assertEqual((marked["runs"], marked["cleared"]), (["normal"], False))
+
+
+class ManualHideGapsTests(unittest.TestCase):
+    def test_jobs_short_on_operators_are_hidden_and_counted(self) -> None:
+        ctx = ctx_with({}, roster={"chars": {}})
+        shown, why = maa_action._manual_hide_gaps(
+            [job(1, "DS-1"), job(2, "DS-2", perfect=False, gaps=["缺人"]), job(3, "DS-8", perfect=False, problem="作业已下架")], ctx)
+        self.assertEqual(why, "")
+        self.assertEqual([j["id"] for j in shown], [1, 3])  # 别的原因不能打的照旧列出
+        self.assertIn("1 份作业练度不够", ctx["notes"][0])
+
+    def test_all_short_is_refused_with_the_gaps(self) -> None:
+        shown, why = maa_action._manual_hide_gaps([job(2, "DS-2", perfect=False, gaps=["蕾缪安 精英化2"])],
+                                                  ctx_with({}, roster={"chars": {}}))
+        self.assertEqual(shown, [])
+        self.assertIn("蕾缪安", why)
+
+    def test_no_roster_says_so(self) -> None:
+        _shown, why = maa_action._manual_hide_gaps([job(2, "DS-2", perfect=False)], ctx_with({}))
+        self.assertIn("练度数据", why)
+
+
+class ManualAreaTests(unittest.TestCase):
+    CODES = ["DS-1", "DS-2", "DS-EX-1", "DS-EX-2"]
+
+    def area_options(self, pending: dict, jobs: dict, sets: list) -> tuple[list, list]:
+        ctx = ctx_with(pending, self.CODES)
+        marked = {i: maa_action._manual_mark(j, ctx) for i, j in jobs.items()}
+        return maa_action._manual_area_options(sets, marked, ctx)
+
+    @staticmethod
+    def a_set(sid: int, ids: list) -> dict:
+        return {"id": sid, "name": f"集{sid}", "creator": "", "description": "", "copilot_ids": ids}
+
+    def test_cleared_areas_are_left_out_and_each_area_keeps_two_sets_that_finish_it(self) -> None:
         jobs = {
-            1: job(1, "DS-1"), 2: job(2, "DS-2"), 3: job(3, "DS-8"),
-            4: job(4, "DS-1"), 5: job(5, "DS-2", perfect=False, gaps=["缺人"]),
-            6: job(6, "1-7"),
+            1: job(1, "DS-1"), 2: job(2, "DS-2"),
+            11: job(11, "DS-EX-1", modes=("normal", "raid"), views=50),
+            12: job(12, "DS-EX-2", modes=("normal", "raid"), views=50),
+            21: job(21, "DS-EX-1", modes=("normal", "raid"), views=10),
+            22: job(22, "DS-EX-2", modes=("normal", "raid"), views=10),
+            31: job(31, "DS-EX-1", modes=("normal", "raid"), views=99),
+            32: job(32, "DS-EX-2", modes=("normal", "raid"), perfect=False, gaps=["缺人"], views=99),
+            41: job(41, "DS-EX-1", modes=("normal", "raid"), views=5),
+            42: job(42, "DS-EX-2", modes=("normal", "raid"), views=5),
         }
-        sets = [
-            {"id": 10, "name": "半套", "creator": "", "description": "", "copilot_ids": [4, 5]},
-            {"id": 11, "name": "整套", "creator": "", "description": "", "copilot_ids": [1, 2, 3, 99]},
-            {"id": 12, "name": "别的", "creator": "", "description": "", "copilot_ids": [6]},
-        ]
-        ranked = maa_copilot.rank_copilot_sets(sets, jobs, ["DS-1", "DS-2", "DS-8"], cleared={"DS-1"})
-        self.assertEqual([r["set"]["id"] for r in ranked], [11, 10])  # 不涉及本期活动的丢掉
-        self.assertEqual((ranked[0]["fresh"], ranked[0]["ready"]), (2, 3))
-        self.assertEqual((ranked[1]["fresh"], ranked[1]["ready"]), (0, 1))
-        self.assertNotIn("copilot_ids", ranked[0]["set"])
+        sets = [self.a_set(1, [1, 2, 11, 12]), self.a_set(2, [21, 22]), self.a_set(3, [31, 32]), self.a_set(4, [41, 42])]
+        pending = {"DS-1": [], "DS-2": [], "DS-EX-1": ["raid"], "DS-EX-2": ["normal", "raid"]}
+        options, areas = self.area_options(pending, jobs, sets)
+        self.assertEqual([a["key"] for a in areas], ["ex"])  # 普通全通：整个区不出
+        self.assertEqual([o["key"] for o in options], ["s1-ex", "s2-ex"])  # 集 3 有一关练度不够；集 4 热度低被截掉
+        self.assertEqual(areas[0]["options"], ["s1-ex", "s2-ex"])
+        self.assertEqual((areas[0]["todo"], areas[0]["total"]), (2, 2))
+        first = options[0]
+        self.assertEqual(first["area"], "ex")
+        self.assertEqual([j["stage"] for j in first["jobs"]], ["DS-EX-1", "DS-EX-2"])  # 只带本区的关
+        self.assertEqual([j["runs"] for j in first["jobs"]], [["raid"], ["normal", "raid"]])
+        self.assertEqual(first["selected"], [11, 12])
+
+    def test_sets_that_pick_the_same_jobs_count_once(self) -> None:
+        jobs = {1: job(1, "DS-1", views=9), 2: job(2, "DS-2", views=9), 3: job(3, "DS-1", views=1), 4: job(4, "DS-2", views=1)}
+        sets = [self.a_set(1, [1, 2, 3]), self.a_set(2, [1, 2]), self.a_set(3, [3, 4])]
+        options, _areas = self.area_options({"DS-1": ["normal"], "DS-2": ["normal"]}, jobs, sets)
+        self.assertEqual([o["key"] for o in options], ["s2-normal", "s3-normal"])  # 一样的作业留小集子
+
+    def test_cleared_stages_stay_listed_but_unticked(self) -> None:
+        jobs = {1: job(1, "DS-1"), 2: job(2, "DS-2")}
+        options, _areas = self.area_options({"DS-1": [], "DS-2": ["normal"]}, jobs, [self.a_set(1, [1, 2])])
+        self.assertEqual([j["cleared"] for j in options[0]["jobs"]], [True, False])
+        self.assertEqual(options[0]["selected"], [2])
+
+    def test_an_area_no_set_can_finish_is_still_reported_with_no_options(self) -> None:
+        jobs = {1: job(1, "DS-1")}
+        options, areas = self.area_options({"DS-1": ["normal"], "DS-2": ["normal"]}, jobs, [self.a_set(1, [1])])
+        self.assertEqual(options, [])
+        self.assertEqual([(a["key"], a["options"]) for a in areas], [("normal", [])])
 
 
 class ManualGateTests(unittest.TestCase):
@@ -176,7 +259,8 @@ class ManualFlowTests(unittest.TestCase):
         self.dispatched: list[str] = []
         self.ctx = {
             "activity_key": "SideStory「星星不愿入睡」|DS", "prefix": "DS", "index": INDEX, "roster": None,
-            "codes": ["DS-1", "DS-2", "DS-8"], "cleared": {"DS-1"}, "notes": [],
+            "codes": ["DS-1", "DS-2", "DS-8"], "pending": {"DS-1": [], "DS-2": ["normal", "raid"], "DS-8": ["normal"]},
+            "notes": [],
             "activity": {"id": "act56side", "name": "星星不愿入睡"},
         }
         items = {
@@ -224,15 +308,23 @@ class ManualFlowTests(unittest.TestCase):
 
     def test_start_runs_the_ticked_jobs_and_adds_raid_where_the_job_says_so(self) -> None:
         _, _, data = maa_action.copilot_manual_parse("s60038")
-        ok, message, result = maa_action.copilot_manual_start(data["token"], "s60038", "1", "2")
+        ok, message, result = maa_action.copilot_manual_start(data["token"], "s60038", "2")
         self.assertTrue(ok, message)
         self.assertEqual(self.dispatched, [result["token"]])
         state = json.loads((self.searches / f"{result['token']}.json").read_text(encoding="utf-8"))
         self.assertTrue(state["manual"])
         self.assertEqual(state["manual_kind"], "list")
         self.assertEqual([(e["stage"], e["mode"]) for e in state["entries"]],
-                         [("DS-1", "normal"), ("DS-2", "normal"), ("DS-2", "raid")])
+                         [("DS-2", "normal"), ("DS-2", "raid")])
+        self.assertEqual(state["targets"][0]["modes"], ["normal", "raid"])
         self.assertEqual({e["activity_key"] for e in state["entries"]}, {self.ctx["activity_key"]})
+
+    def test_a_cleared_stage_is_refused(self) -> None:
+        _, _, data = maa_action.copilot_manual_parse("s60038")
+        ok, message, _ = maa_action.copilot_manual_start(data["token"], "s60038", "1", "2")
+        self.assertFalse(ok)
+        self.assertIn("已经打完", message)
+        self.assertEqual(self.dispatched, [])
 
     def test_a_job_that_cannot_run_is_refused(self) -> None:
         _, _, data = maa_action.copilot_manual_parse("s60038")
@@ -344,9 +436,10 @@ class ManualApiArgsTests(unittest.TestCase):
         ok = {"token": "abcdefabcdef", "option": "s60038", "job_ids": [1, 2]}
         self.assertEqual(maa_api.manual_start_argv(ok),
                          ["copilot", "manual", "start", "abcdefabcdef", "s60038", "1", "2"])
-        self.assertEqual(maa_api.manual_start_argv({"token": "abcdefabcdef", "option": "singles"})[-1], "singles")
+        self.assertEqual(maa_api.manual_start_argv({"token": "abcdefabcdef", "option": "s60038-ex"})[-1], "s60038-ex")
         for bad in (
-            {**ok, "token": "../x"}, {**ok, "option": "s1;rm"}, {**ok, "job_ids": ["1"]},
+            {**ok, "token": "../x"}, {**ok, "option": "s1;rm"}, {**ok, "option": "singles"},
+            {**ok, "option": "s1-boss"}, {**ok, "job_ids": ["1"]},
             {**ok, "job_ids": [True]}, {**ok, "job_ids": [0]}, {**ok, "job_ids": list(range(1, 50))},
         ):
             self.assertIsNone(maa_api.manual_start_argv(bad), bad)

@@ -65,7 +65,7 @@ PREVIEW_ACTION_TIMEOUT = 60.0
 MANUAL_ACTION_TIMEOUT = 60.0
 MANUAL_MATCH_TIMEOUT = 90.0
 MANUAL_JOB_IDS_LIMIT = 40
-_MANUAL_OPTION_RE = re.compile(r"^(?:c\d{1,9}|s\d{1,9}|singles)$")
+_MANUAL_OPTION_RE = re.compile(r"^(?:c\d{1,9}|s\d{1,9}(?:-(?:normal|ex|s))?)$")
 
 SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")

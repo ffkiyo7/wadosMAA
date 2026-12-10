@@ -1895,7 +1895,9 @@ MANUAL_SCREENS = {
     "single": "关卡详情页（右下角有「开始行动」）",
     "list": "能看到这些关卡名的活动地图",
 }
-MANUAL_MATCH_OPTIONS = 8
+# 匹配本期作业按区出作业集：每区最多这么多组，区的顺序即 App 切换的顺序。
+MANUAL_AREAS = (("normal", "普通"), ("ex", "EX"), ("s", "S"))
+MANUAL_AREA_OPTIONS = 2
 
 
 def _upcoming_unskipped(config: Config, minutes: int, at: datetime) -> PlanPhase | None:
@@ -1959,8 +1961,9 @@ def _manual_roster() -> tuple[dict[str, Any] | None, str]:
 
 
 def _manual_context(config: Config) -> dict[str, Any]:
-    """当期活动、本机关卡索引、本期已通关的关（账本或森空岛整区通关）。"""
-    from maa_plan_card import current_activity_key, gamedata_activity
+    """当期活动、本机关卡索引、本期每关还差哪几场（`pending`，和抄作业一览同一把尺子）。"""
+    import maa_gamedata
+    from maa_plan_card import current_activity_key, gamedata_activity, stage_pending
 
     activity_key = current_activity_key(config)
     prefix = maa_copilot._activity_prefix(activity_key)
@@ -1970,36 +1973,60 @@ def _manual_context(config: Config) -> dict[str, Any]:
     if not isinstance(ledger, dict) or ledger.get("activity_key") != activity_key:
         ledger = None
     codes = maa_copilot.activity_stage_codes(index, prefix)
-    cleared = {
-        code for code in codes
-        if (resolved := maa_copilot.resolve_copilot_stage(code, index)) is not None
-        and not maa_copilot.ledger_pending_modes(ledger, roster, code, resolved[0], ["normal"])
+    ruler = {"index": index, "layout": maa_gamedata.load_layout(), "prefix": prefix, "config": config,
+             "ledger": ledger, "roster": roster, "skland_done": {}}
+    pending = {
+        code: stage_pending(code, resolved[0], ruler)[1]
+        for code in codes if (resolved := maa_copilot.resolve_copilot_stage(code, index)) is not None
     }
     return {
         "activity_key": activity_key, "prefix": prefix, "index": index, "roster": roster,
-        "codes": codes, "cleared": cleared, "notes": [note] if note else [],
+        "codes": codes, "pending": pending, "notes": [note] if note else [],
         "activity": gamedata_activity(),
     }
 
 
+def _manual_mark(job: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    """给作业标上 `runs`（这次要打的难度）和 `cleared`（这关本期已经打完）。
+
+    本期活动关：只打这份作业适配、而这关还差的难度；普通已通、突袭没打的关只剩突袭那一场。
+    不是本期活动的关不知道通没通，照作业适配的难度打。
+    """
+    left = ctx["pending"].get(job["stage"])
+    if left is None:
+        job["runs"], job["cleared"] = list(job["modes"]), False
+        return job
+    job["runs"] = [mode for mode in job["modes"] if mode in left]
+    job["cleared"] = not left
+    if not job["cleared"] and not job["runs"] and not job["problem"]:
+        job["problem"] = "这份作业不适配这关还没打的突袭难度"
+    return job
+
+
+def _manual_runnable(job: dict[str, Any]) -> bool:
+    """能勾：练度完全满足、能打、这关还有没打的难度。"""
+    return job["perfect"] and not job["problem"] and not job["cleared"] and bool(job["runs"])
+
+
 def _manual_option(
     kind: str, key: str, title: str, jobs: list[dict[str, Any]], ctx: dict[str, Any],
-    set_summary: dict[str, Any] | None = None,
+    set_summary: dict[str, Any] | None = None, area: str | None = None,
 ) -> dict[str, Any]:
-    """一个可选项：单份作业或一张作业表。默认勾上练度完全满足、本期还没通的关（每关一份）。"""
+    """一个可选项：单份作业或一张作业表。默认勾上能勾的关（每关一份）。"""
     seen: set[str] = set()
     selected: list[int] = []
     for job in jobs:
-        job["cleared"] = job["stage"] in ctx["cleared"]
-        usable = not job["problem"] and (kind == "single" or (job["perfect"] and not job["cleared"]))
-        if usable and job["stage"] not in seen:
+        _manual_mark(job, ctx)
+        if _manual_runnable(job) and job["stage"] not in seen:
             seen.add(job["stage"])
             selected.append(job["id"])
-    return {"key": key, "kind": kind, "title": title, "set": set_summary,
+    return {"key": key, "kind": kind, "title": title, "set": set_summary, "area": area,
             "screen": MANUAL_SCREENS[kind], "jobs": jobs, "selected": selected}
 
 
-def _manual_save(ctx: dict[str, Any], options: list[dict[str, Any]]) -> dict[str, Any]:
+def _manual_save(
+    ctx: dict[str, Any], options: list[dict[str, Any]], areas: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """把选项存成一次预览（30 分钟有效），返回给 App 的那份（不带作业原文）。"""
     now = now_beijing()
     token = _new_search_token()
@@ -2016,8 +2043,26 @@ def _manual_save(ctx: dict[str, Any], options: list[dict[str, Any]]) -> dict[str
         {**option, "jobs": [{k: v for k, v in job.items() if k != "candidate"} for job in option["jobs"]]}
         for option in options
     ]
-    return {"token": token, "expires_at": state["expires_at"], "options": shown,
+    return {"token": token, "expires_at": state["expires_at"], "options": shown, "areas": areas or [],
             "notes": ctx["notes"], "blocker": manual_dispatch_blocker(load_config(), now)}
+
+
+def _manual_hide_gaps(jobs: list[dict[str, Any]], ctx: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """练度不够的作业不展示：`(留下的作业, 全被藏掉时的拒绝原因)`；藏了几份写进 notes。
+
+    能不能打的别的原因（关卡不认识、已下架……）照旧列出来标明，只有练度这一条直接藏。
+    """
+    shown = [job for job in jobs if job["perfect"] or job["problem"]]
+    hidden = [job for job in jobs if not (job["perfect"] or job["problem"])]
+    if not hidden:
+        return shown, ""
+    if ctx["roster"] is None:
+        return [], "还没有练度数据（森空岛没连上过），判断不了作业能不能打。"
+    if not shown:
+        gaps = "；".join(dict.fromkeys(g for job in hidden for g in job["gaps"] + job["soft_gaps"]))
+        return [], f"练度不够：{gaps[:200]}" if gaps else "练度不够，打不了这份作业。"
+    ctx["notes"].append(f"有 {len(hidden)} 份作业练度不够，没有列出来。")
+    return shown, ""
 
 
 def copilot_manual_parse(code: str) -> tuple[bool, str, dict[str, Any]]:
@@ -2043,6 +2088,9 @@ def copilot_manual_parse(code: str) -> tuple[bool, str, dict[str, Any]]:
         ctx["notes"].append(f"作业集里有 {len(summary['copilot_ids']) - len(jobs)} 份作业已下架。")
     if not jobs:
         return refuse("fetch_failed", "作业集里的作业都取不到了。", {})
+    jobs, why = _manual_hide_gaps(jobs, ctx)
+    if why:
+        return refuse("not_perfect", why, {})
     if summary is None:
         option = _manual_option("single", f"c{ident}", jobs[0]["title"], jobs, ctx)
     else:
@@ -2053,63 +2101,96 @@ def copilot_manual_parse(code: str) -> tuple[bool, str, dict[str, Any]]:
     return done("manual_parsed", head, data)
 
 
-def _manual_singles(config: Config, ctx: dict[str, Any]) -> list[dict[str, Any]]:
-    """没有合适的作业集时，本期每个还没通的关挑一份练度完全满足、最热的单份作业。"""
-    act_id = str((ctx["activity"] or {}).get("id") or "")
-    if not act_id:
-        return []
+def _manual_set_for_area(
+    summary: dict[str, Any], jobs: dict[int, dict[str, Any]], codes: list[str], todo: list[str],
+) -> tuple[int, list[dict[str, Any]]] | None:
+    """作业集在一个区里的样子：`(热度, 每关一份作业)`；这个区还没打完的关有一关挑不出能打的作业就是 None。
+
+    只留练度完全满足、能打的作业；同一关有几份时挑能打的难度多、再看热度的那份。
+    """
     best: dict[str, dict[str, Any]] = {}
-    for item in maa_copilot.fetch_activity_copilots(act_id):
-        job = maa_copilot.manual_job(item, ctx["index"], ctx["roster"], config)
-        if job["stage"] not in ctx["codes"] or job["stage"] in ctx["cleared"]:
+    for cid in summary["copilot_ids"]:
+        job = jobs.get(cid)
+        if job is None or job["stage"] not in codes or not job["perfect"] or job["problem"]:
             continue
-        if job["perfect"] and not job["problem"] and job["views"] > best.get(job["stage"], {}).get("views", -1):
+        rival = best.get(job["stage"])
+        if rival is None or (len(job["runs"]), job["views"]) > (len(rival["runs"]), rival["views"]):
             best[job["stage"]] = job
-    return [best[code] for code in ctx["codes"] if code in best]
+    if not all(code in best and best[code]["runs"] for code in todo):
+        return None
+    return sum(best[code]["views"] for code in todo), [best[code] for code in codes if code in best]
 
 
-def _manual_add_singles(config: Config, ctx: dict[str, Any], options: list[dict[str, Any]]) -> None:
-    """作业集一组都勾不上时，在最前面补一组「按关挑的单份作业」。网络失败抛 RuntimeError。"""
-    if any(option["selected"] for option in options):
-        return
-    singles = _manual_singles(config, ctx)
-    if singles:
-        options.insert(0, _manual_option("list", "singles", "按关挑的单份作业", singles, ctx))
+def _manual_distinct(fits: list[tuple[Any, dict[str, Any]]]) -> list[tuple[Any, dict[str, Any]]]:
+    """两组在这个区挑出来的作业一模一样（大合集套了别人的分区集）就只算一个候选，留排在前面的。"""
+    seen: set[tuple[int, ...]] = set()
+    distinct = []
+    for found, summary in fits:
+        ids = tuple(job["id"] for job in found[1])
+        if ids not in seen:
+            seen.add(ids)
+            distinct.append((found, summary))
+    return distinct
+
+
+def _manual_area_options(
+    sets: list[dict[str, Any]], jobs: dict[int, dict[str, Any]], ctx: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按区出候选：`(选项, 区)`。打完的区不出；每区留能打完这区剩下所有关、热度最高的几组。"""
+    options: list[dict[str, Any]] = []
+    areas: list[dict[str, Any]] = []
+    for area, title in MANUAL_AREAS:
+        codes = [code for code in ctx["codes"] if maa_copilot.stage_category(code) == area and code in ctx["pending"]]
+        todo = [code for code in codes if ctx["pending"][code]]
+        if not todo:
+            continue
+        fits = [(found, summary) for summary in sets
+                if (found := _manual_set_for_area(summary, jobs, codes, todo)) is not None]
+        # 热度高的在前；一样热时专门打这个区的小集子在前。
+        fits.sort(key=lambda pair: (pair[0][0], -len(pair[1]["copilot_ids"])), reverse=True)
+        distinct = _manual_distinct(fits)
+        picked = [
+            _manual_option("list", f"s{summary['id']}-{area}", summary["name"], [dict(j) for j in found[1]], ctx,
+                           {k: v for k, v in summary.items() if k != "copilot_ids"}, area)
+            for found, summary in distinct[:MANUAL_AREA_OPTIONS]
+        ]
+        options.extend(picked)
+        areas.append({"key": area, "title": title, "todo": len(todo), "total": len(codes),
+                      "options": [option["key"] for option in picked]})
+    return options, areas
 
 
 def copilot_manual_match() -> tuple[bool, str, dict[str, Any]]:
-    """`copilot manual match`：按活动名搜作业集，按「能打几关」排好；都不合适就按关挑单份作业。"""
+    """`copilot manual match`：按活动名搜作业集，按区（普通 / EX / S）各挑几组能打完这区剩下关的。"""
     config = load_config()
     ctx = _manual_context(config)
     activity = ctx["activity"]
     if activity is None or not ctx["prefix"]:
         return refuse("no_activity", "现在没有活动，没有可以匹配的作业。可以直接粘贴作业代码。", {})
+    if not any(ctx["pending"].values()):
+        return refuse("all_cleared", "本期活动的关都打完了。", {})
     try:
         sets = maa_copilot.search_copilot_sets(str(activity.get("name") or ""))
         items = maa_copilot.fetch_copilots_by_ids(i for s in sets for i in s["copilot_ids"])
-        jobs = {i: maa_copilot.manual_job(item, ctx["index"], ctx["roster"], config) for i, item in items.items()}
-        ranked = [r for r in maa_copilot.rank_copilot_sets(sets, jobs, ctx["codes"], ctx["cleared"]) if r["ready"]]
-        options = [
-            _manual_option("list", f"s{r['set']['id']}", r["set"]["name"], r["jobs"], ctx, r["set"])
-            for r in ranked[:MANUAL_MATCH_OPTIONS]
-        ]
-        _manual_add_singles(config, ctx, options)
     except RuntimeError as exc:
         return refuse("fetch_failed", "现在连不上作业站，稍后再试。", {}, detail=str(exc))
+    jobs = {i: _manual_mark(maa_copilot.manual_job(item, ctx["index"], ctx["roster"], config), ctx)
+            for i, item in items.items()}
+    options, areas = _manual_area_options(sets, jobs, ctx)
     if not options:
-        return refuse("no_match", "还没有找到练度够用的作业，过几个小时作业多了再试，或者粘贴作业代码。", {})
-    data = _manual_save(ctx, options)
-    return done("manual_matched", f"找到 {len(options)} 组可用的作业。", data)
+        return refuse("no_match", "还没有找到练度够用的作业集，过几个小时作业多了再试，或者粘贴作业代码。", {})
+    data = _manual_save(ctx, options, areas)
+    return done("manual_matched", f"找到 {len(options)} 组作业集。", data)
 
 
 def _manual_entries(option: dict[str, Any], jobs: list[dict[str, Any]], activity_key: str, prefix: str) -> list[dict[str, Any]]:
-    """要打的条目。作业集按作业顺序，标了突袭的在普通之后加一条突袭；单份作业只打详情页当前的难度。"""
+    """要打的条目。作业集按作业顺序，打这关还差的难度（普通在前、突袭在后）；单份作业只打详情页当前的难度。"""
     entries: list[dict[str, Any]] = []
     for job in jobs:
         if option["kind"] == "single":
             modes = ["raid"] if job["modes"] == ["raid"] else ["normal"]
         else:
-            modes = list(job["modes"])
+            modes = list(job.get("runs", job["modes"]))
         in_activity = bool(prefix) and str(job["stage"]).startswith(f"{prefix}-")
         for mode in modes:
             entries.append({
@@ -2141,6 +2222,17 @@ def _manual_wanted(option: dict[str, Any], chosen: tuple[str, ...]) -> list[int]
     return list(dict.fromkeys(int(c) for c in chosen))
 
 
+def _manual_job_refusal(job: dict[str, Any]) -> str:
+    """勾上的这份作业为什么不能开打；能打返回空串。练度不够、本期打完的关和 App 一样不让勾。"""
+    if job["problem"]:
+        return f"{job['stage'] or job['id']} 不能打：{job['problem']}"
+    if not job["perfect"]:
+        return f"{job['stage']} 不能打：练度不够。"
+    if job.get("cleared"):
+        return f"{job['stage']} 本期已经打完了。"
+    return ""
+
+
 def _manual_pick(option: dict[str, Any], chosen: tuple[str, ...]) -> tuple[list[dict[str, Any]], str]:
     """按勾选挑作业；不合规返回 `([], 原因)`。"""
     wanted = _manual_wanted(option, chosen)
@@ -2150,9 +2242,9 @@ def _manual_pick(option: dict[str, Any], chosen: tuple[str, ...]) -> tuple[list[
     jobs = [by_id[i] for i in wanted if i in by_id]
     if not jobs or len(jobs) != len(wanted):
         return [], "没有勾选要打的作业。"
-    bad = next((job for job in jobs if job["problem"]), None)
-    if bad is not None:
-        return [], f"{bad['stage'] or bad['id']} 不能打：{bad['problem']}"
+    why = next((reason for job in jobs if (reason := _manual_job_refusal(job))), "")
+    if why:
+        return [], why
     if option["kind"] == "single" and len(jobs) != 1:
         return [], "单份作业一次只打一份。"
     return jobs, ""
@@ -2191,7 +2283,8 @@ def copilot_manual_start(token: str, key: str, *chosen: str) -> tuple[bool, str,
     state = {
         "token": search, "status": "queued", "manual": True, "manual_kind": option["kind"],
         "screen": option["screen"], "stage": entries[0]["stage"], "entries": entries,
-        "targets": [{"stage": j["stage"], "stage_id": j["stage_id"], "modes": j["modes"]} for j in jobs],
+        "targets": [{"stage": j["stage"], "stage_id": j["stage_id"],
+                     "modes": [e["mode"] for e in entries if e["stage"] == j["stage"]]} for j in jobs],
         "created_at": now.isoformat(), "expires_at": (now + maa_copilot.SEARCH_TTL).isoformat(),
         "execution_requested_at": now.isoformat(), "source": action_source(), "activity_key": "",
     }

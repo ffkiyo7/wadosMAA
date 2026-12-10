@@ -157,8 +157,8 @@ maa_daily.py ── flock ── 探游戏进程 ── 快照 runs/<run_id>.jso
 
 ## 5.8 链路四之二：手动抄作业（`copilot manual *`）
 直接认作业代码（`prts://s123` / `s123` 作业集，`prts://123` / `123` 单份），不依赖上游 `Stages/<前缀>.json` 导航（#83/#84）：
-- `parse <代码>` / `match`（90s 上限，按「能打的未通关数 → 缺口少 → 热度」排最多 8 组）将预览写入 `copilot/previews/<token>.json`（30 分钟）。
-- `start <token> <选项> [作业 id…]` 过 `manual_dispatch_blocker()`（要求游戏已在运行、无锁冲突）后派 `run-batch`。
+- `parse <代码>` / `match`（90s 上限）将预览写入 `copilot/previews/<token>.json`（30 分钟）。练度不够的作业不下发；每关还差哪几场和抄作业一览同一把尺子（`maa_plan_card.stage_pending()`），作业只打 `runs`（作业适配 ∩ 还差的难度），本期打完的关列出但不能勾。`match` 只出作业集，按普通 / EX / S 分区（`areas`），每区最多 2 组能打完该区剩下所有关的（按热度，挑出的作业相同的只算一组），打完的区不出。
+- `start <token> <选项> [作业 id…]` 再拒一遍练度不够 / 本期已打完的作业，过 `manual_dispatch_blocker()`（要求游戏已在运行、无锁冲突）后派 `run-batch`。
 - `_manual_run_locked()` 不启动也不关游戏，只 `settle_game_window()`：单份核对 `CopilotNavigationReady` + OCR 关卡名后直打（`navigate=False`）；作业集 OCR 当前页只打可见关，交 `copilot_list` 一次打完，按每条 `activity_key` 记账。
 
 ## 6. 状态模型

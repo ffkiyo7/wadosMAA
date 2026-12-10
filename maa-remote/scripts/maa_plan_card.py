@@ -1071,12 +1071,31 @@ def _pending_status(
     return ("locked", f"🔒 {locked[:80]}") if locked else ("todo", "🕐 待抄")
 
 
-def _stage_row(stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
-    """抄作业一览的一行（`copilot_card_stages()` 逐关调）。`ctx` 是那一次读好的本地状态。"""
+def stage_pending(stage: str, stage_id: str, ctx: dict[str, Any]) -> tuple[tuple[str, ...], list[str], bool | None]:
+    """一关 `(要打的模式, 还差的模式, 有没有突袭)`：抄作业一览和手动匹配用同一把尺子。
+
+    `ctx` 要 `index / layout / prefix / config / ledger / roster / skland_done`（后者是按活动缓存的空字典）。
+    """
     import maa_clearing
     import maa_gamedata
 
-    ledger, roster, skland_done = ctx["ledger"], ctx["roster"], ctx["skland_done"]
+    has_raid = maa_copilot.stage_has_raid(stage_id, ctx["index"], ctx["layout"])
+    modes = maa_clearing.required_modes(stage, ctx["prefix"], ctx["config"], has_raid=has_raid)
+    pending = maa_copilot.ledger_pending_modes(ctx["ledger"], ctx["roster"], stage, stage_id, modes)
+    # 和 watcher 同一把尺子（`collect_targets()`）：森空岛区域进度能精确到
+    # 「链上前 N 关」时，手打过的关普通难度算过了。森空岛不分突袭，突袭仍看记账。
+    act_id = maa_gamedata.act_id_of(stage_id)
+    skland_done = ctx["skland_done"]
+    if act_id not in skland_done:
+        skland_done[act_id] = maa_gamedata.skland_cleared(ctx["layout"], ctx["roster"], act_id)
+    if stage_id in skland_done[act_id]:
+        pending = [mode for mode in pending if mode != "normal"]
+    return modes, pending, has_raid
+
+
+def _stage_row(stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
+    """抄作业一览的一行（`copilot_card_stages()` 逐关调）。`ctx` 是那一次读好的本地状态。"""
+    ledger = ctx["ledger"]
     resolved = maa_copilot.resolve_copilot_stage(stage, ctx["index"])
     supported, detail = ctx["nav_of"](stage)
     marked = False
@@ -1088,16 +1107,7 @@ def _stage_row(stage: str, ctx: dict[str, Any]) -> dict[str, Any]:
         # 与其发一个点了必失败的选项，不如在一览里说清楚。
         status, text = "not_indexed", "⛔ 不在本地关卡索引里"
     else:
-        has_raid = maa_copilot.stage_has_raid(resolved[0], ctx["index"], ctx["layout"])
-        modes = maa_clearing.required_modes(stage, ctx["prefix"], ctx["config"], has_raid=has_raid)
-        pending = maa_copilot.ledger_pending_modes(ledger, roster, stage, resolved[0], modes)
-        # 和 watcher 同一把尺子（`collect_targets()`）：森空岛区域进度能精确到
-        # 「链上前 N 关」时，手打过的关普通难度算过了。森空岛不分突袭，突袭仍看记账。
-        act_id = maa_gamedata.act_id_of(resolved[0])
-        if act_id not in skland_done:
-            skland_done[act_id] = maa_gamedata.skland_cleared(ctx["layout"], roster, act_id)
-        if resolved[0] in skland_done[act_id]:
-            pending = [mode for mode in pending if mode != "normal"]
+        modes, pending, has_raid = stage_pending(stage, resolved[0], ctx)
         entry = (ledger.get("stages") or {}).get(stage)
         marked = isinstance(entry, dict) and any(entry.get(mode) for mode in ("normal", "raid"))
         status, text = _pending_status(stage, resolved[0], modes, pending, ctx, has_raid=has_raid)
