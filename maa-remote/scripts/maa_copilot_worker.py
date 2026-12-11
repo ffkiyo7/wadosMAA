@@ -1896,8 +1896,9 @@ def _manual_list(
         return bad
     first = items[0][0]
     book.progress.start_stage(str(first.get("stage") or ""), str(first.get("mode") or "normal"))
-    outcomes = _run_copilot_list(config, env, book.log_path, items, progress=book.progress)
-    for (entry, _path), (verdict, detail) in zip(items, outcomes):
+    early = _EarlyWins(items, lambda entry: book.record(entry, "won", ""))
+    outcomes = _run_copilot_list(config, env, book.log_path, items, progress=book.progress, on_won=early)
+    for (entry, _path), (verdict, detail) in early.rest(outcomes):
         if verdict == "skipped":
             book.skip(entry, detail)
         else:
@@ -2337,6 +2338,27 @@ def _prepare_list_file(candidate: dict[str, Any], stage_id: str, target: Path) -
     return ""
 
 
+class _EarlyWins:
+    """多作业表边打边记账：MaaCore 三星通过才放行下一份，所以第 k 份一开始，前 k−1 份就能记成通过。
+
+    以前整张表跑完才一起记账，App 的关卡网格要等整区打完才补上白标（2026-12-11）。
+    `record(entry)` 记一份通过；收尾时用 `rest()` 只处理还没记过的那些。
+    """
+
+    def __init__(self, items: list[tuple[dict[str, Any], Path]], record: Callable[[dict[str, Any]], None]) -> None:
+        self.items, self.record, self.done = items, record, 0
+
+    def __call__(self, proven: int) -> None:
+        while self.done < min(proven, len(self.items)):
+            self.record(self.items[self.done][0])
+            self.done += 1
+
+    def rest(
+        self, outcomes: list[tuple[str, str]]
+    ) -> list[tuple[tuple[dict[str, Any], Path], tuple[str, str]]]:
+        return list(zip(self.items, outcomes))[self.done:]
+
+
 def _run_copilot_list(
     config: Config,
     env: dict[str, str],
@@ -2344,8 +2366,12 @@ def _run_copilot_list(
     items: list[tuple[dict[str, Any], Path]],
     *,
     progress: CopilotProgressFile | None = None,
+    on_won: Callable[[int], None] | None = None,
 ) -> list[tuple[str, str]]:
-    """一张多作业列表：返回每项的 `(结论, 明细)`，与 `items` 一一对应。"""
+    """一张多作业列表：返回每项的 `(结论, 明细)`，与 `items` 一一对应。
+
+    `on_won(n)`：跑的过程中已经能确定前 n 份通关时回调（见 `_EarlyWins`）。
+    """
     maa_bin = str(config.get("maa_bin", "/opt/homebrew/bin/maa"))
     lines = [
         "  { filename = %s, stage_name = %s, is_raid = %s },"
@@ -2359,11 +2385,16 @@ def _run_copilot_list(
     body = LIST_TOML_TEMPLATE.format(items="\n".join(lines))
     per_item = max(300, int(config.get("copilot_list_item_timeout", LIST_ITEM_TIMEOUT)))
     item_entries = [entry for entry, _p in items]
-    on_marks = (
-        (lambda marks: progress.advance_list_stage(item_entries, marks - 1))
-        if progress is not None
-        else None
-    )
+    files = [str(path) for _e, path in items]
+    offset = 0
+
+    def on_marks(marks: int) -> None:
+        # 先记账再写进度：App 看到进度变化去重拉网格时，账本里已经有这几关。
+        if on_won is not None:
+            on_won(maa_clearing.list_items_proven_won(files, _log_since(log_path, offset)))
+        if progress is not None:
+            progress.advance_list_stage(item_entries, marks - 1)
+
     with _isolated_config(
         env, {"copilot-list.toml": body}, no_battle=False, config=config
     ) as list_env:
@@ -2379,11 +2410,11 @@ def _run_copilot_list(
                 handle, log_path, list_env,
                 timeout=per_item * len(items) + 300,
                 stall=(maa_clearing.LIST_ITEM_EVENT, per_item),
-                on_marks=on_marks,
+                on_marks=on_marks if progress is not None or on_won is not None else None,
                 game_watch=maa_playcover.GameExitWatch(config),
             )
     output = _log_since(log_path, offset)
-    return maa_clearing.list_outcomes([str(path) for _e, path in items], output, return_code)
+    return maa_clearing.list_outcomes(files, output, return_code)
 
 
 def _run_activity_round(
@@ -2525,12 +2556,11 @@ def _run_activity_round(
                 stop_reason = detail
             else:
                 batch_started_at = now_beijing().isoformat()
-                if progress is not None and items:
+                if progress is not None:
                     first = items[0][0]
                     progress.start_stage(str(first.get("stage") or ""), str(first.get("mode") or "normal"))
-                    outcomes = _run_copilot_list(config, env, log_path, items, progress=progress)
-                else:
-                    outcomes = _run_copilot_list(config, env, log_path, items)
+                early = _EarlyWins(items, lambda entry: record(entry, "won", "", fallback_started_at=batch_started_at))
+                outcomes = _run_copilot_list(config, env, log_path, items, progress=progress, on_won=early)
                 navigator.zone = None
                 settled, settle_note = settle_after_battle(
                     config, str(items[-1][0].get("stage") or ""), env, log_path
@@ -2540,7 +2570,7 @@ def _run_activity_round(
                     # 表里前面几关的结算 MAA 已经走完了，只有最后一关的战后剧情归收尾管：
                     # 收尾失败时它没解锁代理指挥，同逐关路径一样不记通关。
                     outcomes[-1] = ("failed", UNSETTLED_NOTICE)
-                for (entry, _path), (verdict, detail) in zip(items, outcomes):
+                for (entry, _path), (verdict, detail) in early.rest(outcomes):
                     if verdict == "skipped":
                         skip(entry, detail)
                         continue

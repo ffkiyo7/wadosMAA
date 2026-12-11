@@ -1895,7 +1895,7 @@ class CopilotListRoundTests(unittest.TestCase):
     """`_run_activity_round()`：按段执行、逐关记账、导航失败停整轮。"""
 
     def _run(self, entries, *, outcomes=None, tasks_ok=True, prep_problem="",
-             settle=(True, "")):
+             settle=(True, ""), early_won=0):
         import maa_copilot_worker as worker
 
         ledger = maa_copilot.new_ledger(SR_KEY)
@@ -1907,8 +1907,11 @@ class CopilotListRoundTests(unittest.TestCase):
                          f"story:{overlay['CopilotStoryClick']['text'][0]}")
             return tasks_ok, "" if tasks_ok else "认不出关卡"
 
-        def run_list(_config, _env, _log, items):
+        def run_list(_config, _env, _log, items, **kw):
             calls.append("list:" + ",".join(e["stage"] for e, _p in items))
+            if early_won and kw.get("on_won") is not None:
+                kw["on_won"](early_won)
+                calls.append(f"recorded:{len(results)}")
             return outcomes or [("won", "")] * len(items)
 
         with tempfile.TemporaryDirectory() as raw, \
@@ -1939,6 +1942,13 @@ class CopilotListRoundTests(unittest.TestCase):
         self.assertEqual(result.stop, "")
         self.assertEqual(result.calls, ["copilot-map", "story:SR-ST-1", "list:SR-1,SR-2"])
         self.assertTrue(result.ledger["stages"]["SR-1"]["normal"])
+        self.assertTrue(result.ledger["stages"]["SR-2"]["normal"])
+
+    def test_items_left_behind_are_recorded_while_the_list_still_runs(self) -> None:
+        result = self._run([self._sr("SR-1"), self._sr("SR-2")], early_won=1)
+        self.assertIn("recorded:1", result.calls)
+        self.assertEqual([(r["stage"], r["outcome"]) for r in result.results],
+                         [("SR-1", "won"), ("SR-2", "won")])
         self.assertTrue(result.ledger["stages"]["SR-2"]["normal"])
 
     def test_a_failed_item_stops_and_later_items_are_not_recorded(self) -> None:
