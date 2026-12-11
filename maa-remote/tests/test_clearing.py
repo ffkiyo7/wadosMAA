@@ -584,6 +584,14 @@ class CopilotListOutcomeTests(unittest.TestCase):
         verdicts = {v for v, _d in maa_clearing.list_outcomes(self.FILES, output, 0)}
         self.assertEqual(verdicts, {"unknown"})
 
+    def test_mid_run_wins_count_only_items_already_left_behind(self) -> None:
+        proven = maa_clearing.list_items_proven_won
+        self.assertEqual(proven(self.FILES, ""), 0)
+        self.assertEqual(proven(self.FILES, _list_event(self.FILES[0])), 0)
+        two = _list_event(self.FILES[0]) + _list_event(self.FILES[1])
+        self.assertEqual(proven(self.FILES, two), 1)
+        self.assertEqual(proven(self.FILES, _list_event(self.FILES[1])), 0)
+
 
 class CopilotZoneEntryTests(unittest.TestCase):
     # 2026-10-19 真机 OCR：「我们的伊比利亚」被认成「伊比和亚」，普通区域名也在同一屏。

@@ -443,6 +443,19 @@ def list_started_files(output: str) -> list[str]:
     return started
 
 
+def list_items_proven_won(files: list[str], output: str) -> int:
+    """列表跑到一半时已能确定通关的份数：第 k 份开始了 → 前 k−1 份都三星通过。
+
+    和 `list_outcomes()` 同一条依据，只是不等整张表跑完：用来边打边记账，App 的
+    关卡网格才能按游戏里的顺序（本关普通 → 本关突袭 → 下一关）亮标。
+    开始事件和文件对不上就一份都不认（返回 0），交给收尾时的 `list_outcomes()`。
+    """
+    started = list_started_files(output)
+    if not started or started != files[: len(started)]:
+        return 0
+    return len(started) - 1
+
+
 def list_outcomes(
     files: list[str], output: str, return_code: int
 ) -> list[tuple[str, str]]:

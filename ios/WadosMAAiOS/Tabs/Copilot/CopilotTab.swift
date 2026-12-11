@@ -116,6 +116,11 @@ struct CopilotTab: View {
             }
             await loadMatch(refresh: false)
         }
+        .onChange(of: store.activeRun?.progress?.copilot?.done) { old, new in
+            // 抄作业每推进一份就重拉一次网格：后端已边打边记账，标识按游戏里的顺序亮起。
+            guard let new, new != old, activity != nil, store.selectedTab == .copilot else { return }
+            Task { await loadMatch(refresh: false) }
+        }
         .onChange(of: store.activeRun == nil) { wasIdle, isNowIdle in
             // 抄作业刚跑完时轻刷一次（命中后端缓存但重算最新通关态）。
             if !wasIdle, isNowIdle, activity != nil, store.selectedTab == .copilot {
