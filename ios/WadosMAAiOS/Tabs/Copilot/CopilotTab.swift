@@ -341,7 +341,7 @@ struct CopilotTab: View {
         let foreground: Color =
             if isSelected { Palette.accent }
             else if stage.lastFailed { Palette.orange }
-            else if stage.isFullCleared { Palette.secondary }
+            else if stage.isCleared { Palette.secondary }
             else { Color.primary }
         let shortCode = CopilotFormat.shortStageCode(stage.stage)
 
@@ -375,6 +375,7 @@ struct CopilotTab: View {
     private func stageAccessibilityLabel(_ shortCode: String, _ stage: CopilotManualAreaStage) -> String {
         let state =
             if stage.isFullCleared { "已全通" }
+            else if stage.isCleared { "已通" }
             else if stage.isNormalCleared { "普通已通，突袭待补" }
             else { "未通" }
         return stage.lastFailed ? "\(shortCode)，\(state)，上次失败" : "\(shortCode)，\(state)"

@@ -290,6 +290,17 @@ import Testing
         #expect(job.allGaps == ["某干员 精二"])
     }
 
+    @Test func noRaidStageClearedIsRedAndDone() throws {
+        // SideStory 普通数字关没有突袭：普通打完就是红标、算这关打完（2026-12-11）。
+        let json = #"""
+            [{"stage":"DS-1","clear_state":"normal","last_failed":false,"pending":[],"raid":false},
+             {"stage":"DS-EX-1","clear_state":"normal","last_failed":false,"pending":["raid"],"raid":true}]
+            """#
+        let stages = try JSONDecoder().decode([CopilotManualAreaStage].self, from: Data(json.utf8))
+        #expect(stages[0].isNormalCleared && !stages[0].hasRaid && stages[0].isCleared)
+        #expect(stages[1].isNormalCleared && stages[1].hasRaid && !stages[1].isCleared)
+    }
+
     @Test func decodesManualMatchAreasAndStagePreview() throws {
         let matchJSON = #"""
             {"token":"0123456789ab","expires_at":"2026-12-10T12:30:00+08:00","cached_at":"2026-12-10T12:00:00+08:00",
@@ -315,6 +326,8 @@ import Testing
         #expect(area.stages[0].isFullCleared)
         #expect(area.stages[1].isNormalCleared)
         #expect(area.stages[2].lastFailed)
+        // 旧后端不给 `raid`：按有突袭算，「普通已通」不算打完。
+        #expect(area.stages[1].hasRaid && !area.stages[1].isCleared)
         let option = try #require(preview.options.first)
         #expect(option.area == "ex" && option.runsCount == 3)
         let op = try #require(option.jobs.first?.operatorList.first)

@@ -1984,13 +1984,16 @@ def _manual_context(config: Config, refresh: bool = True) -> dict[str, Any]:
     codes = maa_copilot.activity_stage_codes(index, prefix)
     ruler = {"index": index, "layout": maa_gamedata.load_layout(), "prefix": prefix, "config": config,
              "ledger": ledger, "roster": roster, "skland_done": {}}
-    pending = {
-        code: stage_pending(code, resolved[0], ruler)[1]
+    rulings = {
+        code: stage_pending(code, resolved[0], ruler)
         for code in codes if (resolved := maa_copilot.resolve_copilot_stage(code, index)) is not None
     }
+    pending = {code: ruling[1] for code, ruling in rulings.items()}
+    # 每关要打哪些模式：网格据此区分「无突袭的关已通」（红）和「普通、突袭都通」（白）。
+    modes = {code: list(ruling[0]) for code, ruling in rulings.items()}
     return {
         "activity_key": activity_key, "prefix": prefix, "index": index, "roster": roster,
-        "codes": codes, "pending": pending, "notes": [note] if note else [],
+        "codes": codes, "pending": pending, "modes": modes, "notes": [note] if note else [],
         "activity": gamedata_activity(), "ledger": ledger,
     }
 
@@ -2161,20 +2164,31 @@ def _manual_area_picks(
     ]
 
 
-def _manual_clear_state(pending: list[str]) -> str:
-    """关卡网格的通关状态：`full` 全通、`normal` 只剩突袭、`none` 普通还没过。"""
+def _manual_clear_state(pending: list[str], modes: list[str] | None = None) -> str:
+    """关卡网格的通关状态：`full` 普通、突袭都通（白）、`normal` 普通已通（红）、`none` 普通还没过。
+
+    没有突袭的关（SideStory 普通数字关、主线等，`modes` 里没有 `raid`）普通打完就是
+    `normal`：游戏里这种关只有红标，白标是突袭通关才有的。`modes` 缺省按有突袭算（旧调用）。
+    """
     if not pending:
-        return "full"
+        return "full" if "raid" in (modes if modes is not None else ["normal", "raid"]) else "normal"
     return "normal" if list(pending) == ["raid"] else "none"
 
 
 def _manual_area_stages(codes: list[str], ctx: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        {"stage": code, "clear_state": _manual_clear_state(ctx["pending"][code]),
-         "last_failed": maa_copilot.stage_last_failed(ctx.get("ledger"), code, ctx["pending"][code]),
-         "pending": list(ctx["pending"][code])}
-        for code in codes
-    ]
+    modes_of = ctx.get("modes") or {}
+    stages = []
+    for code in codes:
+        modes = modes_of.get(code)
+        pending = ctx["pending"][code]
+        stages.append({
+            "stage": code, "clear_state": _manual_clear_state(pending, modes),
+            "last_failed": maa_copilot.stage_last_failed(ctx.get("ledger"), code, pending),
+            "pending": list(pending),
+            # 这关有没有突袭要打；旧版 App 不认这个字段，按 `clear_state` 照常画。
+            "raid": "raid" in (modes if modes is not None else ["normal", "raid"]),
+        })
+    return stages
 
 
 def _manual_area_options(

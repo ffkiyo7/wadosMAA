@@ -772,5 +772,25 @@ class ManualApiRouteTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class ManualClearStateTests(unittest.TestCase):
+    """关卡网格的红白标（2026-12-11）：没有突袭的关普通打完是红标，白标只给突袭也通了的关。"""
+
+    def test_a_cleared_stage_without_raid_is_red(self) -> None:
+        ctx = ctx_with({"DS-1": [], "DS-2": ["normal"], "DS-EX-1": [], "DS-EX-2": ["raid"]})
+        ctx["modes"] = {"DS-1": ["normal"], "DS-2": ["normal"],
+                        "DS-EX-1": ["normal", "raid"], "DS-EX-2": ["normal", "raid"]}
+        stages = maa_action._manual_area_stages(["DS-1", "DS-2", "DS-EX-1", "DS-EX-2"], ctx)
+        self.assertEqual([(s["stage"], s["clear_state"], s["raid"]) for s in stages], [
+            ("DS-1", "normal", False), ("DS-2", "none", False),
+            ("DS-EX-1", "full", True), ("DS-EX-2", "normal", True),
+        ])
+
+    def test_raid_switched_off_never_shows_white(self) -> None:
+        """突袭功能关掉时活动关也只要普通（`required_modes()`），打完同样是红标。"""
+        self.assertEqual(maa_action._manual_clear_state([], ["normal"]), "normal")
+        self.assertEqual(maa_action._manual_clear_state([], ["normal", "raid"]), "full")
+        self.assertEqual(maa_action._manual_clear_state([]), "full")  # 没给模式：按旧口径
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -297,19 +297,24 @@ public struct CopilotManualSet: Decodable, Sendable, Hashable {
 /// 活动分区里的一关状态（网格格子的通关态与上次失败标记）。
 public struct CopilotManualAreaStage: Decodable, Sendable, Identifiable, Hashable {
     public let stage: String
-    /// `full` 全通、`normal` 普通已通/突袭待补、`none` 未通。
+    /// `full` 普通、突袭都通（白标）、`normal` 普通已通（红标：突袭待补，或这关本来没有突袭）、`none` 未通。
     public let clearState: String
     public let lastFailed: Bool
     public let pending: [String]
+    /// 这关有没有突袭要打；旧后端不给时按有突袭算。
+    public let hasRaid: Bool
 
     public var id: String { stage }
     public var isFullCleared: Bool { clearState == "full" }
     public var isNormalCleared: Bool { clearState == "normal" }
+    /// 这关本期已经打完：全通，或没有突袭的关普通已通。
+    public var isCleared: Bool { isFullCleared || (isNormalCleared && !hasRaid) }
 
     enum CodingKeys: String, CodingKey {
         case stage, pending
         case clearState = "clear_state"
         case lastFailed = "last_failed"
+        case hasRaid = "raid"
     }
 
     public init(from decoder: Decoder) throws {
@@ -318,6 +323,7 @@ public struct CopilotManualAreaStage: Decodable, Sendable, Identifiable, Hashabl
         clearState = try c.decodeIfPresent(String.self, forKey: .clearState) ?? "none"
         lastFailed = try c.decodeIfPresent(Bool.self, forKey: .lastFailed) ?? false
         pending = try c.decodeIfPresent([String].self, forKey: .pending) ?? []
+        hasRaid = try c.decodeIfPresent(Bool.self, forKey: .hasRaid) ?? true
     }
 }
 
