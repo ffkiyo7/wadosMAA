@@ -2805,6 +2805,27 @@ def plan_auto_stage(phase: str) -> tuple[bool, str, dict[str, Any]]:
     return done("stage_auto", _confirmation(plan, was_running, phase), {"stage": stage})
 
 
+def skland_refresh() -> Reply:
+    """App 要一次实时理智（`POST /api/v1/sanity/refresh`）：重读森空岛，刚读过就不重复读。
+
+    只读森空岛、不碰游戏、不持锁。
+    """
+    import maa_skland
+
+    if maa_skland.load_skland_state() is None:
+        return refuse("skland_unlinked", "还没绑定森空岛，读不到实时理智。", {})
+    try:
+        fetched, _roster = maa_skland.refresh_if_stale()
+    except Exception as exc:  # noqa: BLE001 — (a) 转译：网络 / 鉴权 / 解析失败都包成回执
+        return refuse(
+            "skland_failed", "森空岛这次没读到理智，稍后再试。", {},
+            detail=f"{type(exc).__name__}: {exc}"[:400],
+        )
+    if fetched:
+        return done("sanity_refreshed", "理智已按森空岛更新。", {"fetched": True})
+    return done("sanity_fresh", "理智刚更新过。", {"fetched": False})
+
+
 def dispatch_copilot_gui(argv: list[str]) -> tuple[bool, str, dict[str, Any]] | None:
     """`dispatch_gui` 里抄作业那几条（`copilot …` 去掉第一个词）；不是这类命令返回 None。"""
     if argv == ["stages"]:
@@ -2861,10 +2882,17 @@ def dispatch_gui(argv: list[str]) -> tuple[bool, str, dict[str, Any]] | None:
         return schedule_depot(argv[2] == "on")
     if argv == ["schedule", "sync"]:
         return schedule_sync()
+    return dispatch_sync_gui(argv)
+
+
+def dispatch_sync_gui(argv: list[str]) -> tuple[bool, str, dict[str, Any]] | None:
+    """`dispatch_gui` 里和外部数据对表的几条：上游资源、森空岛理智；不是这类命令返回 None。"""
     if argv in (["upstream", "status"], ["upstream", "status", "--online"]):
         return upstream_status(online=len(argv) == 3)
     if argv == ["upstream", "update"]:
         return upstream_update()
+    if argv == ["skland", "refresh"]:
+        return skland_refresh()
     return None
 
 

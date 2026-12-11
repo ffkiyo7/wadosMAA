@@ -405,6 +405,29 @@ def refresh_roster() -> dict[str, Any]:
     return roster
 
 
+# App 进理智页、下拉刷新时来要一次实时理智；这个间隔内读过就直接用上次的，免得频繁打森空岛。
+SANITY_REFRESH_MIN_SECONDS = 60
+
+
+def refresh_if_stale(
+    min_seconds: int = SANITY_REFRESH_MIN_SECONDS, at: datetime | None = None
+) -> tuple[bool, dict[str, Any] | None]:
+    """`min_seconds` 内刚读过森空岛就不再读：返回 `(这次真读了, roster)`。
+
+    给 App 手动拉理智用：游戏里吃药、手动刷关之后，本地快照只会按回复速度往上估，
+    不重读就一直偏。读失败照常抛，由调用方转成回执。
+    """
+    roster = load_json(ROSTER_PATH, None)
+    if isinstance(roster, dict) and isinstance(roster.get("sanity"), dict):
+        try:
+            age = ((at or now_beijing()) - datetime.fromisoformat(str(roster.get("fetched_at") or ""))).total_seconds()
+        except (TypeError, ValueError):
+            age = None
+        if age is not None and 0 <= age < max(0, int(min_seconds)):
+            return False, roster
+    return True, refresh_roster()
+
+
 def link_command() -> str:
     """按当前 `SCRIPTS_DIR` 动态生成森空岛重绑命令。"""
     script = maa_common.SCRIPTS_DIR / "maa_skland.py"

@@ -214,6 +214,8 @@ actor DemoTransport: BackendTransport {
         case "/api/v1/schedule": return setSchedule(body)
         case "/api/v1/defaults": return setDefaults(body)
         case "/api/v1/config": return setConfig(body)
+        case "/api/v1/sanity/refresh":
+            return ok("sanity_fresh", "理智刚更新过")
         case "/api/v1/upstream/update":
             resourceUpdating = true
             resourceFinishesAt = Date().addingTimeInterval(6)

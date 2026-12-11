@@ -59,7 +59,15 @@ struct TodayTab: View {
                 .padding(.top, 4)
                 .padding(.bottom, 24)
             }
-            .refreshable { await store.refreshSnapshot() }
+            .refreshable {
+                // 下拉也让后端重读森空岛：游戏里吃药、手动刷关后理智才对得上。
+                await store.refreshSanity(userInitiated: true)
+                await store.refreshSnapshot()
+            }
+            .task(id: selection == .sanity) {
+                // 进今天页、切到理智页时各拉一次实时理智（后端 60 秒内读过就不重读）。
+                if await store.refreshSanity() { await store.refreshSnapshot() }
+            }
             .toolbar(.hidden, for: .navigationBar)
             .navigationTitle("今天")
             .navigationDestination(for: RunRoute.self) { RunDetailView(runID: $0.id) }
@@ -88,7 +96,7 @@ struct TodayTab: View {
                 }
                 if let sanity = store.sanityStatus {
                     chipButton(.sanity, label: "理智") {
-                        chipText(dot: Palette.orange, title: "理智", value: "\(sanity.current)/\(sanity.max)")
+                        chipText(dot: Palette.orange, title: "理智", value: sanityNowText(sanity))
                     }
                 }
                 if let annihilation = store.annihilation {
@@ -128,6 +136,10 @@ struct TodayTab: View {
         .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityAddTraits(selection == value ? .isSelected : [])
+    }
+
+    private func sanityNowText(_ sanity: SanityStatus) -> String {
+        sanity.estimatedNow.map { "≈\($0)/\(sanity.max)" } ?? "\(sanity.current)/\(sanity.max)"
     }
 
     private func chipText(dot: Color, title: String, value: String) -> some View {
@@ -649,7 +661,9 @@ private struct SessionPage: View {
                     FactView(
                         label: "掉落", value: progress.drops.first.map { "\($0.name) ×\($0.count)" } ?? "—",
                         color: Palette.violet)
-                    if let sanity = progress.sanity ?? store.sanityStatus.map({ .init(current: $0.current, max: $0.max) }) {
+                    if let sanity = progress.sanity
+                        ?? store.sanityStatus.map({ .init(current: $0.estimatedNow ?? $0.current, max: $0.max) })
+                    {
                         FactView(label: "理智", value: "\(sanity.current)/\(sanity.max)", color: Palette.orange)
                     }
                 }
@@ -680,8 +694,9 @@ private struct SessionPage: View {
                 FactView(label: "目标", value: targetText, color: Palette.violet)
                 if let sanity = store.sanityStatus {
                     FactView(
-                        label: "理智", value: "\(sanity.current)/\(sanity.max)",
-                        note: sanity.measuredAt.map(BeijingTime.clock), color: Palette.orange)
+                        label: "理智",
+                        value: sanity.estimatedNow.map { "≈\($0)/\(sanity.max)" } ?? "\(sanity.current)/\(sanity.max)",
+                        note: sanity.measuredAt.map { "实测 \(BeijingTime.clock($0))" }, color: Palette.orange)
                 }
                 FactView(label: "环节", value: "\(enabledCount) 项", color: Palette.green)
             }
