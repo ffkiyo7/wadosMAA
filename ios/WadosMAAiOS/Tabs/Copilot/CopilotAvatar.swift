@@ -294,6 +294,7 @@ struct AvatarFlowLayout: Layout {
 }
 
 // MARK: - 关卡六边形通关图标（v5 #hex-none / #hex-normal / #hex-full）
+// 红标 = 普通已通（含没有突袭的关），白标 = 突袭也通了；跟游戏里一致。
 
 enum StageClearBadgeState: Equatable {
     case none
