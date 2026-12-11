@@ -161,6 +161,91 @@ class SklandSanityEstimateTests(unittest.TestCase):
         self.assertEqual(maa_copilot.estimated_sanity(snapshot), 208)
 
 
+class SklandSanityRefreshTests(unittest.TestCase):
+    """App 手动拉理智（`POST /api/v1/sanity/refresh`）：间隔内读过就不重复打森空岛。"""
+
+    TZ = timezone(timedelta(hours=8))
+    AT = datetime(2026, 12, 11, 13, 0, 0, tzinfo=TZ)
+
+    def _roster(self, root: Path, fetched_at: datetime, *, sanity: bool = True) -> Path:
+        path = root / "roster.json"
+        doc = {"fetched_at": fetched_at.isoformat(), "chars": {}}
+        if sanity:
+            doc["sanity"] = {"current": 10, "max": 135, "last_ap_add_at": 1, "server_current_at": 2}
+        maa_common.atomic_write_json(path, doc)
+        return path
+
+    def test_a_fresh_roster_is_reused(self) -> None:
+        import maa_skland
+
+        with tempfile.TemporaryDirectory() as raw:
+            path = self._roster(Path(raw), self.AT - timedelta(seconds=30))
+            with patch.object(maa_skland, "ROSTER_PATH", path), \
+                 patch.object(maa_skland, "refresh_roster") as refresh:
+                fetched, roster = maa_skland.refresh_if_stale(60, self.AT)
+        self.assertFalse(fetched)
+        self.assertEqual(roster["sanity"]["current"], 10)
+        refresh.assert_not_called()
+
+    def test_an_old_roster_is_read_again(self) -> None:
+        """游戏里吃了药：上次读是几分钟前，这次必须重读。"""
+        import maa_skland
+
+        with tempfile.TemporaryDirectory() as raw:
+            path = self._roster(Path(raw), self.AT - timedelta(minutes=5))
+            with patch.object(maa_skland, "ROSTER_PATH", path), \
+                 patch.object(maa_skland, "refresh_roster", return_value={"sanity": {"current": 130}}) as refresh:
+                fetched, roster = maa_skland.refresh_if_stale(60, self.AT)
+        self.assertTrue(fetched)
+        self.assertEqual(roster["sanity"]["current"], 130)
+        refresh.assert_called_once()
+
+    def test_a_roster_without_sanity_is_read_again(self) -> None:
+        import maa_skland
+
+        with tempfile.TemporaryDirectory() as raw:
+            path = self._roster(Path(raw), self.AT, sanity=False)
+            with patch.object(maa_skland, "ROSTER_PATH", path), \
+                 patch.object(maa_skland, "refresh_roster", return_value={}) as refresh:
+                fetched, _roster = maa_skland.refresh_if_stale(60, self.AT)
+        self.assertTrue(fetched)
+        refresh.assert_called_once()
+
+    def test_the_action_refuses_without_a_linked_account(self) -> None:
+        import maa_action
+        import maa_skland
+
+        with patch.object(maa_skland, "load_skland_state", return_value=None):
+            reply = maa_action.skland_refresh()
+        self.assertFalse(reply[0])
+        self.assertEqual(reply.code, "skland_unlinked")
+
+    def test_the_action_turns_a_read_failure_into_a_receipt(self) -> None:
+        import maa_action
+        import maa_skland
+
+        with patch.object(maa_skland, "load_skland_state", return_value={"hg_token": "t"}), \
+             patch.object(maa_skland, "refresh_if_stale", side_effect=RuntimeError("cred 过期")):
+            reply = maa_action.skland_refresh()
+        self.assertFalse(reply[0])
+        self.assertEqual(reply.code, "skland_failed")
+        self.assertIn("cred 过期", reply.detail)
+
+    def test_the_action_reports_whether_it_read(self) -> None:
+        import maa_action
+        import maa_skland
+
+        with patch.object(maa_skland, "load_skland_state", return_value={"hg_token": "t"}), \
+             patch.object(maa_skland, "refresh_if_stale", return_value=(True, {})):
+            reply = maa_action.skland_refresh()
+        self.assertTrue(reply[0])
+        self.assertEqual(reply.code, "sanity_refreshed")
+        with patch.object(maa_skland, "load_skland_state", return_value={"hg_token": "t"}), \
+             patch.object(maa_skland, "refresh_if_stale", return_value=(False, {})):
+            reply = maa_action.skland_refresh()
+        self.assertEqual(reply.code, "sanity_fresh")
+
+
 
 if __name__ == "__main__":
     unittest.main()

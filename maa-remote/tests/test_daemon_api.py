@@ -361,6 +361,8 @@ class DaemonAPITests(unittest.TestCase):
         self.assertEqual(self._json("POST", "/api/v1/config", body={"key": "recruit_times", "value": 4})[0], 200)
         self.assertEqual(self._json("POST", "/api/v1/config", body={"patch": {"fight_times": 999}})[0], 200)
         self.assertEqual(self._json("POST", "/api/v1/upstream/update", body={})[0], 200)
+        self.assertEqual(self._json("POST", "/api/v1/sanity/refresh", body={})[0], 200)
+        self.assertIn((["skland", "refresh"], "ios"), self.recorded_actions)
 
         # 8. notify/test
         with patch.object(maa_notify, "send_test", return_value=(True, "推送已发送", {"backend": "bark"})):

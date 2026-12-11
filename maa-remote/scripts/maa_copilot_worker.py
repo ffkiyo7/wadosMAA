@@ -1598,8 +1598,27 @@ def _round_ok(round_: dict[str, Any], any_won: bool) -> bool:
     return all(r["outcome"] in ("won", "skipped") for r in round_["results"])
 
 
+def _refresh_skland_after_round(round_: dict[str, Any]) -> None:
+    """一轮打完再读一次森空岛：开打前每关都读过，最后一关的消耗要等这次才进理智快照。
+
+    只在真打赢过、碰过游戏时读；没配森空岛不读。只读、失败只记一行（森空岛过期由
+    计划卡每天提醒一次），不影响收尾。
+    """
+    if not round_.get("game_touched") or not any(r.get("outcome") == "won" for r in round_.get("results") or []):
+        return
+    try:
+        import maa_skland
+
+        if maa_skland.load_skland_state() is None:
+            return
+        maa_skland.refresh_roster()
+    except Exception as exc:  # noqa: BLE001 — (c) 旁路刷新：网络 / 鉴权 / 解析失败都只记一行
+        print(f"抄作业收尾刷新森空岛失败：{type(exc).__name__}: {exc}"[:400], file=sys.stderr, flush=True)
+
+
 def _finish_round(config: Config, round_: dict[str, Any]) -> int:
     """一轮收尾（自动轮、手动轮共用）：战报、推送、场次索引、`last_run.json`、快照、搜索状态。"""
+    _refresh_skland_after_round(round_)
     run_id, phase = round_["run_id"], round_["phase"]
     entries, results = round_["entries"], round_["results"]
     stop_reason, cancelled = round_["stop_reason"], round_["cancelled"]

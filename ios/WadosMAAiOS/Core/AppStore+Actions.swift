@@ -133,6 +133,27 @@ extension AppStore {
         await refreshSnapshot()
     }
 
+    // MARK: - 理智
+
+    /// 让后端重读一次森空岛的理智（后端 60 秒内读过就不重读）。真读到新值返回 true，调用方再拉快照。
+    /// 自动刷新（进页面）不弹提示；下拉刷新时读失败才提示。
+    @discardableResult
+    func refreshSanity(userInitiated: Bool = false) async -> Bool {
+        guard canWrite, let transport else { return false }
+        do {
+            let receipt = try await transport.send(.post, "/api/v1/sanity/refresh", body: [:], timeout: 30)
+            if !receipt.ok, userInitiated, receipt.code != "skland_unlinked" {
+                showToast(AppToast(text: receipt.message.isEmpty ? "理智这次没读到，稍后再试" : receipt.message))
+            }
+            return receipt.ok && receipt.code == "sanity_refreshed"
+        } catch TransportFailure.unauthorized {
+            markTokenInvalid()
+            return false
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - 历史与战报
 
     func history(kind: String?, offset: Int, limit: Int = 30) async -> HistoryPage? {

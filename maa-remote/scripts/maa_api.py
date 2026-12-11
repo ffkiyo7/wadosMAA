@@ -1518,6 +1518,19 @@ class _APIRequestHandler(BaseHTTPRequestHandler):
         self.server.sse_hub.notify_changed()
         self._send_json(HTTPStatus.OK, res)
 
+    def _handle_sync_post(self, raw_path: str) -> bool:
+        """和外部数据对表的 POST（上游资源、森空岛理智）；处理了返回 True。"""
+        if raw_path == "/api/v1/upstream/update":
+            res = self.ctx.run_action(["upstream", "update"])
+            self.server.sse_hub.notify_changed()
+            self._send_json(HTTPStatus.OK, res)
+            return True
+        if raw_path == "/api/v1/sanity/refresh":
+            # 只读森空岛：不碰游戏、不推 SSE（理智只在快照里，App 收到回执后自己重拉快照）。
+            self._send_json(HTTPStatus.OK, self.ctx.run_action(["skland", "refresh"]))
+            return True
+        return False
+
     def _handle_post(self) -> None:
         parsed = urlparse(self.path)
         raw_path = parsed.path
@@ -1658,10 +1671,7 @@ class _APIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, res)
             return
 
-        if raw_path == "/api/v1/upstream/update":
-            res = self.ctx.run_action(["upstream", "update"])
-            self.server.sse_hub.notify_changed()
-            self._send_json(HTTPStatus.OK, res)
+        if self._handle_sync_post(raw_path):
             return
 
         if raw_path == "/api/v1/notify/test":

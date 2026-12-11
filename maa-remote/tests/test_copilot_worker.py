@@ -2097,5 +2097,37 @@ class ZoneTileOcrTests(unittest.TestCase):
         self.assertEqual(base, ["变革之路\t[1540,958,132,38]"])
 
 
+class CopilotRoundSklandRefreshTests(unittest.TestCase):
+    """一轮打完再读一次森空岛：最后一关的理智消耗要进快照（2026-12-11）。"""
+
+    def _run(self, round_: dict[str, Any], *, linked: bool = True) -> unittest.mock.MagicMock:
+        import maa_copilot_worker
+        import maa_skland
+
+        with patch.object(maa_skland, "load_skland_state", return_value={"hg_token": "t"} if linked else None), \
+             patch.object(maa_skland, "refresh_roster") as refresh:
+            maa_copilot_worker._refresh_skland_after_round(round_)
+        return refresh
+
+    def test_a_won_round_reads_skland_again(self) -> None:
+        refresh = self._run({"game_touched": True, "results": [{"outcome": "won"}]})
+        refresh.assert_called_once()
+
+    def test_nothing_won_or_game_untouched_skips_the_read(self) -> None:
+        self._run({"game_touched": True, "results": [{"outcome": "failed"}]}).assert_not_called()
+        self._run({"game_touched": False, "results": [{"outcome": "won"}]}).assert_not_called()
+        self._run({"game_touched": True, "results": [{"outcome": "won"}]}, linked=False).assert_not_called()
+
+    def test_a_failed_read_does_not_break_the_round(self) -> None:
+        import maa_copilot_worker
+        import maa_skland
+
+        with patch.object(maa_skland, "load_skland_state", return_value={"hg_token": "t"}), \
+             patch.object(maa_skland, "refresh_roster", side_effect=RuntimeError("网络断了")), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            maa_copilot_worker._refresh_skland_after_round({"game_touched": True, "results": [{"outcome": "won"}]})
+        self.assertIn("网络断了", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

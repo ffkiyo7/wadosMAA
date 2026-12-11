@@ -571,6 +571,7 @@ ETA 仍按旧进度文件里**每一步**的耗时推：`index.jsonl` 只有整�
 | `POST /api/v1/copilot/manual/{parse,match,start}` | `copilot manual *`（§5.8）：`parse` body `{code}`（≤ 64 字）；`match` 子进程限 90 秒；`start` body `{token, option, job_ids?}`（token 12 位 hex，job_ids 只收正整数、最多 40 个） |
 | `POST /api/v1/schedule`、`/defaults`、`/config` | `schedule *`、`defaults set *`、`config set` / `patch` |
 | `POST /api/v1/upstream/update`、`/notify/test` | `upstream update`；发一条 Bark 测试推送 |
+| `POST /api/v1/sanity/refresh` | `skland refresh`：按森空岛重读理智，60 秒内读过就直接用缓存（回 `sanity_fresh`），读到新值回 `sanity_refreshed`；没绑森空岛回 `skland_unlinked`。不推 SSE，App 收到 `sanity_refreshed` 后自己重拉快照。今天页进理智页和下拉都会调 |
 | `POST /api/v1/ios/resign[?if_due=1]` | 无线续签（§13.4）：没配 UDID 回 501 `not_configured`；带 `if_due` 且没到窗口回 200 `not_due`；正在续签、正在跑游戏回 409 `running` / `run_locked`；否则后台拉起 `maa_ios_resign.py run` 回 202 `started`。`full` Token 记为 App 触发，`resign_only` 记为快捷指令 |
 
 ### 13.4 iOS 无线续签（`maa_ios_resign.py`）
